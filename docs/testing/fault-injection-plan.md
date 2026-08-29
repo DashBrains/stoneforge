@@ -9,6 +9,8 @@ Fault injection validates that Stoneforge fails closed at the right boundary. Ev
 | Fault | Injection point | Expected result | Must never happen |
 | --- | --- | --- | --- |
 | Kill data leader | After append, before and after quorum ack | Election or retry resolves to one committed history. | Lost acknowledged write or duplicate request-ID application. |
+| Idempotency expiry and GC interruption | Before/after replicated watermark, dedup deletion, restart, snapshot install, and split handoff | Retained identities replay once; expired proof returns the accepted explicit outcome; successor ownership is deterministic. | Silent reapplication, premature proof deletion, or conflicting parent/child result. |
+| Split-fence read race | Fence commit, child readiness, directory publication, stale-parent retry, and scan continuation | Each read mode satisfies its normal contract against the fenced parent before publication; afterward the parent returns `RANGE_MOVED`. | Read from two owners, mode downgrade, or scan silently crossing to children. |
 | Partition minority | Peer network / gRPC stream | Majority continues; minority rejects writes/membership. | Two sides accept divergent writes. |
 | Drop/delay metadata RPCs | Client and peer transport | Deadline, forwarding, and clear quorum alarms. | Blind retries create duplicate control-plane changes. |
 | Disk I/O error / checksum corruption | WAL, snapshot, state file | Quarantine bad replica; repair only from validated source. | Corrupt snapshot becomes voter or source of truth. |
@@ -17,8 +19,11 @@ Fault injection validates that Stoneforge fails closed at the right boundary. Ev
 | Flap node identity/connectivity | Restart/TLS/network | Backoff and `NeedsOperator` prevent churn. | Repeated unsafe add/remove cycles. |
 | Clock skew / lease expiry | Node clock or test clock | Lease-dependent work stops conservatively; skew alarms fire. | Expired worker continues destructive work. |
 | Certificate mismatch/revocation | TLS handshake | Authentication fails and audit signal appears. | Wrong-cluster or unauthorized peer replicates data. |
+| Authorization across routing change | Namespace/span boundary, split/move publication, policy-cache refresh, and unassigned peer RPC | Client authority remains over the same logical keys; unassigned peer traffic is denied and audited. | Split widens a grant, move revokes a valid grant, or unassigned peer replicates/installs snapshot. |
 | Metadata quorum loss | Stop/partition voters | Mutations and automatic repair halt; evidence remains. | Force election or silent new authority. |
 | Object-store partial write/read corruption | Backup upload/download | Manifest remains incomplete or validation fails. | Backup marked usable without all verified objects. |
+| Slow backup under topology demand | Upload/verification while split, move, repair, or restore is requested | Current full-duration barrier blocks conflicting work visibly; age, backlog, and availability impact are measured. | Conflicting transition passes the barrier or blocked work becomes invisible. |
+| Operation lease/cancellation interruption | Workflow state commit, lease expiry, cancellation, restart, and `NEEDS_OPERATOR` transition | One lease owner resumes from durable progress; operation state and resource state reconcile independently. | Terminal operation state fabricates uncommitted membership/range/node completion. |
 | Restore-old-node contact | Network re-enable after restore | Epoch/identity fence rejects stale process. | Old process writes into restored cluster. |
 | Mixed-version incompatibility | Upgrade harness | Protocol floor blocks unsafe transition. | Older node interprets unknown durable state. |
 

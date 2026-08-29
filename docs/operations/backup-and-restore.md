@@ -10,6 +10,8 @@ A planned backup is a coordinated manifest cut, not one globally comparable Raft
 
 The backup coordinator first commits a backup barrier in strongly consistent metadata. The barrier freezes the descriptor set for the backup operation and serializes conflicting split/merge/restore transitions. Each listed range then creates a snapshot at its own committed applied index and reports that index to the operation. Raft indexes are never compared across ranges. A split that committed before the barrier contributes its successor ranges; a split not committed before the barrier waits until the descriptor cut is captured. After every object is uploaded and verified, the coordinator commits the immutable manifest as `Complete` and releases the barrier. A successful backup means the metadata cut and its exact per-range snapshots can be restored together; it does not claim an MVCC wall-clock snapshot across independently changing ranges.
 
+This currently specified barrier is held for the entire snapshot creation, upload, and verification interval. That is an explicit availability cost: conflicting splits, moves, replica reconfiguration or repair, and restore transitions may be delayed for the full backup duration. Operators must monitor barrier age and blocked-operation count. A shorter seal-and-release protocol is not yet accepted; it requires a separate correctness decision covering immutable-object pinning, cleanup, manifest closure, topology changes, and restore safety.
+
 A backup reported as successful is usable only after the manifest and every referenced object have been independently verified. Incomplete uploads remain uncommitted and are eligible for later garbage collection only after a retention delay.
 
 The target design is encrypted object storage with separate credentials and retention/immutability appropriate to the recovery policy. Encryption keys, object-store credentials, and raw data values never appear in operation logs. Cross-region or cross-account copies should be validated by reading and hashing the copied objects, not by provider replication status alone.
@@ -17,7 +19,7 @@ The target design is encrypted object storage with separate credentials and rete
 ## Backup operating procedure
 
 1. Confirm metadata quorum, no active restore, healthy backup destination, valid credentials, and sufficient object-store capacity.
-2. Start a named backup operation with a retention class. Observe the operation ID, source restore epoch, metadata barrier index, per-range snapshot indexes, upload rates, and verification status.
+2. Start a named backup operation with a retention class. Observe the operation ID, source restore epoch, metadata barrier index and age, blocked topology-operation count, per-range snapshot indexes, upload rates, and verification status.
 3. Require manifest completion and a post-upload read/verification from an independent process or credentials where feasible.
 4. Monitor backup age, completion duration, manifest verification failures, bytes uploaded, object-store errors, and retention deletions. Alert before the RPO is breached, not only when a job fails.
 5. Periodically perform a full restore exercise into an isolated environment. A backup that has never been restored is unproven.

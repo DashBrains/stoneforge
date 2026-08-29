@@ -11,7 +11,7 @@ V1 should use one RocksDB database directory per node. Logical separation may us
 | Logical area | Contents | Durability role |
 | --- | --- | --- |
 | `user/<range_id>` | User key/value state for one range. | Materialized committed state. |
-| `meta/<range_id>` | Descriptor, lifecycle, applied index/term, deduplication state, snapshot manifest. | Fences apply/recovery. |
+| `meta/<range_id>` | Descriptor, lifecycle, applied index/term, retained idempotency state and GC progress, snapshot manifest. | Fences apply/recovery. |
 | `raftlog/<range_id>` | Raft entries and log truncation markers, if RocksDB-backed. | Reconstructs consensus suffix. |
 | `system` | System range state and local bootstrap metadata. | Directory/control-plane state. |
 
@@ -26,7 +26,7 @@ A production layout needs independent disk-capacity accounting for Raft log, Roc
 For a committed Raft entry at index `i`, the state-machine apply operation is one synchronous RocksDB `WriteBatch` (or an equivalently crash-atomic primitive) containing:
 
 - all user puts/deletes for the command;
-- deterministic conditional/batch result and deduplication record;
+- deterministic conditional/batch result, retained idempotency record, and any replicated idempotency-GC progress selected by ADR 0007;
 - the range's `applied_index = i` and `applied_term`;
 - any range-local lifecycle change caused by the entry; and
 - any required durable response metadata.

@@ -7,7 +7,7 @@ Stoneforge favors a temporary reduction in availability over acknowledgement of 
 | Scenario | Expected automatic response | Safety boundary | Operator escalation |
 | --- | --- | --- | --- |
 | One data voter unavailable | Mark suspect after confirmation; add a learner only when placement and budgets allow. | Never remove the old voter before a replacement commits. | If repair cannot start or complete within the target window. |
-| Data leader crash | Remaining quorum elects a leader; retry-safe requests resolve by request ID. | No acknowledged write is lost; in-flight unknown outcomes are retried idempotently. | If no write quorum remains. |
+| Data leader crash | Remaining quorum elects a leader; retries within the retained horizon resolve by request ID. | No acknowledged write is lost; an in-flight unknown outcome is never silently resubmitted as new after its idempotency proof expires. | If no write quorum remains. |
 | Metadata follower loss | Alert and continue with quorum; schedule replacement conservatively. | Metadata changes still require quorum. | Replace promptly if fault-domain redundancy is violated. |
 | Metadata quorum loss | Reject metadata mutations and linearizable routing changes; preserve disks and logs. | Do not force-elect, bootstrap a new cluster, or edit consensus state in place. | Follow [metadata quorum recovery](../operations/recover-metadata-quorum.md). |
 | Network partition | Each consensus group serves only a partition with quorum. | Minority side cannot accept writes or membership changes. | Investigate topology and prevent split-brain recovery actions. |

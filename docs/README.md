@@ -13,6 +13,8 @@ Nothing described here is implemented unless it is explicitly marked **Current**
 | **Open** | A decision is unresolved and must not be treated as a contract. |
 | **Deferred** | Intentionally excluded from the initial distributed release. |
 
+This documentation status describes design and implementation maturity. An ADR's separate [decision status](adr/README.md#adr-decision-status) records whether a particular direction is proposed or accepted.
+
 ## Recommended reading order
 
 ### Product and architecture
@@ -79,6 +81,8 @@ The initial distributed release is designed around:
 - learner-based replica replacement and joint-consensus membership changes;
 - standalone and embedded packaging over a shared engine.
 
+Distributed mutation implementation and production-readiness claims are blocked until the proposed [idempotency retention and garbage-collection ADR](adr/0007-idempotency-retention-and-garbage-collection.md) is accepted with a bounded, crash-safe contract.
+
 The following are deferred: cross-range transactions, global serializable snapshots, MVCC history, secondary indexes, range merging, changefeeds, and specialized multi-region replication.
 
 ## Documentation ownership rules
@@ -93,8 +97,13 @@ Each concept has one authoritative home:
 | Client-visible guarantees | [Key model and consistency](architecture/01-key-model-and-consistency.md) |
 | Range ownership and routing | [Routing and control plane](architecture/02-routing-and-control-plane.md) |
 | Consensus and reconfiguration | [Raft replication and membership](architecture/03-raft-replication-and-membership.md) |
+| Range lifecycle and splitting | [Range lifecycle and splits](architecture/04-range-lifecycle-and-splits.md) |
 | Local persistence and crash recovery | [Storage and recovery](architecture/05-storage-and-recovery.md) |
-| Placement and repair automation | [Control plane](architecture/06-control-plane.md) |
+| Metadata authority and durable workflows | [Control plane](architecture/06-control-plane.md) |
+| Replica repair | [Replication and repair](architecture/07-replication-and-repair.md) |
+| Topology and placement | [Topology and placement](architecture/08-topology-and-placement.md) |
+| Security and transport | [Security and transport](architecture/09-security-and-transport.md) |
+| Failure responses and safety boundaries | [Failure scenarios](architecture/10-failure-scenarios.md) |
 | Deployment packaging and lifecycle | [Deployment models](architecture/11-deployment-models.md) |
 | Health, automation, and readiness | [Operations and SLOs](architecture/12-operations-and-slo.md) |
 | Incident procedures | [Operations documents](operations/) |

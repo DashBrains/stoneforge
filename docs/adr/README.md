@@ -2,12 +2,12 @@
 
 This directory records durable architectural decisions and the reasoning behind them. ADRs describe intended system behavior rather than implementation status.
 
-## Status vocabulary
+## ADR decision status
 
 - **Proposed** — the direction is under review. It may guide prototypes, but implementation choices remain open.
 - **Accepted** — the project has committed to the direction. Follow-on ADRs may refine it without contradicting its invariant.
 
-An ADR may explicitly list open choices. Those choices are not decisions merely because they appear in an Accepted record.
+This decision status is distinct from the documentation-wide [design and implementation status](../README.md#status-vocabulary). An ADR may explicitly list open choices; those choices are not decisions merely because they appear in an Accepted record.
 
 ## Index
 
@@ -19,6 +19,8 @@ An ADR may explicitly list open choices. Those choices are not decisions merely 
 | [0004](0004-rocksdb-layout-and-durability.md) | Accepted | Use RocksDB for local persistent state with explicit separation of replicated data and consensus metadata. |
 | [0005](0005-read-consistency-contract.md) | Proposed | Make read consistency explicit in the client API rather than implicit in replica selection. |
 | [0006](0006-transaction-scope.md) | Proposed | Start with single-range atomicity and define cross-range transactions as a separately committed protocol. |
+| [0007](0007-idempotency-retention-and-garbage-collection.md) | Proposed | Define the bounded, replicated idempotency-retention and garbage-collection contract required before distributed mutations. |
+| [0008](0008-authorization-resource-boundaries.md) | Proposed | Separate namespace/span-based client policy from range-assignment-based peer capability. |
 
 ## Conventions
 

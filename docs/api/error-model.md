@@ -33,7 +33,9 @@ Metadata is advisory. Clients must validate the descriptor/range relationship be
 | `CLUSTER_UNAVAILABLE` | `UNAVAILABLE` | No eligible replica can be reached or quorum cannot currently serve the request. | Exponential backoff with jitter until the caller deadline. |
 | `INTERNAL` | `INTERNAL` | An unexpected server failure occurred. | Retry only for idempotent/safely deduplicated operations and report the request ID. |
 
-`DEADLINE_EXCEEDED` and `CANCELLED` retain their normal gRPC meanings. A client timeout does not establish whether a mutation committed. Retrying an uncertain mutation requires the same idempotency key and the server-side deduplication retention window.
+Admission-control rejection uses `RETRY_LATER` and includes advisory `retry_after_ms` when available; no separate reason token is required without a concrete client need.
+
+`DEADLINE_EXCEEDED` and `CANCELLED` retain their normal gRPC meanings. A client timeout does not establish whether a mutation committed. Retrying an uncertain mutation requires the same idempotency key and must remain within the server's retained idempotency horizon.
 
 ## Retry rules
 

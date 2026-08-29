@@ -57,7 +57,8 @@ At minimum, expose:
 - follower lag, snapshot age/progress, and bytes in flight;
 - range size, request rate, hot-key/range indicators, and split queue state;
 - under-replicated ranges, topology violations, repair phase, and repair pause reason;
-- stale-route, not-leader, retry, timeout, and indeterminate-outcome counts.
+- stale-route, not-leader, retry, timeout, and indeterminate-outcome counts;
+- active backup-barrier age and topology operations blocked by that barrier.
 
 Metrics with range IDs require cardinality controls and targeted diagnostics; cluster-wide dashboards should aggregate by node, role, state, and severity.
 
@@ -86,4 +87,5 @@ Stoneforge must not claim production readiness until:
 4. rolling upgrades satisfy the [compatibility plan](../testing/compatibility-plan.md);
 5. performance objectives are reproduced with the [performance methodology](../testing/performance-methodology.md);
 6. alerts and runbooks distinguish safe degradation from data-loss risk;
-7. disk exhaustion, checksum corruption, and stalled maintenance fail closed and remain diagnosable.
+7. disk exhaustion, checksum corruption, and stalled maintenance fail closed and remain diagnosable; and
+8. the idempotency retention and garbage-collection decision is accepted and its P0 expiry, recovery, snapshot, and split-handoff tests pass.

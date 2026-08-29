@@ -18,7 +18,7 @@ Expose read consistency as an explicit request field. The proposed v1 values are
 | `BOUNDED_STALENESS` | A current replica may serve only when it satisfies the requested maximum age and/or applied-index lag bounds. |
 | `STALE` | A current replica may return its locally applied state without a leader round trip or freshness bound. The response includes the applied index and observed age when available. |
 
-`LINEARIZABLE` is the proposed default for point reads and scans. A request that cannot satisfy its selected mode returns a retryable domain error rather than silently weakening consistency. The response includes the range identifier, descriptor generation, routing epoch, serving replica, applied index, known commit index, and observed age so callers can diagnose staleness and reroute safely.
+`LINEARIZABLE` is the recommended SDK default for point reads and scans when an SDK exposes that choice. The server rejects an unspecified wire value and never chooses a consistency mode on the caller's behalf. A request that cannot satisfy its selected mode returns a retryable domain error rather than silently weakening consistency. The response includes the range identifier, descriptor generation, routing epoch, serving replica, applied index, known commit index, and observed age so callers can diagnose staleness and reroute safely.
 
 Consistency applies to the complete operation: a scan must not mix results from different read points within a range. Multi-range scan semantics are deferred; until specified, a scan request is range-local.
 
@@ -27,7 +27,7 @@ Consistency applies to the complete operation: a scan must not mix results from 
 - The API makes latency/freshness trade-offs visible and testable.
 - Follower reads require response metadata and client acceptance of staleness.
 - Leadership changes may cause retryable `NOT_LEADER` or `RETRY_LATER` responses for strong reads.
-- Server-side defaulting must be documented and preserved across compatible API versions.
+- The wire value remains mandatory: an unspecified mode is rejected rather than defaulted by the server.
 
 ## Resolved directions
 

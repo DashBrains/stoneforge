@@ -22,6 +22,20 @@ The initial implementation target is one metadata range per cluster. Splitting m
 
 A descriptor change carries a monotonically increasing generation. Clients and data nodes reject a request carrying a stale generation, return the current descriptor when safe, and never infer ownership from a cached endpoint alone. Membership changes and range configuration changes are serialized through metadata transactions.
 
+## Five independent state axes
+
+Stoneforge models five different entities with qualified state fields. They are related by controller invariants but are not aliases and must not be collapsed into one generic lifecycle enum.
+
+| Axis | Entity and authority | Transition owner | Key distinction |
+| --- | --- | --- | --- |
+| `node_state` | A node identity; [Topology and placement](08-topology-and-placement.md) | Metadata administration and drain/maintenance workflows | Describes placement eligibility and node lifecycle, not the health of every hosted replica. |
+| `replica_membership_state` | One replica's consensus membership; [Raft replication and membership](03-raft-replication-and-membership.md) | The range Raft group through learner and joint-consensus entries | `Learner`, `Voter`, and `Removed` are consensus facts. `Leader` is an elected role layered on voter membership, not another configuration class. |
+| `replica_health_state` | One replica's serving/maintenance condition; [Replication and repair](07-replication-and-repair.md) | Replica observations plus the repair controller | `Healthy`, `Degraded`, `CatchingUp`, `Draining`, `Failed`, and `Tombstoned` do not rewrite the committed voter set. |
+| `range_lifecycle_state` | One logical range; [Range lifecycle and splits](04-range-lifecycle-and-splits.md) | Replicated range entries plus atomic directory publication | `SERVING`, split preparation/fence, retirement, and tombstone describe key ownership, not replica health. |
+| `operation_state` | One durable control-plane workflow; [administrative API](../api/admin-v1.proto) | Metadata transaction and lease-fenced worker | `PENDING`, `RUNNING`, `PAUSED`, `NEEDS_OPERATOR`, `COMPLETE`, `FAILED`, and `CANCELLED` describe workflow progress, not resource state. |
+
+Controllers may derive actions from combinations, but each authoritative field changes only through its own protocol. Expected combinations include an `Active` node hosting a `Failed` replica, a `Draining` node still hosting current voters while evacuation progresses, and a `SPLIT_FENCED` range whose replicas remain healthy voters. High-risk combinations must fail closed: a `Removed` or `Tombstoned` replica must not serve, a completed removal operation must not substitute for final committed Raft configuration, and a terminal operation record is not by itself proof that the affected node, replica, or range reached a desired state. Recovery and reconciliation compare all five axes and resume or escalate a durable operation rather than guessing from shared words such as `Draining` or `Tombstoned`.
+
 ## Decision path
 
 1. A client obtains a signed bootstrap endpoint and establishes mTLS.
@@ -51,7 +65,7 @@ Quorum guarantees depend on independent failure domains, not packaging. Multiple
 
 ## Control-plane API surface
 
-The planned administrative API is gRPC and is reachable only with administrator authorization. It exposes `GetCluster`, `ListNodes`, `ListRanges`, `GetOperation`, `BeginDrain`, `CancelOperation` (when still safe), `CreateBackup`, and `BeginRestore`. Mutating calls require a request ID, an expected cluster ID and restore epoch, and a caller-visible operation ID. The service records the request ID durably so a timeout can be retried without duplicating a membership action.
+The planned administrative API is gRPC and is reachable only with administrator authorization. The exhaustive RPC method list and message shapes are owned by the non-final [administrative proto](../api/admin-v1.proto); examples include inspection, range splitting, replica changes, drains, backup, and restore. Mutating calls require a request ID, an expected cluster ID and restore epoch, and a caller-visible operation ID. The service records the request ID durably so a timeout can be retried without duplicating a membership action.
 
 Commands and API names in this document are **not yet implemented**. Operators should use only release-provided tooling once it exists; direct modification of metadata files is unsupported.
 

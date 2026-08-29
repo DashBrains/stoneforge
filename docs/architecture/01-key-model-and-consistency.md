@@ -38,7 +38,7 @@ A mutation is an encoded command proposed to exactly one range leader. V1 suppor
 
 A batch is rejected before proposal if any key lies outside the addressed range. Its operations execute deterministically in request order and commit atomically. If any compare-and-set predicate fails, the entire batch returns `CONDITION_FAILED` and applies no mutation. There is no silent decomposition of a client operation across ranges. A scan that reaches a boundary returns a continuation/descriptor boundary, not an implicitly inconsistent multi-range result.
 
-Idempotency is part of the external contract: every mutation carries a client/session ID and monotonically increasing request sequence (or equivalent opaque idempotency token). The replicated state records enough deduplication information to return the original result after retry without reapplying the mutation. The retention window and resulting `UNKNOWN_DEDUPLICATION_STATE` behavior are **open decisions**.
+Idempotency is part of the external contract: every mutation carries a client/session ID and monotonically increasing request sequence (or equivalent opaque idempotency token). Within the retained idempotency horizon, replicated state records enough deduplication information to return the original result after retry without reapplying the mutation. The horizon, post-expiry outcome, replicated garbage-collection protocol, pressure behavior, snapshot representation, and split handoff are unresolved release-blocking decisions tracked by [ADR 0007](../adr/0007-idempotency-retention-and-garbage-collection.md). No implementation may claim indefinite replay safety.
 
 ## Consistency modes
 
@@ -73,6 +73,6 @@ These fields make retry, observability, and stale-read behavior explicit rather 
 - **Range-locality invariant:** a committed user command references only keys in its range's then-current bounds.
 - **Read visibility invariant:** a result contains no effect from an entry with index greater than the replica's applied index.
 - **Conditional invariant:** a conditional write evaluates its predicate in deterministic apply order, never against an optimistic local pre-read.
-- **Retry invariant:** re-executing one idempotency identity does not create a second logical mutation.
+- **Retry invariant:** while the identity remains within the accepted retained idempotency horizon, re-executing it does not create a second logical mutation; after expiry, the server must return the stable outcome selected by ADR 0007 rather than silently treating the request as new.
 
 The atomic storage boundary that enforces the latter two is specified in [storage and recovery](05-storage-and-recovery.md).

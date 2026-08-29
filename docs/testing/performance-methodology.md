@@ -21,6 +21,10 @@ Benchmark fixed-size and realistic distributions separately: point reads, linear
 
 For each run, report client-observed throughput; p50/p95/p99/p99.9 latency; timeout/error/retry rate; queueing; leader changes; replication lag; disk IOPS/queue depth; CPU, memory, GC/runtime pauses; network throughput; and metadata lookup cache behavior. Use synchronized clocks and record exact binary/configuration, machine type, topology labels, storage class, TLS configuration, and random seed.
 
+### Control-plane churn workload
+
+Exercise concurrent descriptor publication, learner catch-up/promotion/removal, split finalization, node drains, and node-lifecycle updates while normal data traffic continues. Measure metadata commit latency and queue depth, durable-operation backlog, time ranges remain under-replicated, client stale-route rate, and routing-cache churn. Retain the single metadata range and global routing epoch for V1 unless measured results fail an accepted SLO on the reference topology; do not substitute an invented universal operations-per-second threshold for that evidence.
+
 ## Steady-state and degraded tests
 
 Measure at least these states:
@@ -30,7 +34,7 @@ Measure at least these states:
 3. active bounded repair during foreground load;
 4. node drain with controlled moves;
 5. metadata follower unavailable and metadata leader transfer;
-6. backup creation with foreground workload;
+6. backup creation with foreground workload, recording full barrier duration, blocked topology-operation latency/backlog, and foreground impact;
 7. certificate rotation and a compatible mixed-version rollout.
 
 Never include no-quorum throughput in an availability result as if it were successful service. Separate foreground SLO measurements from background-copy throughput. Repair tests must show the configured rate cap, latency guardrail behavior, under-replication duration, and impact on source/target nodes.

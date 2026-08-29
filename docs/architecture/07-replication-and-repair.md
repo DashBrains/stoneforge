@@ -8,7 +8,7 @@ A Stoneforge user-data range is a contiguous key interval replicated by a leader
 
 A client discovers a range descriptor from the [metadata range](06-control-plane.md), then sends a request with the range ID, descriptor generation, cluster ID, restore epoch, deadline, and request ID.
 
-* **Write:** the leader validates the generation and authorization, appends the operation with its idempotency token, waits for quorum durability, applies it in log order, and returns the committed revision. A client may retry the same request ID after an unknown outcome; the range returns the original result rather than applying it twice.
+* **Write:** the leader validates the generation and authorization, appends the operation with its idempotency token, waits for quorum durability, applies it in log order, and returns the committed revision. After an unknown outcome, a client retries the same request ID. Within the retained horizon defined by [ADR 0007](../adr/0007-idempotency-retention-and-garbage-collection.md), the range returns the original result rather than applying it twice; post-expiry behavior remains a release-blocking decision.
 * **Linearizable read:** the leader confirms leadership with a quorum (or uses a valid lease based on the consensus protocol), then serves no older than the committed index.
 * **Stale read:** an explicitly opted-in follower read carries its applied revision and staleness estimate. It must never be presented as linearizable.
 * **Conditional write:** compare-and-set predicates are evaluated in the replicated state machine, not at the client, and are part of the same committed entry as the mutation.

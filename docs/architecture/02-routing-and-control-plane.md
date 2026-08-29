@@ -89,7 +89,7 @@ A scheduler may use heartbeats, capacity, and failure-domain labels, but livenes
 
 - If the directory is unavailable but a client has a cached descriptor, it may continue range operations until a range rejects the epoch; it cannot safely discover a newly split/moved range.
 - If a target range lacks quorum, strong operations fail unavailable rather than falling back to a local RocksDB write.
-- If a client races a split, retry is required. The stable idempotency identity prevents duplicate effects across the retry boundary.
+- If a client races a split, retry is required. Within the retained horizon defined by [ADR 0007](../adr/0007-idempotency-retention-and-garbage-collection.md), the stable identity and split handoff prevent duplicate effects; post-expiry behavior remains unresolved.
 - A stale replica never becomes authoritative merely because its RocksDB data looks complete. It must rejoin via Raft and the current descriptor/configuration.
 
 Raft authority is described in [replication and membership](03-raft-replication-and-membership.md); split fencing is specified in [range lifecycle](04-range-lifecycle-and-splits.md).

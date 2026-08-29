@@ -59,11 +59,23 @@ sequenceDiagram
     C->>CL: retry key < S, same idempotency identity
 ```
 
+### Reads and scans while the parent is fenced
+
+Before child descriptors are published, the fenced parent may continue serving reads from state applied through the split fence, subject to the normal consistency contract:
+
+- `LINEARIZABLE` reads still require current leader authority, a ReadIndex/quorum-confirmation barrier, and local apply through the returned safe index;
+- `SERIALIZABLE` reads use the committed, locally applied leader view and do not bypass the fenced lifecycle check;
+- `BOUNDED_STALENESS` and `STALE` reads require a current replica assignment and must satisfy their advertised bounds and response-metadata rules;
+- a scan is evaluated entirely against the fenced parent view and never silently crosses or resumes under a child descriptor; and
+- once both child descriptors are published, the parent returns `RANGE_MOVED` for every read and write.
+
+These rules preserve read availability during child bootstrap without inventing a directory view in which parent and children simultaneously serve the same key.
+
 ### Why the fence is required
 
 Without a single committed parent cut, a mutation could be accepted by the parent after child snapshots were made, producing a lost write, or be applied twice while a retry crosses the split. The fence establishes the last parent index `F`; all commands `<= F` appear exactly once in the appropriate child snapshot, and commands after `F` are routed only after the directory cutover.
 
-A client mutation that times out during the fence/cutover is indeterminate. Its retry uses the same idempotency identity. The child inheriting the key must recognize identities from the parent retention window, or the system must preserve a split-scoped deduplication handoff record. This is mandatory for exactly-once *logical* effects.
+A client mutation that times out during the fence/cutover is indeterminate. Its retry uses the same idempotency identity. Within the retained horizon selected by [ADR 0007](../adr/0007-idempotency-retention-and-garbage-collection.md), the child inheriting the key must recognize identities from the parent or use an equivalent split-scoped handoff record. The exact ownership, transfer, garbage-collection, and post-expiry contract remains release-blocking; the design does not claim indefinite exactly-once logical effects.
 
 > **Open decision — split availability:** this protocol intentionally pauses parent writes between fence and directory publication. A later online variant could buffer post-fence writes into replicated child streams, but it must preserve the same fence and retry invariants and requires a separate ADR.
 
