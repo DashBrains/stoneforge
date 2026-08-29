@@ -1,0 +1,217 @@
+syntax = "proto3";
+
+// Non-final design contract. All methods require administrative authorization.
+package stoneforge.admin.v1;
+
+option java_multiple_files = true;
+option java_package = "io.stoneforge.admin.v1";
+
+service AdminService {
+  rpc GetCluster(GetClusterRequest) returns (GetClusterResponse);
+  rpc GetNode(GetNodeRequest) returns (GetNodeResponse);
+  rpc ListNodes(ListNodesRequest) returns (ListNodesResponse);
+  rpc ListRanges(ListRangesRequest) returns (ListRangesResponse);
+  rpc GetRange(GetRangeRequest) returns (GetRangeResponse);
+  rpc GetOperation(GetOperationRequest) returns (GetOperationResponse);
+  rpc SplitRange(SplitRangeRequest) returns (OperationResponse);
+  rpc ChangeReplicas(ChangeReplicasRequest) returns (OperationResponse);
+  rpc BeginDrain(BeginDrainRequest) returns (OperationResponse);
+  rpc CancelOperation(CancelOperationRequest) returns (OperationResponse);
+  rpc CreateBackup(CreateBackupRequest) returns (OperationResponse);
+  rpc BeginRestore(BeginRestoreRequest) returns (OperationResponse);
+}
+
+message AdminRequestHeader {
+  bytes request_id = 1;
+  string cluster_id = 2;
+  uint64 restore_epoch = 3;
+  uint32 protocol_version = 4;
+}
+
+message GetClusterRequest {
+  AdminRequestHeader header = 1;
+}
+
+message GetClusterResponse {
+  string cluster_id = 1;
+  uint64 restore_epoch = 2;
+  uint32 protocol_floor = 3;
+  repeated NodeDescriptor nodes = 4;
+}
+
+message GetNodeRequest {
+  AdminRequestHeader header = 1;
+  uint64 node_id = 2;
+}
+
+message GetNodeResponse {
+  NodeDescriptor node = 1;
+}
+
+message ListNodesRequest {
+  AdminRequestHeader header = 1;
+  uint32 page_size = 2;
+  bytes page_token = 3;
+}
+
+message ListNodesResponse {
+  repeated NodeDescriptor nodes = 1;
+  bytes next_page_token = 2;
+}
+
+message NodeDescriptor {
+  uint64 node_id = 1;
+  string address = 2;
+  NodeState state = 3;
+  map<string, string> topology_labels = 4;
+  uint64 capacity_bytes = 5;
+  uint64 available_bytes = 6;
+}
+
+enum NodeState {
+  NODE_STATE_UNSPECIFIED = 0;
+  NODE_STATE_JOINING = 1;
+  NODE_STATE_ACTIVE = 2;
+  NODE_STATE_DRAINING = 3;
+  NODE_STATE_MAINTENANCE = 4;
+  NODE_STATE_UNAVAILABLE = 5;
+  NODE_STATE_TOMBSTONED = 6;
+}
+
+message ListRangesRequest {
+  AdminRequestHeader header = 1;
+  uint32 page_size = 2;
+  bytes page_token = 3;
+}
+
+message ListRangesResponse {
+  repeated RangeDescriptor ranges = 1;
+  bytes next_page_token = 2;
+}
+
+message GetRangeRequest {
+  AdminRequestHeader header = 1;
+  uint64 range_id = 2;
+}
+
+message GetRangeResponse {
+  RangeDescriptor range = 1;
+}
+
+message RangeDescriptor {
+  uint64 range_id = 1;
+  bytes namespace = 2;
+  bytes start_key = 3;
+  // Exclusive; absence represents an unbounded end. Empty remains a valid boundary.
+  optional bytes end_key = 4;
+  uint64 generation = 5;
+  uint64 routing_epoch = 6;
+  repeated ReplicaDescriptor replicas = 7;
+  uint64 leader_replica_id = 8;
+}
+
+message ReplicaDescriptor {
+  uint64 node_id = 1;
+  uint64 replica_id = 2;
+  ReplicaRole role = 3;
+}
+
+enum ReplicaRole {
+  REPLICA_ROLE_UNSPECIFIED = 0;
+  REPLICA_ROLE_VOTER = 1;
+  REPLICA_ROLE_LEARNER = 2;
+}
+
+message GetOperationRequest {
+  AdminRequestHeader header = 1;
+  bytes operation_id = 2;
+}
+
+message GetOperationResponse {
+  Operation operation = 1;
+}
+
+message Operation {
+  bytes operation_id = 1;
+  OperationType type = 2;
+  OperationState state = 3;
+  string phase = 4;
+  uint64 target_node_id = 5;
+  uint64 target_range_id = 6;
+  uint32 retry_count = 7;
+  string terminal_reason = 8;
+}
+
+enum OperationType {
+  OPERATION_TYPE_UNSPECIFIED = 0;
+  OPERATION_TYPE_SPLIT_RANGE = 1;
+  OPERATION_TYPE_CHANGE_REPLICAS = 2;
+  OPERATION_TYPE_DRAIN_NODE = 3;
+  OPERATION_TYPE_BACKUP = 4;
+  OPERATION_TYPE_RESTORE = 5;
+}
+
+enum OperationState {
+  OPERATION_STATE_UNSPECIFIED = 0;
+  OPERATION_STATE_PENDING = 1;
+  OPERATION_STATE_RUNNING = 2;
+  OPERATION_STATE_PAUSED = 3;
+  OPERATION_STATE_NEEDS_OPERATOR = 4;
+  OPERATION_STATE_COMPLETE = 5;
+  OPERATION_STATE_FAILED = 6;
+  OPERATION_STATE_CANCELLED = 7;
+}
+
+message SplitRangeRequest {
+  AdminRequestHeader header = 1;
+  uint64 range_id = 2;
+  uint64 expected_generation = 3;
+  uint64 expected_routing_epoch = 4;
+  bytes split_key = 5;
+}
+
+message ChangeReplicasRequest {
+  AdminRequestHeader header = 1;
+  uint64 range_id = 2;
+  uint64 expected_generation = 3;
+  repeated ReplicaChange changes = 4;
+}
+
+message ReplicaChange {
+  ChangeType type = 1;
+  uint64 node_id = 2;
+}
+
+enum ChangeType {
+  CHANGE_TYPE_UNSPECIFIED = 0;
+  CHANGE_TYPE_ADD_LEARNER = 1;
+  CHANGE_TYPE_PROMOTE_TO_VOTER = 2;
+  CHANGE_TYPE_REMOVE = 3;
+}
+
+message BeginDrainRequest {
+  AdminRequestHeader header = 1;
+  uint64 node_id = 2;
+}
+
+message CancelOperationRequest {
+  AdminRequestHeader header = 1;
+  bytes operation_id = 2;
+}
+
+message CreateBackupRequest {
+  AdminRequestHeader header = 1;
+  string destination = 2;
+  string retention_class = 3;
+}
+
+message BeginRestoreRequest {
+  AdminRequestHeader header = 1;
+  string manifest_uri = 2;
+  bytes manifest_digest = 3;
+  bool acknowledge_data_loss = 4;
+}
+
+message OperationResponse {
+  Operation operation = 1;
+}

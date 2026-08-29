@@ -1,0 +1,103 @@
+# Stoneforge documentation
+
+This directory is the design authority for Stoneforge. It defines the intended semantics, component boundaries, safety invariants, operational expectations, and staged implementation scope for a highly available RocksDB-backed multi-Raft key-value store.
+
+Nothing described here is implemented unless it is explicitly marked **Current** and can be traced to repository code.
+
+## Status vocabulary
+
+| Status | Meaning |
+| --- | --- |
+| **Current** | Backed by code in this repository. |
+| **Proposed** | Intended direction, subject to validation and ADR evolution. |
+| **Open** | A decision is unresolved and must not be treated as a contract. |
+| **Deferred** | Intentionally excluded from the initial distributed release. |
+
+## Recommended reading order
+
+### Product and architecture
+
+1. [System overview](architecture/00-system-overview.md)
+2. [Key model and consistency](architecture/01-key-model-and-consistency.md)
+3. [Routing and control plane](architecture/02-routing-and-control-plane.md)
+4. [Raft replication and membership](architecture/03-raft-replication-and-membership.md)
+5. [Range lifecycle and splits](architecture/04-range-lifecycle-and-splits.md)
+6. [Storage and recovery](architecture/05-storage-and-recovery.md)
+7. [Control plane](architecture/06-control-plane.md)
+8. [Replication and repair](architecture/07-replication-and-repair.md)
+9. [Topology and placement](architecture/08-topology-and-placement.md)
+10. [Security and transport](architecture/09-security-and-transport.md)
+11. [Failure scenarios](architecture/10-failure-scenarios.md)
+12. [Deployment models](architecture/11-deployment-models.md)
+13. [Operations and SLOs](architecture/12-operations-and-slo.md)
+
+### Decisions and protocols
+
+- [Architecture Decision Record index](adr/README.md)
+- [Client gRPC design](api/client-v1.proto)
+- [Internal Raft transport design](api/internal-raft-v1.proto)
+- [Administrative gRPC design](api/admin-v1.proto)
+- [Canonical error model](api/error-model.md)
+- [Security and transport](architecture/09-security-and-transport.md)
+
+The `.proto` files are concrete, non-final design artifacts. They are not connected to the build and do not represent a stable or implemented API.
+
+### Operations
+
+- [Cluster bootstrap](operations/bootstrap.md)
+- [Add and drain a node](operations/add-and-drain-node.md)
+- [Recover a failed replica](operations/recover-failed-replica.md)
+- [Recover metadata quorum](operations/recover-metadata-quorum.md)
+- [Backup and restore](operations/backup-and-restore.md)
+- [Upgrade and rollback](operations/upgrade-and-rollback.md)
+
+### Verification strategy
+
+- [Correctness matrix](testing/correctness-matrix.md)
+- [Fault-injection plan](testing/fault-injection-plan.md)
+- [Compatibility plan](testing/compatibility-plan.md)
+- [Performance methodology](testing/performance-methodology.md)
+
+### Sources
+
+- [Technical references and attribution policy](references.md)
+
+## Initial v1 design boundary
+
+The initial distributed release is designed around:
+
+- byte-oriented namespaced keys and values;
+- ordered half-open key ranges `[start_key, end_key)`;
+- one Raft group per range;
+- a replicated metadata authority;
+- replication factor three as the normal production policy;
+- leader-only writes acknowledged after quorum commit and local durable apply;
+- linearizable leader reads by default;
+- opt-in stale follower reads with applied-position metadata;
+- atomic mutations and batches only when all affected keys belong to one range;
+- automatic size-based range splitting;
+- learner-based replica replacement and joint-consensus membership changes;
+- standalone and embedded packaging over a shared engine.
+
+The following are deferred: cross-range transactions, global serializable snapshots, MVCC history, secondary indexes, range merging, changefeeds, and specialized multi-region replication.
+
+## Documentation ownership rules
+
+A future change that modifies externally visible semantics, on-disk compatibility, consensus behavior, range ownership, failure handling, or operational procedures must update the corresponding design document. A change to an accepted architectural decision must add a superseding ADR rather than silently rewriting history.
+
+Each concept has one authoritative home:
+
+| Concept | Authority |
+| --- | --- |
+| System boundaries and terminology | [System overview](architecture/00-system-overview.md) |
+| Client-visible guarantees | [Key model and consistency](architecture/01-key-model-and-consistency.md) |
+| Range ownership and routing | [Routing and control plane](architecture/02-routing-and-control-plane.md) |
+| Consensus and reconfiguration | [Raft replication and membership](architecture/03-raft-replication-and-membership.md) |
+| Local persistence and crash recovery | [Storage and recovery](architecture/05-storage-and-recovery.md) |
+| Placement and repair automation | [Control plane](architecture/06-control-plane.md) |
+| Deployment packaging and lifecycle | [Deployment models](architecture/11-deployment-models.md) |
+| Health, automation, and readiness | [Operations and SLOs](architecture/12-operations-and-slo.md) |
+| Incident procedures | [Operations documents](operations/) |
+| Durable design rationale | [ADRs](adr/README.md) |
+
+Summaries in other files should link back to the authority instead of redefining the contract.

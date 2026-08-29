@@ -1,0 +1,98 @@
+syntax = "proto3";
+
+// Non-final design contract. This is node-to-node traffic, not a public API.
+package stoneforge.internal.raft.v1;
+
+option java_multiple_files = true;
+option java_package = "io.stoneforge.internal.raft.v1";
+
+service RaftTransportService {
+  // One stream multiplexes bounded Raft traffic for many ranges.
+  rpc Exchange(stream RaftEnvelope) returns (stream RaftEnvelope);
+
+  // Bidirectional acknowledgements permit resumable, flow-controlled snapshot transfer.
+  rpc TransferSnapshot(stream SnapshotTransferRequest)
+      returns (stream SnapshotTransferResponse);
+}
+
+message PeerHeader {
+  string cluster_id = 1;
+  uint64 restore_epoch = 2;
+  uint32 protocol_version = 3;
+  uint64 from_node_id = 4;
+  uint64 to_node_id = 5;
+  bytes message_id = 6;
+}
+
+message RaftEnvelope {
+  PeerHeader header = 1;
+  uint64 range_id = 2;
+  uint64 from_replica_id = 3;
+  uint64 to_replica_id = 4;
+  // Adapter-owned, versioned Raft protocol bytes.
+  bytes payload = 5;
+  uint64 descriptor_generation = 6;
+  uint64 routing_epoch = 7;
+}
+
+enum ChecksumAlgorithm {
+  CHECKSUM_ALGORITHM_UNSPECIFIED = 0;
+  CHECKSUM_ALGORITHM_SHA256 = 1;
+}
+
+message SnapshotTransferRequest {
+  oneof request {
+    SnapshotStart start = 1;
+    SnapshotChunk chunk = 2;
+    SnapshotFinish finish = 3;
+  }
+}
+
+message SnapshotStart {
+  PeerHeader header = 1;
+  bytes operation_id = 2;
+  uint64 operation_lease_epoch = 3;
+  uint64 range_id = 4;
+  uint64 from_replica_id = 5;
+  uint64 to_replica_id = 6;
+  bytes snapshot_id = 7;
+  uint64 descriptor_generation = 8;
+  uint64 routing_epoch = 9;
+  uint64 last_included_index = 10;
+  uint64 last_included_term = 11;
+  uint64 total_bytes = 12;
+  uint64 chunk_size = 13;
+  ChecksumAlgorithm checksum_algorithm = 14;
+  bytes manifest_checksum = 15;
+  // Sender requests resume from this sequence after reconnect; receiver confirms it.
+  uint64 requested_sequence = 16;
+}
+
+message SnapshotChunk {
+  PeerHeader header = 1;
+  bytes operation_id = 2;
+  uint64 operation_lease_epoch = 3;
+  bytes snapshot_id = 4;
+  uint64 sequence = 5;
+  bytes data = 6;
+  bytes chunk_checksum = 7;
+}
+
+message SnapshotFinish {
+  PeerHeader header = 1;
+  bytes operation_id = 2;
+  uint64 operation_lease_epoch = 3;
+  bytes snapshot_id = 4;
+  uint64 final_sequence = 5;
+  bytes full_snapshot_checksum = 6;
+}
+
+message SnapshotTransferResponse {
+  PeerHeader header = 1;
+  bytes snapshot_id = 2;
+  bool accepted = 3;
+  // Next sequence the receiver needs. The sender may reconnect and resume here.
+  uint64 next_sequence = 4;
+  bool complete = 5;
+  string reason = 6;
+}
