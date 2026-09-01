@@ -36,6 +36,9 @@ This documentation status describes design and implementation maturity. An ADR's
 ### Decisions and protocols
 
 - [Architecture Decision Record index](adr/README.md)
+- [Proposed ADR acceptance program](reviews/015-proposed-adr-acceptance-program.md) — decision lifecycle and Gate-B evidence path for ADRs 0007–0016
+- [Gate-A application assessment](reviews/020-assessment-of-review-019-and-gate-a-application.md) — records application of completed Gate-A selections across ADRs and authoritative design sources
+- [ADR decision-package portfolio](decisions/README.md) — Gate-A-complete selected directions; implementation evidence remains planned
 - [Client gRPC design](api/client-v1.proto)
 - [Internal Raft transport design](api/internal-raft-v1.proto)
 - [Administrative gRPC design](api/admin-v1.proto)
@@ -81,7 +84,7 @@ The initial distributed release is designed around:
 - learner-based replica replacement and joint-consensus membership changes;
 - standalone and embedded packaging over a shared engine.
 
-Distributed mutation implementation and production-readiness claims are blocked until the proposed [idempotency retention and garbage-collection ADR](adr/0007-idempotency-retention-and-garbage-collection.md) is accepted with a bounded, crash-safe contract.
+Distributed mutation implementation and production-readiness claims are blocked until the proposed [idempotency retention and garbage-collection ADR](adr/0007-idempotency-retention-and-garbage-collection.md) has an accepted and verified bounded, crash-safe mechanism. Public API stabilization and exposed-server production claims are separately blocked until the [authorization resource-boundary ADR](adr/0008-authorization-resource-boundaries.md) has an accepted and verified enforcement and propagation model. Exposed network clients and distributed node admission also require an accepted and verified [bootstrap discovery and authentication protocol](adr/0015-bootstrap-discovery-and-authentication.md). Distributed writes and stable client/internal size contracts require an accepted and verified [resource-limits and admission contract](adr/0016-resource-limits-and-admission-contract.md). The selected Gate-A directions for all remaining Proposed ADRs are recorded in their ADR bodies and decision packages and are applied across the authoritative architecture, API, operations, error, compatibility, and verification sources; [review 020](reviews/020-assessment-of-review-019-and-gate-a-application.md) assesses that full source application. The [ADR acceptance program](reviews/015-proposed-adr-acceptance-program.md) defines the required Gate-B evidence and acceptance gates. Neither Gate-A completion nor this documentation application lifts a blocker.
 
 The following are deferred: cross-range transactions, global serializable snapshots, MVCC history, secondary indexes, range merging, changefeeds, and specialized multi-region replication.
 

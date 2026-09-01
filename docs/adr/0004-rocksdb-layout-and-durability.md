@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-08-29
+- **Superseded in part by:** [ADR 0013](0013-raft-log-backend-and-io-isolation.md) reopens only the physical Raft-log backend; RocksDB state-machine durability and logical separation remain accepted.
 
 ## Context
 

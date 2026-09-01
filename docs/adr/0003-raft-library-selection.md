@@ -1,6 +1,6 @@
 # ADR 0003: Raft library selection
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-08-29
 
 ## Context
@@ -30,6 +30,7 @@ A candidate must demonstrate:
 4. Support for required membership and leader-transfer operations, or a clear extension path.
 5. Testability under deterministic clocks, message loss, duplication, reordering, and partitions.
 6. A license, maintenance posture, and dependency footprint acceptable for the project.
+7. PreVote or a documented equivalent that prevents avoidable term inflation and incumbent disruption when an isolated follower rejoins. CheckQuorum support is evaluated separately as a complementary leader self-demotion/readiness mechanism, not as a substitute for PreVote. The candidate must expose deterministic-tick behavior and enough state to test both mechanisms with leader readiness.
 
 ## Alternatives
 
@@ -53,3 +54,4 @@ A candidate must demonstrate:
 - The specific Raft library and version.
 - Event-loop ownership, threading, batching, and message serialization format.
 - Snapshot transfer chunking, encryption, compression, and rate limits.
+- Whether and how CheckQuorum is enabled after its interaction with leader readiness, partitions, and any future lease-based optimization is tested.

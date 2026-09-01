@@ -11,22 +11,22 @@ V1 should use one RocksDB database directory per node. Logical separation may us
 | Logical area | Contents | Durability role |
 | --- | --- | --- |
 | `user/<range_id>` | User key/value state for one range. | Materialized committed state. |
-| `meta/<range_id>` | Descriptor, lifecycle, applied index/term, retained idempotency state and GC progress, snapshot manifest. | Fences apply/recovery. |
-| `raftlog/<range_id>` | Raft entries and log truncation markers, if RocksDB-backed. | Reconstructs consensus suffix. |
+| `meta/<range_id>` | Descriptor, lifecycle, applied index/term, session/sequence ledger records, high-water/floor tombstones and replicated GC progress, snapshot manifest, and `BackupPin` records. | Fences apply/recovery and proof/artifact retention. |
+| `raftlog/<range_id>` | Logical Raft entries and truncation markers; physical backend remains open in [ADR 0013](../adr/0013-raft-log-backend-and-io-isolation.md). | Reconstructs consensus suffix. |
 | `system` | System range state and local bootstrap metadata. | Directory/control-plane state. |
 
 This table is logical, not a promise of a particular column-family schema. Internal metadata must be versioned, checksummed where practical, and written through code paths that use the same byte ordering specification as [the key model](01-key-model-and-consistency.md).
 
 A production layout needs independent disk-capacity accounting for Raft log, RocksDB WAL, SST files, snapshots/checkpoints, and temporary snapshot-install files. Letting any one consume the volume until RocksDB reports an opaque I/O failure turns a controlled unavailability event into recovery ambiguity.
 
-> **Open decision — Raft log backend:** using RocksDB for the Raft log simplifies deployment but couples consensus-log latency/compaction to LSM behavior; a dedicated append-only log isolates this path but adds recovery coordination. V1 must select one and publish its fsync and truncation rules in an ADR.
+> **Proposed/not-implemented C2 methodology — no backend selection:** [ADR 0013](../adr/0013-raft-log-backend-and-io-isolation.md) approves an evidence-driven comparison but intentionally selects neither a RocksDB-backed log nor a dedicated append-only backend or device layout. The comparison must evaluate append/hard-state durability, fsync, truncation, snapshot/restart recovery, hot-to-cold interference, control-path fairness, corruption handling, migration, and rollback using the resource/admission assumptions from ADR 0016. Neither candidate may be represented as the production backend, and production storage formats remain unfrozen pending evidence and a later explicit selection.
 
 ## Atomic apply boundary
 
 For a committed Raft entry at index `i`, the state-machine apply operation is one synchronous RocksDB `WriteBatch` (or an equivalently crash-atomic primitive) containing:
 
 - all user puts/deletes for the command;
-- deterministic conditional/batch result, retained idempotency record, and any replicated idempotency-GC progress selected by ADR 0007;
+- deterministic conditional/batch result; the proposed session/sequence ledger record or durable floor/tombstone; and any replicated idempotency-GC progress, all in the same atomic apply boundary;
 - the range's `applied_index = i` and `applied_term`;
 - any range-local lifecycle change caused by the entry; and
 - any required durable response metadata.
@@ -87,7 +87,7 @@ Creation uses a RocksDB-consistent checkpoint/flush strategy that yields a state
 
 Never install a snapshot by copying its files over a live RocksDB directory. Never delete the only valid local snapshot/log prefix until the successor manifest and durable install marker exist.
 
-> **Open decision — backups and disaster recovery:** V1 needs an external, encrypted, integrity-checked backup format, retention schedule, and restore authority model. A RocksDB filesystem copy is not by itself a distributed backup or proof of a consistent multi-range point-in-time restore.
+> **Proposed/not-implemented sealed backup contract:** a range acknowledges a backup seal only after it has fsynced an immutable range snapshot manifest and durably created a `BackupPin` for the manifest, checkpoint files, and required log prefix. The pin is referenced by the metadata backup operation and protects its artifacts through sealed/complete closure or safe abandonment cleanup; topology work must transfer/verify an equivalent artifact or defer deletion. Object uploads occur only after this local seal, and a complete manifest closes atomically only after independent verification of every listed object. A RocksDB filesystem copy is not by itself a distributed backup or proof of a consistent multi-range point-in-time restore.
 
 ## Operational safety and verification
 

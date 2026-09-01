@@ -33,7 +33,7 @@ The V1 protocol uses a replicated parent fence, then bootstraps both children fr
 2. **Prepare replicas.** The parent leader verifies the plan against its current descriptor and may add/catch up required replicas before beginning. No child serves client traffic yet.
 3. **Fence in parent Raft.** The parent leader proposes `SplitFence(P, S, L, R, plan_id)` as a normal Raft entry. It is ordered after every pre-existing parent mutation. Once committed, the parent changes its replicated lifecycle state to `SPLIT_FENCED`: it rejects new user mutations (or returns retry) rather than admitting commands that could race the cutover.
 4. **Materialize a cut.** Every parent replica applies the fence after all earlier entries. The leader creates a checkpoint/snapshot at `fence_index`, including only `[parent.start, S)` for `L` and `[S, parent.end)` for `R`, plus matching descriptor/configuration metadata. Children must not receive parent-internal keys, deduplication records outside their necessary retained scope, or a different comparator.
-5. **Bootstrap child Raft groups.** Each child starts with a genesis configuration matching its intended initial voters and the fenced snapshot as state at its initial index. It elects/establishes a leader and verifies quorum availability. This is a new Raft group, not a continuation of the parent log.
+5. **Bootstrap child Raft groups.** Each child starts with a genesis configuration matching its intended initial voters and the fenced snapshot as state at its initial index. It elects/establishes a leader and verifies quorum availability. The snapshot partitions retained idempotency ledger records by mutation key, so exactly one child owns and can resolve each retained identity; it also preserves the record's authorization binding for authorize-before-replay. This is a new Raft group, not a continuation of the parent log.
 6. **Publish atomically in directory.** A system-range transaction replaces serving descriptor `P` with serving `L` and `R` at a new routing epoch, recording parent lineage and `fence_index`. It is permitted only after durable child readiness evidence is available.
 7. **Retire parent.** Parent replicas return `RANGE_MOVED` for all user requests and retain enough split/tombstone metadata to redirect stale clients. After a defined retention period and no administrative hold, they compact/remove parent state.
 
@@ -82,6 +82,8 @@ A client mutation that times out during the fence/cutover is indeterminate. Its 
 ## Descriptor and routing rules during transitions
 
 `PREPARING` descriptors are not client-serving. The directory publishes only the old parent until it can atomically publish both children. There is therefore no committed directory view in which a key is owned by neither range or both ranges.
+
+A proposed sealed backup can interlock with this lifecycle. After its metadata cut is durably `SEALED`, the original parent snapshot, manifest, required log prefix, and checkpoint files remain under `BackupPin` ownership even if this split proceeds before upload completion. Parent retirement, move, repair, drain, replica deletion, and cleanup must not delete or substitute those artifacts; restore uses the original pinned parent cut. This remains Proposed/not implemented and does not authorize early barrier release before Gate-B evidence.
 
 After publication, the following holds:
 

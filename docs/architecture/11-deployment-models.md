@@ -56,7 +56,7 @@ Placement uses physical/process failure domains rather than API packaging:
 - containers on one host are not independent host failure domains;
 - shared storage can correlate otherwise separate nodes.
 
-A cluster must report topology violations and must not call three co-located embedded replicas an RF=3 production-safe placement.
+The sole proposed production profile is RF=3 data voters and RF=3 metadata voters, each with one voter in each of three verified zones and no shared storage for metadata bootstrap. Labels or storage independence that are missing, duplicate, stale, dishonest, or unverifiable fail closed. A cluster must report topology violations and `UnsafeTopology`, and must not call rack-, host-, single-/two-domain, or three co-located embedded replicas a production-safe placement; those profiles remain development/test only pending a separately evidenced decision.
 
 ## Migration between profiles
 

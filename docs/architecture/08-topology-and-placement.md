@@ -6,7 +6,7 @@ Stoneforge places metadata voters and data replicas by declared failure domains,
 
 ## Placement policy
 
-For an RF=3 data range, the default hard rule is one voter per zone. When zones are unavailable, the range remains under-replicated rather than silently placing multiple voting replicas in one zone. A policy may use `rack` as an additional anti-affinity level, but it must not claim availability beyond the least-independent label.
+The sole proposed production profile is RF=3 data voters and RF=3 metadata voters across three distinct, verified zones, with one voter per zone and no shared storage for metadata bootstrap. When a required zone is unavailable or labels are missing, duplicate, stale, dishonest, or otherwise unverifiable, placement fails closed: the range remains visibly under-replicated rather than silently placing multiple voters in one zone. Rack or host anti-affinity may be an additional constraint but is not a production replacement for zone independence. One-/two-domain, rack-, host-, and co-located RF=3 modes are development-only and report `UnsafeTopology`. This is Proposed/not implemented under [ADR 0011](../adr/0011-production-topology-profiles.md).
 
 The metadata range has stronger placement requirements: its voters must occupy distinct zones, and a production cluster must not bootstrap all metadata voters on a shared storage system. An operator can use a `maintenance` or `drain` exclusion to prevent new placements on a node, but existing healthy voters move only through the normal learner-and-joint-consensus workflow.
 
@@ -23,7 +23,7 @@ Soft goals balance disk utilization, incoming copy load, and range count. Soft g
 | `Unavailable` | No | Suspect | Health is insufficient; repair policy decides after confirmation. |
 | `Tombstoned` | No | Never serve | Identity is barred from rejoining without an explicit replacement workflow. |
 
-A node transition is committed in metadata, audited, and visible as an operation. The scheduler does not infer `Draining` from process exit, nor treat a restart as a new node. Replacing hardware requires a new node ID; copying a data directory to a different identity is unsafe.
+A node transition is committed in metadata, audited, and visible as an operation. The scheduler does not infer `Draining` from process exit, nor treat a restart as a new node. Replacing hardware requires a new node ID, a current metadata-authorized single-use enrollment token, and learner/joint-consensus admission; copying a data directory to a different identity is unsafe.
 
 ## Capacity and admission control
 

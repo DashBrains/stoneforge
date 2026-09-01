@@ -62,7 +62,7 @@ sequenceDiagram
 
 The exact ordering of local log fsync, follower acknowledgements, and response must be specified in the storage implementation, but it may not acknowledge a Raft append whose persistence will be forgotten after a power loss. See [storage and recovery](05-storage-and-recovery.md).
 
-For a `LINEARIZABLE` read, the leader performs ReadIndex/quorum confirmation in its current term, obtains a safe committed index, waits until its state machine has applied through that index, then reads. It does not use a local RocksDB read merely because it was recently leader. The fuller safety discussion is in Ongaro's [dissertation](https://web.stanford.edu/~ouster/cgi-bin/papers/OngaroPhD.pdf).
+For a `LINEARIZABLE` read, a newly elected leader is not read-ready until it has committed an entry in its current term—normally a no-op—or the selected Raft library demonstrates an equivalent safe-read proof. After that precondition, the leader performs ReadIndex/quorum confirmation in its current term, obtains a safe committed index, waits until its state machine has applied through that index, then reads. Before it is read-ready, it defers the request or returns `RETRY_LATER`; it never serves a local RocksDB read or silently weakens consistency merely because it was recently leader. The fuller safety discussion is in Ongaro's [dissertation](https://web.stanford.edu/~ouster/cgi-bin/papers/OngaroPhD.pdf).
 
 ## Membership changes: learner then joint consensus
 
@@ -85,7 +85,7 @@ flowchart LR
     F --> G[A is removed]
 ```
 
-For example, replacing `A` with `D` transitions from `{A,B,C}` to joint `{A,B,C} ∪ {B,C,D}`, then to `{B,C,D}`. The joint phase prevents a quorum of an old configuration and a disjoint quorum of a new configuration from both making progress.
+For example, replacing `A` with `D` transitions from `{A,B,C}` to joint `{A,B,C} ∪ {B,C,D}`, then to `{B,C,D}`. The joint phase prevents a quorum of an old configuration and a disjoint quorum of a new configuration from both making progress. The range Raft log is authoritative for these committed configurations. The proposed publication workflow records a durable `ReconfigurationIntent` but reconciles it to committed range truth after retries, crashes, or leader changes. A catching-up learner may be published as `LEARNER, serving=false`; a committed `ConfigJoint` descriptor identifies that exact joint `raft_configuration_id`, marks a final-removal candidate `DRAINING, serving=false`, and allocates a new generation/epoch; a committed `ConfigFinal` descriptor identifies the final configuration and fences/removes former voters from selection. At most one unfinalized voter transition exists per range. These phase mappings remain Proposed/not implemented under [ADR 0012](../adr/0012-reconfiguration-publication-and-fencing.md); metadata intent alone cannot alter the active quorum.
 
 Important prohibitions:
 

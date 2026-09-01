@@ -1,6 +1,7 @@
 syntax = "proto3";
 
-// Non-final design contract. No generated-code compatibility promise is implied yet.
+// Proposed, non-final design contract. No generated-code compatibility promise is implied.
+// Encoded request/response bounds and all rejection details remain unimplemented.
 package stoneforge.client.v1;
 
 option java_multiple_files = true;
@@ -17,7 +18,7 @@ service KeyValueService {
 }
 
 message RequestHeader {
-  // Opaque ID for tracing. Mutations additionally require a stable idempotency key.
+  // Opaque tracing ID. It is not a mutation identity.
   bytes request_id = 1;
   string cluster_id = 2;
   uint64 restore_epoch = 3;
@@ -30,8 +31,16 @@ message RequestHeader {
   uint64 routing_epoch = 8;
 }
 
+// Proposed durable mutation identity. The caller creates and persists session_id
+// across process and connection restarts for as long as it needs retry safety.
+// sequence is monotonically increasing within that durable session. This API is
+// not final and does not select retention duration, format, or post-expiry wire behavior.
+message MutationIdentity {
+  bytes session_id = 1;
+  uint64 sequence = 2;
+}
+
 enum ReadConsistency {
-  // Rejected with INVALID_ARGUMENT; every read must select a mode explicitly.
   READ_CONSISTENCY_UNSPECIFIED = 0;
   READ_CONSISTENCY_LINEARIZABLE = 1;
   READ_CONSISTENCY_SERIALIZABLE = 2;
@@ -40,27 +49,21 @@ enum ReadConsistency {
 }
 
 message StalenessBound {
-  // Every non-zero bound must be satisfied; zero leaves that dimension unspecified.
+  // Gate-A-selected Proposed semantics: max_age_ms is required and nonzero for
+  // BOUNDED_STALENESS. It bounds local monotonic replication-evidence age,
+  // never wall-clock value age. A nonzero max_index_lag is conjunctive.
   uint64 max_age_ms = 1;
   uint64 max_index_lag = 2;
 }
 
 enum ScanDirection {
-  // Rejected with INVALID_ARGUMENT.
   SCAN_DIRECTION_UNSPECIFIED = 0;
   SCAN_DIRECTION_FORWARD = 1;
   SCAN_DIRECTION_REVERSE = 2;
 }
 
-message LookupRangeRequest {
-  RequestHeader header = 1;
-  bytes key = 2;
-}
-
-message LookupRangeResponse {
-  RangeDescriptor descriptor = 1;
-  ResponseHeader header = 2;
-}
+message LookupRangeRequest { RequestHeader header = 1; bytes key = 2; }
+message LookupRangeResponse { RangeDescriptor descriptor = 1; ResponseHeader header = 2; }
 
 message GetRequest {
   RequestHeader header = 1;
@@ -68,35 +71,25 @@ message GetRequest {
   ReadConsistency consistency = 3;
   StalenessBound staleness = 4;
 }
-
-message GetResponse {
-  bytes value = 1;
-  bool found = 2;
-  ResponseHeader header = 3;
-}
+message GetResponse { bytes value = 1; bool found = 2; ResponseHeader header = 3; }
 
 message PutRequest {
   RequestHeader header = 1;
   bytes key = 2;
   bytes value = 3;
-  // Stable for retries of the same logical mutation.
+  // Legacy placeholder retained while this non-final contract evolves.
   bytes idempotency_key = 4;
+  MutationIdentity mutation_identity = 5;
 }
-
-message PutResponse {
-  ResponseHeader header = 1;
-}
+message PutResponse { ResponseHeader header = 1; }
 
 message DeleteRequest {
   RequestHeader header = 1;
   bytes key = 2;
   bytes idempotency_key = 3;
+  MutationIdentity mutation_identity = 4;
 }
-
-message DeleteResponse {
-  bool previously_present = 1;
-  ResponseHeader header = 2;
-}
+message DeleteResponse { bool previously_present = 1; ResponseHeader header = 2; }
 
 message CompareAndSetRequest {
   RequestHeader header = 1;
@@ -106,13 +99,9 @@ message CompareAndSetRequest {
   bool replacement_present = 5;
   bytes replacement_value = 6;
   bytes idempotency_key = 7;
+  MutationIdentity mutation_identity = 8;
 }
-
-message CompareAndSetResponse {
-  // False is returned as a successful RPC with no mutation; transport failures remain indeterminate.
-  bool applied = 1;
-  ResponseHeader header = 2;
-}
+message CompareAndSetResponse { bool applied = 1; ResponseHeader header = 2; }
 
 message ScanRequest {
   RequestHeader header = 1;
@@ -124,12 +113,7 @@ message ScanRequest {
   StalenessBound staleness = 6;
   ScanDirection direction = 7;
 }
-
-message KeyValue {
-  bytes key = 1;
-  bytes value = 2;
-}
-
+message KeyValue { bytes key = 1; bytes value = 2; }
 message ScanResponse {
   repeated KeyValue entries = 1;
   bool more = 2;
@@ -141,8 +125,8 @@ message BatchRequest {
   RequestHeader header = 1;
   repeated BatchOperation operations = 2;
   bytes idempotency_key = 3;
+  MutationIdentity mutation_identity = 4;
 }
-
 message BatchOperation {
   oneof operation {
     PutOperation put = 1;
@@ -150,16 +134,8 @@ message BatchOperation {
     CompareAndSetOperation compare_and_set = 3;
   }
 }
-
-message PutOperation {
-  bytes key = 1;
-  bytes value = 2;
-}
-
-message DeleteOperation {
-  bytes key = 1;
-}
-
+message PutOperation { bytes key = 1; bytes value = 2; }
+message DeleteOperation { bytes key = 1; }
 message CompareAndSetOperation {
   bytes key = 1;
   bool expected_present = 2;
@@ -167,17 +143,26 @@ message CompareAndSetOperation {
   bool replacement_present = 4;
   bytes replacement_value = 5;
 }
-
-message BatchResponse {
-  // All operations commit atomically in order. A failed predicate aborts the whole batch
-  // with CONDITION_FAILED and applies no mutations.
-  ResponseHeader header = 1;
-}
+message BatchResponse { ResponseHeader header = 1; }
 
 enum IdempotencyOutcome {
   IDEMPOTENCY_OUTCOME_UNSPECIFIED = 0;
   IDEMPOTENCY_OUTCOME_APPLIED = 1;
   IDEMPOTENCY_OUTCOME_REPLAYED = 2;
+}
+
+// Proposed freshness proof metadata. evidence_age_ms is elapsed local monotonic
+// time since receipt of qualifying authenticated leader/commit evidence for the
+// current assignment, descriptor, and term. It is never wall-clock value age.
+enum ReplicationEvidenceKind {
+  REPLICATION_EVIDENCE_KIND_UNSPECIFIED = 0;
+  REPLICATION_EVIDENCE_KIND_AUTHENTICATED_LEADER_COMMIT = 1;
+}
+message ReplicationEvidence {
+  bool present = 1;
+  ReplicationEvidenceKind kind = 2;
+  uint64 evidence_age_ms = 3;
+  uint64 evidence_commit_index = 4;
 }
 
 message ResponseHeader {
@@ -186,25 +171,39 @@ message ResponseHeader {
   uint64 routing_epoch = 3;
   uint64 serving_replica_id = 4;
   uint64 applied_index = 5;
+  // Replica-local current commit knowledge; bounded-read qualification uses the
+  // separately linked replication_evidence.evidence_commit_index.
   uint64 known_commit_index = 6;
-  uint64 observed_age_ms = 7;
-  IdempotencyOutcome idempotency_outcome = 8;
+  IdempotencyOutcome idempotency_outcome = 7;
+  uint64 restore_epoch = 8;
+  ReplicationEvidence replication_evidence = 9;
+  uint64 policy_revision = 10;
 }
 
+enum DescriptorPhase {
+  DESCRIPTOR_PHASE_UNSPECIFIED = 0;
+  DESCRIPTOR_PHASE_LEARNER = 1;
+  DESCRIPTOR_PHASE_JOINT = 2;
+  DESCRIPTOR_PHASE_FINAL = 3;
+}
 message RangeDescriptor {
   uint64 range_id = 1;
   bytes namespace = 2;
   bytes start_key = 3;
-  // Exclusive; absence represents an unbounded end. Empty remains a valid boundary.
   optional bytes end_key = 4;
   uint64 generation = 5;
   uint64 routing_epoch = 6;
   repeated ReplicaDescriptor replicas = 7;
   uint64 leader_replica_id = 8;
+  uint64 restore_epoch = 9;
+  bytes raft_configuration_id = 10;
+  DescriptorPhase phase = 11;
+  bytes transition_id = 12;
 }
-
 message ReplicaDescriptor {
   uint64 node_id = 1;
   uint64 replica_id = 2;
   string address = 3;
+  bool serving = 4;
+  bool locally_fenced = 5;
 }

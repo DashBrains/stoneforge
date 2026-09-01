@@ -6,9 +6,9 @@ A Stoneforge user-data range is a contiguous key interval replicated by a leader
 
 ## Request semantics
 
-A client discovers a range descriptor from the [metadata range](06-control-plane.md), then sends a request with the range ID, descriptor generation, cluster ID, restore epoch, deadline, and request ID.
+A client discovers a range descriptor from the [metadata range](06-control-plane.md), then sends a request with the range ID, descriptor generation, routing epoch, cluster ID, restore epoch, deadline, durable session/sequence identity, and request ID.
 
-* **Write:** the leader validates the generation and authorization, appends the operation with its idempotency token, waits for quorum durability, applies it in log order, and returns the committed revision. After an unknown outcome, a client retries the same request ID. Within the retained horizon defined by [ADR 0007](../adr/0007-idempotency-retention-and-garbage-collection.md), the range returns the original result rather than applying it twice; post-expiry behavior remains a release-blocking decision.
+* **Write:** the leader validates generation, routing/restore epochs, and the complete logical-resource authorization before proposal; it appends the operation with its durable session/sequence identity, waits for quorum durability, applies it in log order, and returns the committed revision. On retry, it authenticates and applies current authorization before releasing a same-identity/same-fingerprint ledger result; a denial conceals record existence, is audited, and is never proposed anew. Within the retained horizon, the range returns the original result rather than applying it twice; after the replicated floor it returns proposed `IDEMPOTENCY_EXPIRED` rather than treating it as new work.
 * **Linearizable read:** the leader confirms leadership with a quorum (or uses a valid lease based on the consensus protocol), then serves no older than the committed index.
 * **Stale read:** an explicitly opted-in follower read carries its applied revision and staleness estimate. It must never be presented as linearizable.
 * **Conditional write:** compare-and-set predicates are evaluated in the replicated state machine, not at the client, and are part of the same committed entry as the mutation.
@@ -33,12 +33,12 @@ Automation has a per-cluster concurrency cap, per-node ingress/egress limits, pe
 
 ## Repair checkpoints and fencing
 
-Each repair operation stores source, target, range generation, snapshot index, byte counts, checksum result, phase, retry count, and an expiring worker lease. A new worker resumes only from a persisted checkpoint after confirming the same cluster ID and restore epoch. Node-local copy processes are fenced by the operation lease and range membership generation. This prevents a late process from completing an obsolete copy after a drain, restore, or leadership change.
+Each repair operation stores source, target, range generation, snapshot index, byte counts, checksum result, phase, retry count, and a monotonically versioned, durable worker lease. Grant, renewal, revocation, and reassignment are committed metadata transitions. A new worker resumes only from a persisted checkpoint after confirming the same cluster ID and restore epoch. Receivers validate the lease epoch during transfer and again before irreversible snapshot activation, learner promotion, or operation finalization. Node-local copy processes are also fenced by current range assignment and permanent removal/tombstone state. This prevents a late process from completing an obsolete copy after a drain, restore, leadership change, or lease reassignment.
 
 The planned metrics are under-replicated range count, learner catch-up lag, snapshot duration, repair throughput, repair pauses by reason, failed verification count, and time-to-restored-redundancy. Audit logs record why a repair was initiated and any automatic action that was declined.
 
-## Durability assumptions and SLOs
+## Durability assumptions and evidence
 
-The design target is to restore a single lost replica of an RF=3 range to RF=3 within 60 minutes for 99% of incidents, provided a healthy source, eligible target capacity, network headroom, and metadata quorum exist. The target does **not** apply when two voting replicas are lost, the only surviving copy is corrupt, or an operator pauses repairs. These bounds must be validated by the [performance methodology](../testing/performance-methodology.md) before being published as a service commitment.
+Repair preserves quorum, learner catch-up, placement, and verification invariants; it does not assert a numerical restoration objective. Recovery duration, throughput, and foreground impact must be measured and retained using the [performance methodology](../testing/performance-methodology.md) before any service objective is published. The proposed production profile remains RF=3 with one verified-zone voter per range; if no eligible target exists, the range remains visibly under-replicated and the operation requires operator attention.
 
 For recovery workflows, see [recover a failed replica](../operations/recover-failed-replica.md) and [add and drain a node](../operations/add-and-drain-node.md). Failure handling is catalogued in [Failure scenarios](10-failure-scenarios.md).

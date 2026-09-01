@@ -34,7 +34,7 @@ V1 excludes:
 - range merges, online encryption-key rotation, changefeeds, geo-replicated asynchronous disaster recovery, and arbitrary user-defined comparators;
 - “best effort” acknowledgement semantics. A successful strong write means quorum commitment and durable application as defined in [storage and recovery](05-storage-and-recovery.md).
 
-> **Open decision — tenancy and quotas:** namespace encoding, authentication, and per-tenant limits are not yet specified. They must be fixed before an externally consumable API is frozen.
+> **Gate-A-selected Proposed boundary — tenancy and quotas:** [ADR 0008](../adr/0008-authorization-resource-boundaries.md) selects metadata-versioned namespace/action/span client policy, distinct range-assignment peer capability, and current authorization before retained-result disclosure. [ADR 0016](../adr/0016-resource-limits-and-admission-contract.md) selects a committed versioned resource-limit profile and layered enforcement. Credential field/wire details, optional external identity integration, namespace-administration product shape, numerical quotas, and any per-tenant product remain non-final and must be resolved and verified before an externally consumable API is frozen.
 
 ## Architectural shape
 

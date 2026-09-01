@@ -1,6 +1,6 @@
 # ADR 0006: Transaction scope
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-08-29
 
 ## Context

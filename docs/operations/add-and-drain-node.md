@@ -7,13 +7,13 @@ Adding capacity and removing a node use the same conservative membership transit
 ## Add a node
 
 1. Review cluster health. Require metadata quorum, no active restore, no unresolved corruption alert, and enough healthy source replicas for any planned moves.
-2. Provision a new, empty durable data directory. Generate a new node ID and a peer certificate bound to that ID and the current cluster ID. Do not reuse an ID, certificate, or disk directory from a retired node.
-3. Assign accurate `region`, `zone`, `rack`, and storage labels. Confirm the node has repair reserve after the largest eligible range copy and that its protocol version is accepted by the cluster.
-4. Start the node in `Joining`. Verify its mTLS identity, clock, disk health, capacity report, and observed metadata restore epoch.
-5. Commit its registration in metadata, changing it to `Active` only after the identity and endpoint checks pass. Observe the placement explanation before allowing automated assignments.
-6. Let rebalancing add at most the configured number of learners. Monitor foreground latency, source/target bandwidth, disk reserve, snapshot checksum, and learner applied-index lag.
+2. Provision a new, empty durable data directory. Generate a new node ID and cluster-CA-chained peer certificate bound to that ID and the current cluster ID. Obtain a one-time enrollment token through a separately authorized, quorum-backed admin operation; distribute it out of band and never log it. Do not reuse an ID, certificate, token, or disk directory from a retired node.
+3. Assign accurate `region`, `zone`, `rack`, and storage labels. Confirm authenticated topology validation recognizes the required distinct zone, the node has repair reserve after the largest eligible range copy, and its protocol/profile version is compatible with the cluster and recovery tooling.
+4. Start the node in `Joining`. Verify its mTLS identity, directory-instance binding, disk health, capacity report, and observed metadata restore epoch. The metadata quorum consumes the enrollment token before learner assignment; the token alone never changes membership.
+5. Commit registration and learner assignment through a fenced operation. Change the node to `Active` only after identity, endpoint, topology, and committed configuration checks pass. Observe the placement explanation before allowing assignments.
+6. Rebalancing uses a durable transition ID: add a non-serving learner, validate snapshot/log catch-up, publish each committed learner/joint/final descriptor phase atomically with its routing epoch, and fence a removed replica only after final configuration. Monitor foreground latency, source/target bandwidth, disk reserve, snapshot checksum, learner applied-index lag, transition reconciliation, and fence state.
 
-A planned `stoneforgectl node join` command would return a request and operation ID. It is **not yet implemented**. Retrying an unknown request must query that ID rather than starting a second join.
+A planned `stoneforgectl node join` command would use a separately authorized enrollment-token operation and return an operation ID. It is **not yet implemented**. Retrying an unknown request must query that ID rather than starting a second join.
 
 ## Drain a node
 
@@ -28,10 +28,10 @@ A planned `stoneforgectl node join` command would return a request and operation
 
 1. Create a named drain operation with the node ID, reason, concurrency cap, bandwidth cap, and deadline. Metadata commits the node state as `Draining`, which immediately stops new placements.
 2. Generate and review the durable move plan. For each range, display source, target, fault-domain comparison, current RF, source health, estimated bytes, and whether its removal would affect a quorum.
-3. Execute moves in small batches. Each target is a learner, receives a checksummed snapshot/log stream, catches up, and is promoted via joint consensus before the source replica is removed.
-4. Pause automatically when foreground p99 latency, disk reserve, replication lag, metadata health, or the disruption budget exceeds the configured guardrail. Pausing preserves checkpoints; it does not abandon completed safe transitions.
-5. Complete only when the node owns no voter or learner replicas, no active copy stream remains, and metadata confirms a current descriptor generation for every moved range.
-6. Mark the node `Maintenance` or `Tombstoned`, revoke/fence its peer identity as appropriate, then stop the process. Wipe or repurpose disks only after the operation record and a post-drain backup are retained according to policy.
+3. Execute moves in small batches. Each target is a non-serving learner, receives a checksummed snapshot/log stream, catches up, and advances through committed joint then final configuration. Publish each phase with its configuration identity, descriptor generation, and routing epoch; do not infer final membership from intent or a matching generation alone.
+4. Before removing a source or deleting its local artifacts, check active backup pins. A full-duration backup barrier remains normative; a proposed sealed pin is not a basis for early release before Gate B. Pause automatically when foreground p99 latency, disk reserve, replication lag, metadata health, topology validation, pin preservation, or the disruption budget exceeds a guardrail. Pausing preserves checkpoints; it does not abandon completed safe transitions.
+5. Complete only when the node owns no voter or learner replicas, no active copy stream remains, every removal has a durable local fence, and metadata confirms the final configuration/descriptor view for every moved range.
+6. Mark the node `Maintenance` or `Tombstoned`, revoke/fence its peer identity and any unused enrollment token as appropriate, then stop the process. Wipe or repurpose disks only after the operation record, fence evidence, pin checks, and a post-drain backup are retained according to policy.
 
 ## Cancellation and failure
 

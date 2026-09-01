@@ -67,7 +67,7 @@ On failure it returns `STALE_ROUTE`, `RANGE_MOVED`, `NOT_LEADER`, or `RANGE_UNAV
 
 Once a split boundary or ownership transition is committed, successor descriptors advance their generations and the global routing epoch. The parent refuses requests whose key belongs to a child under the new view. This prevents an old client from writing the parent after the child has become authoritative.
 
-The initial design therefore uses both a globally monotonic routing epoch and a per-descriptor generation. A future ADR may remove the global epoch if measurement proves that its serialization cost outweighs the simpler multi-descriptor consistency model.
+The proposed transition contract uses both a globally monotonic routing epoch and a per-descriptor generation. In one system-range transaction, the directory conditionally allocates `next_routing_epoch`, assigns it to every descriptor in the atomic change set, records the transaction ID and descriptor digests, and persists the successor counter. The durable epoch identity is `(restore_epoch, routing_epoch)`; epoch zero is never published, retries reuse their transaction ID rather than guessing an epoch, and exhaustion fails closed rather than wrapping. A matching generation proves only the descriptor's published phase, not that a joint configuration is final. This remains Proposed/not implemented under [ADR 0009](../adr/0009-routing-epoch-allocation.md).
 
 ## Control-plane responsibilities
 
@@ -81,15 +81,17 @@ The control plane maintains intent and admission; the data plane realizes it.
 | Decommission node | All replicas have been moved or removed through their owning ranges. |
 | Mark node unavailable | May influence placement; it does not change a range quorum or elect a leader. |
 
+The Gate-A-selected Proposed publication relationship in [ADR 0012](../adr/0012-reconfiguration-publication-and-fencing.md) maps learner, committed `ConfigJoint`, committed `ConfigFinal`, and cleanup phases to explicit descriptor roles, `raft_configuration_id`, generation/epoch advances, and client fences. Metadata intent remains orchestration only and never substitutes for the range's committed Raft configuration. This mapping remains release-blocking, unimplemented, and non-stable until Gate B.
+
 A scheduler may use heartbeats, capacity, and failure-domain labels, but liveness observations are advisory. Only committed membership determines a Raft quorum. Node IDs must be stable, unique, and tied to authenticated transport identities.
 
-> **Open decision — discovery and authentication:** V1 needs a signed/bootstrap-pinned system-range endpoint list and mutual node authentication. Without that, a client cannot safely distinguish a helpful redirect from a topology spoof.
+> **Proposed/not-implemented bootstrap contract:** first formation is operator-rooted: an operator distributes a cluster CA, cluster ID, and one-time genesis token out of band to the initial voters. A quorum-worth of matching genesis proofs may form and consume that token exactly once. Once formed, the metadata quorum is the authority for single-use enrollment tokens: it validates, consumes, revokes, and audits them in current linearizable metadata before learner assignment; tokens never alter quorum membership directly. Clients validate the configured CA chain, cluster ID, and restore epoch on every response and redirect. Directory-instance and node-key bindings reject copied identities. This design remains Proposed and blocked on Gate-B evidence under [ADR 0015](../adr/0015-bootstrap-discovery-and-authentication.md).
 
 ## Failure behavior
 
 - If the directory is unavailable but a client has a cached descriptor, it may continue range operations until a range rejects the epoch; it cannot safely discover a newly split/moved range.
 - If a target range lacks quorum, strong operations fail unavailable rather than falling back to a local RocksDB write.
-- If a client races a split, retry is required. Within the retained horizon defined by [ADR 0007](../adr/0007-idempotency-retention-and-garbage-collection.md), the stable identity and split handoff prevent duplicate effects; post-expiry behavior remains unresolved.
+- If a client races a split, retry is required. Within the retained horizon defined by [ADR 0007](../adr/0007-idempotency-retention-and-garbage-collection.md), the stable identity and split handoff prevent duplicate effects; after retained proof expires, the Gate-A-selected Proposed contract returns an explicit expiry outcome without reproposal.
 - A stale replica never becomes authoritative merely because its RocksDB data looks complete. It must rejoin via Raft and the current descriptor/configuration.
 
 Raft authority is described in [replication and membership](03-raft-replication-and-membership.md); split fencing is specified in [range lifecycle](04-range-lifecycle-and-splits.md).

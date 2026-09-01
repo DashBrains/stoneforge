@@ -6,7 +6,7 @@ Stoneforge separates a small, strongly consistent **metadata range**—the syste
 
 ## Metadata range
 
-The metadata/system range is a fixed, replicated keyspace with an odd voting replica count (three by default, five only when a failure-domain analysis justifies it). It uses a leader-based consensus log. A metadata write is committed only after the leader and a quorum of voters durably acknowledge the same log position. Reads that affect routing, membership, fencing, or recovery are leader reads or quorum-confirmed linearizable reads; followers may serve only explicitly stale observability reads.
+The metadata/system range is a fixed, replicated keyspace with an odd voting replica count (three by default, five only when a failure-domain analysis justifies it). It uses a leader-based consensus log. A metadata write is committed only after a quorum of voters, including the leader's durable copy, acknowledges the same log position. Reads that affect routing, membership, fencing, or recovery are leader reads or quorum-confirmed linearizable reads; followers may serve only explicitly stale observability reads.
 
 The initial implementation target is one metadata range per cluster. Splitting metadata into multiple ranges is deferred because it would introduce cross-range atomicity and recovery complexity. Metadata storage is local durable storage beneath the consensus log, with checksum verification and snapshotting.
 
@@ -18,9 +18,9 @@ The initial implementation target is one metadata range per cluster. Splitting m
 | `nodes/<node-id>` | endpoint, certificate identity, liveness, labels, state | A node ID is never silently reused for a different disk identity. |
 | `ranges/<range-id>` | key bounds, generation, replicas, leader hint | Live data keyspace has non-overlapping, gap-free descriptors. |
 | `operations/<id>` | repair, move, drain, restore workflow state | A resource has at most one active conflicting operation lease. |
-| `backups/<id>` | manifest digest, source epoch, retention state | A backup is usable only if its manifest and referenced objects validate. |
+| `backups/<id>` | sealed-cut manifest digest, source epoch, coordinator lease/fencing token, per-range seals/pins, retention state | A backup is usable only if its closed manifest and referenced objects validate; only one backup cut/seal/upload workflow is active. |
 
-A descriptor change carries a monotonically increasing generation. Clients and data nodes reject a request carrying a stale generation, return the current descriptor when safe, and never infer ownership from a cached endpoint alone. Membership changes and range configuration changes are serialized through metadata transactions.
+A descriptor change carries a monotonically increasing generation. A routing-relevant descriptor transaction atomically allocates one globally monotonic routing epoch, binds it to every descriptor in that change set, and advances the persistent counter within the same metadata commit; its identity includes `restoreEpoch`, and it never wraps. Clients and data nodes reject a stale generation, return the current descriptor when safe, and never infer ownership from a cached endpoint alone. A durable reconfiguration intent is reconciled to the range's committed `ConfigJoint`/`ConfigFinal` fact, not used to change quorum. Learner, joint, and final phases publish explicit non-serving/serving roles and exact `raft_configuration_id` values.
 
 ## Five independent state axes
 
@@ -38,7 +38,7 @@ Controllers may derive actions from combinations, but each authoritative field c
 
 ## Decision path
 
-1. A client obtains a signed bootstrap endpoint and establishes mTLS.
+1. A client is configured out of band with the operator's cluster CA, cluster ID, and initial system-range endpoints, validates mTLS/CA chain and expected cluster ID, and validates those bindings on every redirect.
 2. It issues `LookupRange(key)` to the metadata leader or a cached metadata follower capable of forwarding it.
 3. The metadata service returns a descriptor, replica set, generation, and bounded cache TTL.
 4. The client sends the data request to the range leader, including the descriptor generation and an idempotency token for writes.
@@ -69,10 +69,10 @@ The planned administrative API is gRPC and is reachable only with administrator 
 
 Commands and API names in this document are **not yet implemented**. Operators should use only release-provided tooling once it exists; direct modification of metadata files is unsupported.
 
-## Observability and SLO assumptions
+## Observability
 
-The design assumes a control-plane availability objective of 99.95% per calendar month for a three-voter metadata range, excluding planned maintenance and failures that remove quorum. It assumes voters are placed in distinct zones or equivalent fault domains, durable writes normally complete within 50 ms, and clock skew stays below 250 ms. These are deployment assumptions, not guarantees by the current prototype.
+No numerical availability, latency, clock, or recovery objective is asserted before reproducible performance and fault evidence exists. The proposed production profile requires verified three-zone placement; that is a safety constraint, not an SLO.
 
-Every metadata mutation emits an audit event with principal, request ID, operation ID, before/after descriptor generation, and result. Metrics include quorum health, leader changes, commit latency, pending configuration changes, stale descriptor rejects, operation lease expiry, and backup-manifest verification failures. Alerts distinguish loss of quorum (page immediately) from a single unavailable voter (urgent but non-paging if quorum remains).
+Every metadata mutation emits an audit event with principal, request ID, operation ID, before/after descriptor generation, routing/restore epoch, and result. Metrics include quorum health, leader changes, commit latency, reconfiguration intent phase and reconciliation conflict, epoch allocation and remaining space, stale descriptor rejects, operation lease expiry, backup seal/pin state, and manifest-verification failures. Alerts distinguish loss of quorum from degraded single-voter conditions according to an operator-selected policy, without publishing numerical SLOs.
 
 See [Replication and repair](07-replication-and-repair.md), [Topology and placement](08-topology-and-placement.md), and the [metadata quorum recovery runbook](../operations/recover-metadata-quorum.md).

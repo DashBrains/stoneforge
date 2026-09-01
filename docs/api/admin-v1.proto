@@ -1,6 +1,7 @@
 syntax = "proto3";
 
-// Non-final design contract. All methods require administrative authorization.
+// Proposed, non-final design contract. Administrative, enrollment-token, policy,
+// backup, and restore operations are separately authorized; no method is implemented.
 package stoneforge.admin.v1;
 
 option java_multiple_files = true;
@@ -19,8 +20,16 @@ service AdminService {
   rpc CancelOperation(CancelOperationRequest) returns (OperationResponse);
   rpc CreateBackup(CreateBackupRequest) returns (OperationResponse);
   rpc BeginRestore(BeginRestoreRequest) returns (OperationResponse);
+  rpc CreateEnrollmentToken(CreateEnrollmentTokenRequest) returns (CreateEnrollmentTokenResponse);
+  rpc RevokeEnrollmentToken(RevokeEnrollmentTokenRequest) returns (OperationResponse);
+  rpc UpdatePolicy(UpdatePolicyRequest) returns (OperationResponse);
+  rpc GetPolicyStatus(GetPolicyStatusRequest) returns (GetPolicyStatusResponse);
 }
 
+// Transport credentials are deliberately absent from this draft. The service
+// derives the required authorization scope from the RPC method and addressed
+// resource, then evaluates the authenticated principal; the caller cannot choose
+// or weaken the required scope in a request field.
 message AdminRequestHeader {
   bytes request_id = 1;
   string cluster_id = 2;
@@ -28,37 +37,20 @@ message AdminRequestHeader {
   uint32 protocol_version = 4;
 }
 
-message GetClusterRequest {
-  AdminRequestHeader header = 1;
-}
-
+message GetClusterRequest { AdminRequestHeader header = 1; }
 message GetClusterResponse {
   string cluster_id = 1;
   uint64 restore_epoch = 2;
   uint32 protocol_floor = 3;
   repeated NodeDescriptor nodes = 4;
+  string topology_profile = 5;
+  bool unsafe_topology = 6;
+  uint64 policy_revision = 7;
 }
-
-message GetNodeRequest {
-  AdminRequestHeader header = 1;
-  uint64 node_id = 2;
-}
-
-message GetNodeResponse {
-  NodeDescriptor node = 1;
-}
-
-message ListNodesRequest {
-  AdminRequestHeader header = 1;
-  uint32 page_size = 2;
-  bytes page_token = 3;
-}
-
-message ListNodesResponse {
-  repeated NodeDescriptor nodes = 1;
-  bytes next_page_token = 2;
-}
-
+message GetNodeRequest { AdminRequestHeader header = 1; uint64 node_id = 2; }
+message GetNodeResponse { NodeDescriptor node = 1; }
+message ListNodesRequest { AdminRequestHeader header = 1; uint32 page_size = 2; bytes page_token = 3; }
+message ListNodesResponse { repeated NodeDescriptor nodes = 1; bytes next_page_token = 2; }
 message NodeDescriptor {
   uint64 node_id = 1;
   string address = 2;
@@ -66,8 +58,10 @@ message NodeDescriptor {
   map<string, string> topology_labels = 4;
   uint64 capacity_bytes = 5;
   uint64 available_bytes = 6;
+  string topology_validation_state = 7;
+  string topology_profile = 8;
+  bool peer_identity_fenced = 9;
 }
-
 enum NodeState {
   NODE_STATE_UNSPECIFIED = 0;
   NODE_STATE_JOINING = 1;
@@ -78,59 +72,46 @@ enum NodeState {
   NODE_STATE_TOMBSTONED = 6;
 }
 
-message ListRangesRequest {
-  AdminRequestHeader header = 1;
-  uint32 page_size = 2;
-  bytes page_token = 3;
+message ListRangesRequest { AdminRequestHeader header = 1; uint32 page_size = 2; bytes page_token = 3; }
+message ListRangesResponse { repeated RangeDescriptor ranges = 1; bytes next_page_token = 2; }
+message GetRangeRequest { AdminRequestHeader header = 1; uint64 range_id = 2; }
+message GetRangeResponse { RangeDescriptor range = 1; }
+enum DescriptorPhase {
+  DESCRIPTOR_PHASE_UNSPECIFIED = 0;
+  DESCRIPTOR_PHASE_LEARNER = 1;
+  DESCRIPTOR_PHASE_JOINT = 2;
+  DESCRIPTOR_PHASE_FINAL = 3;
 }
-
-message ListRangesResponse {
-  repeated RangeDescriptor ranges = 1;
-  bytes next_page_token = 2;
-}
-
-message GetRangeRequest {
-  AdminRequestHeader header = 1;
-  uint64 range_id = 2;
-}
-
-message GetRangeResponse {
-  RangeDescriptor range = 1;
-}
-
 message RangeDescriptor {
   uint64 range_id = 1;
   bytes namespace = 2;
   bytes start_key = 3;
-  // Exclusive; absence represents an unbounded end. Empty remains a valid boundary.
   optional bytes end_key = 4;
   uint64 generation = 5;
   uint64 routing_epoch = 6;
   repeated ReplicaDescriptor replicas = 7;
   uint64 leader_replica_id = 8;
+  bytes raft_configuration_id = 9;
+  DescriptorPhase phase = 10;
+  bytes transition_id = 11;
+  uint64 restore_epoch = 12;
 }
-
 message ReplicaDescriptor {
   uint64 node_id = 1;
   uint64 replica_id = 2;
   ReplicaRole role = 3;
+  bool serving = 4;
+  bool locally_fenced = 5;
 }
-
 enum ReplicaRole {
   REPLICA_ROLE_UNSPECIFIED = 0;
   REPLICA_ROLE_VOTER = 1;
   REPLICA_ROLE_LEARNER = 2;
+  REPLICA_ROLE_DRAINING = 3;
 }
 
-message GetOperationRequest {
-  AdminRequestHeader header = 1;
-  bytes operation_id = 2;
-}
-
-message GetOperationResponse {
-  Operation operation = 1;
-}
-
+message GetOperationRequest { AdminRequestHeader header = 1; bytes operation_id = 2; }
+message GetOperationResponse { Operation operation = 1; }
 message Operation {
   bytes operation_id = 1;
   OperationType type = 2;
@@ -140,8 +121,40 @@ message Operation {
   uint64 target_range_id = 6;
   uint32 retry_count = 7;
   string terminal_reason = 8;
+  bytes transition_id = 9;
+  uint64 operation_fencing_token = 10;
+  oneof detail {
+    ReconfigurationInfo reconfiguration = 11;
+    BackupInfo backup = 12;
+    RestoreInfo restore = 13;
+    EnrollmentInfo enrollment = 14;
+    PolicyInfo policy = 15;
+  }
 }
-
+message ReconfigurationInfo {
+  bytes expected_raft_configuration_id = 1;
+  bytes observed_raft_configuration_id = 2;
+  DescriptorPhase descriptor_phase = 3;
+  uint64 descriptor_generation = 4;
+  uint64 routing_epoch = 5;
+  bool removed_replica_fenced = 6;
+}
+message BackupInfo {
+  bytes backup_id = 1;
+  string barrier_state = 2;
+  bool barrier_held = 3;
+  bytes descriptor_cut_digest = 4;
+  string manifest_state = 5;
+}
+message RestoreInfo {
+  bytes manifest_digest = 1;
+  uint64 source_restore_epoch = 2;
+  uint64 target_restore_epoch = 3;
+  string compatibility_state = 4;
+  bool writes_enabled = 5;
+}
+message EnrollmentInfo { bytes token_id = 1; string token_state = 2; uint64 node_id = 3; }
+message PolicyInfo { uint64 policy_revision = 1; bytes policy_digest = 2; }
 enum OperationType {
   OPERATION_TYPE_UNSPECIFIED = 0;
   OPERATION_TYPE_SPLIT_RANGE = 1;
@@ -149,8 +162,9 @@ enum OperationType {
   OPERATION_TYPE_DRAIN_NODE = 3;
   OPERATION_TYPE_BACKUP = 4;
   OPERATION_TYPE_RESTORE = 5;
+  OPERATION_TYPE_ENROLLMENT_TOKEN = 6;
+  OPERATION_TYPE_POLICY = 7;
 }
-
 enum OperationState {
   OPERATION_STATE_UNSPECIFIED = 0;
   OPERATION_STATE_PENDING = 1;
@@ -168,50 +182,45 @@ message SplitRangeRequest {
   uint64 expected_generation = 3;
   uint64 expected_routing_epoch = 4;
   bytes split_key = 5;
+  bytes expected_raft_configuration_id = 6;
+  bytes transition_id = 7;
 }
-
 message ChangeReplicasRequest {
   AdminRequestHeader header = 1;
   uint64 range_id = 2;
   uint64 expected_generation = 3;
   repeated ReplicaChange changes = 4;
+  uint64 expected_routing_epoch = 5;
+  bytes expected_raft_configuration_id = 6;
+  bytes transition_id = 7;
 }
-
-message ReplicaChange {
-  ChangeType type = 1;
-  uint64 node_id = 2;
-}
-
+message ReplicaChange { ChangeType type = 1; uint64 node_id = 2; }
 enum ChangeType {
   CHANGE_TYPE_UNSPECIFIED = 0;
   CHANGE_TYPE_ADD_LEARNER = 1;
   CHANGE_TYPE_PROMOTE_TO_VOTER = 2;
   CHANGE_TYPE_REMOVE = 3;
 }
-
-message BeginDrainRequest {
-  AdminRequestHeader header = 1;
-  uint64 node_id = 2;
-}
-
-message CancelOperationRequest {
-  AdminRequestHeader header = 1;
-  bytes operation_id = 2;
-}
-
-message CreateBackupRequest {
-  AdminRequestHeader header = 1;
-  string destination = 2;
-  string retention_class = 3;
-}
-
+message BeginDrainRequest { AdminRequestHeader header = 1; uint64 node_id = 2; bytes transition_id = 3; }
+message CancelOperationRequest { AdminRequestHeader header = 1; bytes operation_id = 2; }
+message CreateBackupRequest { AdminRequestHeader header = 1; string destination = 2; string retention_class = 3; bytes backup_id = 4; }
 message BeginRestoreRequest {
   AdminRequestHeader header = 1;
   string manifest_uri = 2;
   bytes manifest_digest = 3;
   bool acknowledge_data_loss = 4;
+  string expected_cluster_id = 5;
+  uint64 source_restore_epoch = 6;
 }
-
-message OperationResponse {
+message CreateEnrollmentTokenRequest { AdminRequestHeader header = 1; uint64 intended_node_id = 2; bool replacement = 3; }
+message CreateEnrollmentTokenResponse {
   Operation operation = 1;
+  // Returned only after token validity is committed. Treat as a one-time secret:
+  // never log, persist in operation status, or return from GetOperation.
+  bytes enrollment_token = 2;
 }
+message RevokeEnrollmentTokenRequest { AdminRequestHeader header = 1; bytes token_id = 2; }
+message UpdatePolicyRequest { AdminRequestHeader header = 1; bytes policy_bundle = 2; bytes expected_policy_digest = 3; }
+message GetPolicyStatusRequest { AdminRequestHeader header = 1; }
+message GetPolicyStatusResponse { uint64 policy_revision = 1; bytes policy_digest = 2; }
+message OperationResponse { Operation operation = 1; }

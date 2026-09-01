@@ -1,6 +1,6 @@
 # ADR 0001: Module and deployment boundaries
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-08-29
 
 ## Context
@@ -15,7 +15,7 @@ Organize the server around these logical modules:
 
 1. **Client API** — validates gRPC requests, applies authentication and admission policy, resolves a key to a range, and maps domain errors to the public contract.
 2. **Range router / descriptor cache** — owns descriptor lookup, staleness handling, and retry hints. It does not own user data.
-3. **Range replica** — owns a single range's replicated state machine, Raft lifecycle, lease/read policy, and split or merge state transitions.
+3. **Range replica** — owns a single range's replicated state machine, Raft lifecycle, read-consistency policy, and split state transitions. Range merging is a deferred future extension.
 4. **Consensus adapter** — isolates the selected Raft library from range state-machine code and exposes durable-log, message, tick, and membership primitives.
 5. **Storage engine** — provides RocksDB-backed atomic writes, snapshots, and local metadata namespaces; it has no network-facing API.
 6. **Internal transport** — carries authenticated replica traffic and snapshots. Its wire contract is distinct from the public client API.

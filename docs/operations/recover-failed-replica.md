@@ -20,10 +20,10 @@ For an RF=3 range, loss of one voter normally leaves two voters and allows a saf
 ## Planned repair workflow
 
 1. Mark the replica `Failed` or `Corrupt` in metadata with evidence; this is not the same as deleting it.
-2. Select an eligible target and create a fenced repair operation with strict cluster-wide and per-node bandwidth/concurrency caps.
-3. Add the target as learner. Transfer a snapshot from a validated source, verify chunk and final-state checksums, then stream the log through the required committed index.
-4. Confirm the learner's cluster ID, restore epoch, range ID, state-machine checksum, and applied index. Promote using joint consensus.
-5. Commit the final voter configuration, then tombstone the old replica identity for that range. Preserve the operation record and evidence.
+2. Select an eligible target in the required distinct verified zone and create a durable transition ID plus fenced repair operation. Record expected descriptor generation, routing epoch, committed configuration identity, and operation fencing token; do not use topology labels or metadata intent alone as authority.
+3. Add the target as a non-serving learner. Transfer a snapshot from a validated assigned source, verify chunk and final-state checksums, then stream the log through the required committed index. Peer delivery validates cluster/restore/node/assignment identity and the transition/configuration fence; a stale routing hint alone is not grounds to discard valid catch-up traffic.
+4. Confirm the learner's cluster ID, restore epoch, range ID, configuration identity, state-machine checksum, and applied index. Publish learner, joint, and final descriptor phases only after their matching committed Raft configurations, then promote through joint consensus.
+5. Commit and publish the final voter configuration, create the durable local removal fence, then tombstone the old replica identity for that range. Preserve the operation record, phase/fence evidence, and backup-pin checks.
 6. Observe the range at its intended RF and stable leadership for the configured soak period before closing the incident.
 
 Never remove the failed voter first merely to make the descriptor look tidy. Never accept a snapshot whose source or checksum validation failed. Never let retries create multiple active target learners for the same repair operation.
