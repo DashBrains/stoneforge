@@ -1,5 +1,7 @@
 # Stoneforge
 
+[![CI](https://github.com/DashBrains/stoneforge/actions/workflows/ci.yml/badge.svg)](https://github.com/DashBrains/stoneforge/actions/workflows/ci.yml)
+
 Stoneforge is a documentation-first design for a highly available, RocksDB-backed distributed key-value store. The target architecture uses ordered key ranges, an independent Raft group per range, gRPC for client and node communication, and automated placement, repair, and maintenance.
 
 > [!IMPORTANT]

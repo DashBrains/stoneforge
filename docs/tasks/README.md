@@ -24,6 +24,14 @@ A task cannot skip `Audited` on the way to `Done` — that is the one rule this 
 - **Build** — produces code, schema, or configuration.
 - **Verification** — produces a test harness, fault campaign, or benchmark and its retained evidence artifacts. A verification task's acceptance criteria reference specific planned-evidence IDs from its decision package (e.g. `BA-P0-03`, `RLP-P0-09`); completing it moves those evidence rows from `planned` toward `passing` in the sense review 015 defines, but recording that transition in the ADR's own evidence ledger is a separate, explicit step — a task's own `Done` status is not itself an evidence-ledger update.
 
+## Standing engineering policy
+
+Set 2026-09-01 and applying to every task from that date forward, not only the task in progress when it was set:
+
+1. **Tests where applicable.** Any task that produces behavior (not a pure empty-marker skeleton step) includes its own tests as part of the same commit — never deferred to a separate later "testing" pass. A task's own acceptance criteria may not spell this out line by line, but it is required regardless.
+2. **Logging and tracing are wired in as code is built, not bolted on afterward.** Structured logging/tracing is part of implementing behavior, at the same priority as correctness — see [T0001-06](adr-0001/T0001-06-logging-and-tracing-foundation.md) for the shared foundation every later task builds on.
+3. **CI verifies every commit.** The project is hosted on GitHub; [T0001-05](adr-0001/T0001-05-continuous-integration.md) wires GitHub Actions to build and test on every push/PR. A task is not genuinely `Implemented` if it only passed on one local machine.
+
 ## Task file template
 
 Every task lives at `docs/tasks/adr-<NNNN>/T<NNNN>-<NN>-<slug>.md` and contains:
@@ -74,6 +82,8 @@ Foundational tasks (ADRs 0001–0006) come first — everything else depends on 
 | [T0001-02](adr-0001/T0001-02-standalone-entrypoint.md) | Standalone node entrypoint | 0001 | Build | Not Started | T0001-01 |
 | [T0001-03](adr-0001/T0001-03-embedded-local-api.md) | Embedded local-mode API | 0001 | Build | Not Started | T0001-01 |
 | [T0001-04](adr-0001/T0001-04-embedded-distributed-hosting.md) | Embedded distributed-node hosting contract | 0001 | Build | Not Started | T0001-01 |
+| [T0001-05](adr-0001/T0001-05-continuous-integration.md) | Continuous integration (GitHub Actions) | 0001 | Build | Implemented | T0001-01 |
+| [T0001-06](adr-0001/T0001-06-logging-and-tracing-foundation.md) | Logging and tracing foundation | 0001 | Build | Not Started | T0001-01 |
 | [T0002-01](adr-0002/T0002-01-byte-key-ordering.md) | Byte-key ordering and comparator | 0002 | Build | Not Started | T0001-01 |
 | [T0002-02](adr-0002/T0002-02-range-descriptor-model.md) | Range descriptor model | 0002 | Build | Not Started | T0002-01 |
 | [T0002-03](adr-0002/T0002-03-generation-epoch-fencing.md) | Generation/epoch fencing logic | 0002 | Build | Not Started | T0002-02 |
@@ -202,7 +212,7 @@ Foundational tasks (ADRs 0001–0006) come first — everything else depends on 
 
 | ADR | Bundle | Tasks | Done | Task list complete? |
 | --- | --- | --- | --- | --- |
-| 0001 | Foundational | 4 | 0 | No |
+| 0001 | Foundational | 6 | 0 | No |
 | 0002 | Foundational | 5 | 0 | No |
 | 0003 | Foundational | 6 | 0 | No |
 | 0004 | Foundational | 4 | 0 | No |
@@ -218,6 +228,6 @@ Foundational tasks (ADRs 0001–0006) come first — everything else depends on 
 | 0014 | A4 | 5 | 0 | No |
 | 0015 | A1 | 8 | 0 | No |
 | 0016 | A3 | 7 | 0 | No |
-| **Total** | | **87** | **0** | |
+| **Total** | | **89** | **0** | |
 
 Update this table's `Done` column and each task's row in the full index whenever a task's status changes — this file is the single place to look for current state; do not let it drift from the individual task files.
