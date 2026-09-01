@@ -81,7 +81,7 @@ Foundational tasks (ADRs 0001–0006) come first — everything else depends on 
 | [T0001-01](adr-0001/T0001-01-module-skeleton.md) | Module skeleton | 0001 | Build | Implemented | — |
 | [T0001-02](adr-0001/T0001-02-standalone-entrypoint.md) | Standalone node entrypoint | 0001 | Build | Implemented | T0001-01 |
 | [T0001-03](adr-0001/T0001-03-embedded-local-api.md) | Embedded local-mode API | 0001 | Build | Implemented | T0001-01 |
-| [T0001-04](adr-0001/T0001-04-embedded-distributed-hosting.md) | Embedded distributed-node hosting contract | 0001 | Build | Not Started | T0001-01 |
+| [T0001-04](adr-0001/T0001-04-embedded-distributed-hosting.md) | Embedded distributed-node hosting contract | 0001 | Build | Implemented | T0001-01 |
 | [T0001-05](adr-0001/T0001-05-continuous-integration.md) | Continuous integration (GitHub Actions) | 0001 | Build | Implemented | T0001-01 |
 | [T0001-06](adr-0001/T0001-06-logging-and-tracing-foundation.md) | Logging and tracing foundation | 0001 | Build | Implemented | T0001-01 |
 | [T0002-01](adr-0002/T0002-01-byte-key-ordering.md) | Byte-key ordering and comparator | 0002 | Build | Not Started | T0001-01 |
@@ -212,7 +212,7 @@ Foundational tasks (ADRs 0001–0006) come first — everything else depends on 
 
 | ADR | Bundle | Tasks | Done | Task list complete? |
 | --- | --- | --- | --- | --- |
-| 0001 | Foundational | 6 | 0 | No |
+| 0001 | Foundational | 6 | 0 | Yes (all 6 Implemented; none yet Audited) |
 | 0002 | Foundational | 5 | 0 | No |
 | 0003 | Foundational | 6 | 0 | No |
 | 0004 | Foundational | 4 | 0 | No |
