@@ -15,6 +15,7 @@ import org.slf4j.MDC
 object LogContext {
     const val REQUEST_ID = "requestId"
     const val OPERATION_ID = "operationId"
+    const val NODE_ID = "nodeId"
     const val CLUSTER_ID = "clusterId"
     const val RESTORE_EPOCH = "restoreEpoch"
     const val RANGE_ID = "rangeId"

@@ -79,7 +79,7 @@ Foundational tasks (ADRs 0001–0006) come first — everything else depends on 
 | Task | Title | ADR | Type | Status | Depends on |
 | --- | --- | --- | --- | --- | --- |
 | [T0001-01](adr-0001/T0001-01-module-skeleton.md) | Module skeleton | 0001 | Build | Implemented | — |
-| [T0001-02](adr-0001/T0001-02-standalone-entrypoint.md) | Standalone node entrypoint | 0001 | Build | Not Started | T0001-01 |
+| [T0001-02](adr-0001/T0001-02-standalone-entrypoint.md) | Standalone node entrypoint | 0001 | Build | Implemented | T0001-01 |
 | [T0001-03](adr-0001/T0001-03-embedded-local-api.md) | Embedded local-mode API | 0001 | Build | Not Started | T0001-01 |
 | [T0001-04](adr-0001/T0001-04-embedded-distributed-hosting.md) | Embedded distributed-node hosting contract | 0001 | Build | Not Started | T0001-01 |
 | [T0001-05](adr-0001/T0001-05-continuous-integration.md) | Continuous integration (GitHub Actions) | 0001 | Build | Implemented | T0001-01 |

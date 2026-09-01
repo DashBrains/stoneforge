@@ -12,4 +12,5 @@ include(
     "storage-engine",
     "internal-transport",
     "admin-plane",
+    "standalone-node",
 )
