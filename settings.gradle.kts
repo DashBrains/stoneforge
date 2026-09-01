@@ -4,6 +4,7 @@ plugins {
 rootProject.name = "stoneforge"
 
 include(
+    "observability",
     "client-api",
     "routing",
     "range-replica",

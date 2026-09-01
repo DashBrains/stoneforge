@@ -10,6 +10,7 @@ repositories {
 }
 
 dependencies {
+    implementation(project(":observability"))
     implementation(project(":routing"))
     implementation(project(":range-replica"))
     testImplementation(kotlin("test"))

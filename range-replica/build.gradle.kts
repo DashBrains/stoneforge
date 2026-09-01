@@ -10,6 +10,7 @@ repositories {
 }
 
 dependencies {
+    implementation(project(":observability"))
     implementation(project(":consensus-adapter"))
     implementation(project(":storage-engine"))
     testImplementation(kotlin("test"))
