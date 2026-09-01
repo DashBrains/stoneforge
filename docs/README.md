@@ -39,6 +39,7 @@ This documentation status describes design and implementation maturity. An ADR's
 - [Proposed ADR acceptance program](reviews/015-proposed-adr-acceptance-program.md) — decision lifecycle and Gate-B evidence path for ADRs 0007–0016
 - [Gate-A application assessment](reviews/020-assessment-of-review-019-and-gate-a-application.md) — records application of completed Gate-A selections across ADRs and authoritative design sources
 - [ADR decision-package portfolio](decisions/README.md) — Gate-A-complete selected directions; implementation evidence remains planned
+- [Implementation tasks](tasks/README.md) — every ADR's remaining work split into modular, single-commit, independently audited tasks; completing an ADR's task list is the precondition for requesting its Gate-B evidence assessment
 - [Technology evaluations](evaluations/README.md) — source-backed Kotlin/JVM, Go, Rust, Raft, RocksDB, and gRPC research with a scoped first-POC selection
 - [POC stack recommendation](evaluations/poc-stack-recommendation.md) — selects Kotlin/JVM + Apache Ratis as the first disposable path, chosen for fit with the required narrow-adapter boundary, and ranks the alternatives
 - [Implementation-language comparison](evaluations/implementation-language-comparison.md) — Kotlin/JVM-first POC ranking that preserves the current JVM-compatible ADR boundary and leaves production language selection open
