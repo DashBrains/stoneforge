@@ -24,6 +24,8 @@ No package below has an executed result, numerical gate, or selected backend win
 | P0-BK-01–10 | Measure cut/seal/upload/verification/cleanup behavior and foreground/topology interaction while retaining the original-cut safety oracle. | Record backup format, pin/manifest state, key-reference compatibility, restore validation, and early-release fallback to full-duration barrier. |
 | LOG-01–07 | Compare A–D only with matched topology, storage class, durability configuration, dataset, workload, fault schedule, measurement window, repetitions, and artifact bundle. Evaluate tails, control-path delay, recovery, migration, rollback, and operator burden; select neither a backend nor a device layout here. | Record candidate format/tool versions, protocol floor, migration/recovery state, old-tool restore behavior, and clear unsafe-start rejection. |
 
+The [technology evaluations](../evaluations/README.md) and [persistence-integration handoff](../evaluations/rocksdb-and-raft-persistence-integration.md) record candidate source facts and future spike requirements. That research is not a candidate run, comparable result, numerical threshold, backend winner, or `LOG-01`–`LOG-07` evidence.
+
 ## Workload design
 
 Benchmark fixed-size and realistic distributions separately: point reads, linearizable reads, explicitly stale reads, puts, deletes, conditional writes, range scans if supported, and mixed read/write workloads. Vary key cardinality, value size, hot-key skew, concurrency, request deadlines, and dataset size relative to memory. Precondition datasets to steady state, including compaction behavior; do not report a cold empty-store result as sustained performance.

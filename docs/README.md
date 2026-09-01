@@ -39,6 +39,11 @@ This documentation status describes design and implementation maturity. An ADR's
 - [Proposed ADR acceptance program](reviews/015-proposed-adr-acceptance-program.md) — decision lifecycle and Gate-B evidence path for ADRs 0007–0016
 - [Gate-A application assessment](reviews/020-assessment-of-review-019-and-gate-a-application.md) — records application of completed Gate-A selections across ADRs and authoritative design sources
 - [ADR decision-package portfolio](decisions/README.md) — Gate-A-complete selected directions; implementation evidence remains planned
+- [Technology evaluations](evaluations/README.md) — source-backed Kotlin/JVM, Go, Rust, Raft, RocksDB, and gRPC research with a scoped first-POC selection
+- [POC stack recommendation](evaluations/poc-stack-recommendation.md) — selects Kotlin/JVM + Apache Ratis as the first disposable path, chosen for fit with the required narrow-adapter boundary, and ranks the alternatives
+- [Implementation-language comparison](evaluations/implementation-language-comparison.md) — Kotlin/JVM-first POC ranking that preserves the current JVM-compatible ADR boundary and leaves production language selection open
+- [ADR 0003 Raft-library evaluation](evaluations/0003-raft-library-evaluation.md) — Apache Ratis-first JVM spike order, SOFAJRaft as a close second, adapter gates, and planned conformance experiments; no production library/version approved
+- [RocksDB and Raft persistence integration](evaluations/rocksdb-and-raft-persistence-integration.md) — binding and storage-interface research; no physical Raft-log layout selected
 - [Client gRPC design](api/client-v1.proto)
 - [Internal Raft transport design](api/internal-raft-v1.proto)
 - [Administrative gRPC design](api/admin-v1.proto)

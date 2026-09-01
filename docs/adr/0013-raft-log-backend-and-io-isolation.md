@@ -33,3 +33,5 @@ Benchmark evidence must support any eventual choice among a RocksDB-backed log, 
 ## Required verification
 
 Performance tests must place a hot range under compaction, WAL, and fsync pressure while measuring append acknowledgement, heartbeat, election, election-to-current-term-commit/read-readiness, and foreground latency for a cold range on the same node. Fault tests must cover backend failure, partial persistence, restart reconciliation, snapshot/log truncation, and disk exhaustion.
+
+The [RocksDB and Raft persistence integration evaluation](../evaluations/rocksdb-and-raft-persistence-integration.md) records source-level binding and Raft-storage interface facts and maps them to `LOG-01`–`LOG-07`. It is an evidence handoff only: it selects no backend, queue policy, engine/device isolation, or layout and satisfies none of the required empirical evidence.

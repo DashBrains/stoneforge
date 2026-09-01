@@ -32,6 +32,10 @@ A candidate must demonstrate:
 6. A license, maintenance posture, and dependency footprint acceptable for the project.
 7. PreVote or a documented equivalent that prevents avoidable term inflation and incumbent disruption when an isolated follower rejoins. CheckQuorum support is evaluated separately as a complementary leader self-demotion/readiness mechanism, not as a substitute for PreVote. The candidate must expose deterministic-tick behavior and enough state to test both mechanisms with leader readiness.
 
+## Evaluation record
+
+The [ADR 0003 Raft-library evaluation](../evaluations/0003-raft-library-evaluation.md) applies these gates to maintained JVM candidates and documents matched future conformance experiments. Its Go and Rust entries are comparative ecosystem research only: this ADR's accepted direction remains JVM-compatible, so a non-JVM implementation would first require a superseding language/runtime decision. The evaluation orders Apache Ratis first for a disposable POC, on architectural-fit grounds, with SOFAJRaft as a close second, but selects no production library or version and is not implementation or Gate-B evidence.
+
 ## Alternatives
 
 - **Embed library APIs throughout the server:** rejected because it makes replacement and durable-format review unnecessarily expensive.
