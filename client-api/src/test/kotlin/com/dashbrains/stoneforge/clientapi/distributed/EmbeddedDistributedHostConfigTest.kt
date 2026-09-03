@@ -1,5 +1,6 @@
 package com.dashbrains.stoneforge.clientapi.distributed
 
+import io.opentelemetry.api.OpenTelemetry
 import java.net.InetSocketAddress
 import java.nio.file.Path
 import java.time.Duration
@@ -16,6 +17,11 @@ class EmbeddedDistributedHostConfigTest {
         snapshotThreads = 1,
         compactionCoordinationThreads = 1,
         rpcThreads = 1,
+    )
+
+    private fun noopObservability() = ObservabilityHooks(
+        metricsSink = MetricsSink { _, _ -> },
+        openTelemetry = OpenTelemetry.noop(),
     )
 
     @Test
@@ -56,6 +62,7 @@ class EmbeddedDistributedHostConfigTest {
             ),
             credentialRotation = CredentialRotationCallback { },
             fatalErrorReporter = FatalErrorReporter { },
+            observability = noopObservability(),
             shutdownDeadline = ShutdownDeadline(Duration.ofSeconds(30)),
         )
 

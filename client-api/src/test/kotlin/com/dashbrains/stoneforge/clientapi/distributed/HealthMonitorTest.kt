@@ -6,9 +6,26 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 
 class HealthMonitorTest {
+
+    @Test
+    fun `rejects a non-positive heartbeat interval`() {
+        assertFailsWith<IllegalArgumentException> { HealthMonitor(heartbeatInterval = Duration.ZERO) }
+        assertFailsWith<IllegalArgumentException> { HealthMonitor(heartbeatInterval = Duration.ofMillis(-1)) }
+    }
+
+    @Test
+    fun `rejects a non-positive missed-heartbeat threshold`() {
+        assertFailsWith<IllegalArgumentException> {
+            HealthMonitor(heartbeatInterval = Duration.ofMillis(50), missedHeartbeatThreshold = 0)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            HealthMonitor(heartbeatInterval = Duration.ofMillis(50), missedHeartbeatThreshold = -1)
+        }
+    }
 
     @Test
     fun `stays healthy while heartbeats arrive on schedule`() {

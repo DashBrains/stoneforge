@@ -24,6 +24,15 @@ class HealthMonitor(
     private val heartbeatInterval: Duration,
     private val missedHeartbeatThreshold: Int = 2,
 ) {
+    init {
+        require(!heartbeatInterval.isNegative && !heartbeatInterval.isZero) {
+            "heartbeatInterval must be positive, got $heartbeatInterval"
+        }
+        require(missedHeartbeatThreshold >= 1) {
+            "missedHeartbeatThreshold must be >= 1, got $missedHeartbeatThreshold"
+        }
+    }
+
     private val lastHeartbeatNanos = AtomicReference(System.nanoTime())
 
     fun heartbeat() {
