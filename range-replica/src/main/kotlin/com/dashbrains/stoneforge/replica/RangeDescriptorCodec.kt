@@ -5,6 +5,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.nio.charset.StandardCharsets
 
 /**
  * Binary serialization for [RangeDescriptor]. This is a self-contained internal
@@ -13,8 +14,17 @@ import java.io.DataOutputStream
  * concern); this task's acceptance criterion is a lossless round trip, which this
  * satisfies directly. `ULong.toLong()`/`Long.toULong()` reinterpret the same 64 bits,
  * so the signed/unsigned conversion below loses nothing.
+ *
+ * [decode] treats [bytes] as untrusted (corrupted storage, a truncated read, or a
+ * future peer on the wire): every length-prefixed field, the replica count, and the
+ * phase ordinal are bounds-checked against what remains in the buffer *before* any
+ * allocation, and leftover unconsumed bytes after a full decode are rejected as
+ * malformed input, rather than silently ignored.
  */
 object RangeDescriptorCodec {
+
+    /** A defensive sanity ceiling — real replica sets are single/low-double digits. */
+    private const val MAX_REPLICA_COUNT = 1024
 
     fun encode(descriptor: RangeDescriptor): ByteArray {
         val out = ByteArrayOutputStream()
@@ -30,6 +40,8 @@ object RangeDescriptorCodec {
             descriptor.replicas.forEach { replica ->
                 data.writeLong(replica.nodeId.toLong())
                 data.writeLong(replica.replicaId.toLong())
+                writeString(data, replica.address)
+                data.writeInt(replica.role.ordinal)
                 data.writeBoolean(replica.serving)
                 data.writeBoolean(replica.locallyFenced)
             }
@@ -43,27 +55,36 @@ object RangeDescriptorCodec {
     }
 
     fun decode(bytes: ByteArray): RangeDescriptor {
-        DataInputStream(ByteArrayInputStream(bytes)).use { data ->
+        val byteStream = ByteArrayInputStream(bytes)
+        DataInputStream(byteStream).use { data ->
             val rangeId = data.readLong().toULong()
-            val namespace = readByteKey(data)
-            val startKey = readByteKey(data)
-            val endKey = if (data.readBoolean()) readByteKey(data) else null
+            val namespace = readByteKey(data, byteStream)
+            val startKey = readByteKey(data, byteStream)
+            val endKey = if (data.readBoolean()) readByteKey(data, byteStream) else null
             val generation = data.readLong().toULong()
             val routingEpoch = data.readLong().toULong()
             val replicaCount = data.readInt()
+            require(replicaCount in 0..MAX_REPLICA_COUNT) {
+                "invalid replica count: $replicaCount (must be 0..$MAX_REPLICA_COUNT)"
+            }
             val replicas = (0 until replicaCount).map {
                 ReplicaDescriptor(
                     nodeId = data.readLong().toULong(),
                     replicaId = data.readLong().toULong(),
+                    address = readString(data, byteStream),
+                    role = readEnum(data, ReplicaRole.entries, "role"),
                     serving = data.readBoolean(),
                     locallyFenced = data.readBoolean(),
                 )
             }
             val leaderReplicaId = data.readLong().toULong()
             val restoreEpoch = data.readLong().toULong()
-            val raftConfigurationId = readByteKey(data)
-            val phase = DescriptorPhase.entries[data.readInt()]
-            val transitionId = readByteKey(data)
+            val raftConfigurationId = readByteKey(data, byteStream)
+            val phase = readEnum(data, DescriptorPhase.entries, "phase")
+            val transitionId = readByteKey(data, byteStream)
+            require(byteStream.available() == 0) {
+                "malformed encoding: ${byteStream.available()} trailing byte(s) after a complete descriptor"
+            }
             return RangeDescriptor(
                 rangeId = rangeId,
                 namespace = namespace,
@@ -87,10 +108,31 @@ object RangeDescriptorCodec {
         data.write(bytes)
     }
 
-    private fun readByteKey(data: DataInputStream): ByteKey {
+    private fun readByteKey(data: DataInputStream, byteStream: ByteArrayInputStream): ByteKey =
+        ByteKey.of(readLengthPrefixedBytes(data, byteStream))
+
+    private fun writeString(data: DataOutputStream, value: String) {
+        val bytes = value.toByteArray(StandardCharsets.UTF_8)
+        data.writeInt(bytes.size)
+        data.write(bytes)
+    }
+
+    private fun readString(data: DataInputStream, byteStream: ByteArrayInputStream): String =
+        String(readLengthPrefixedBytes(data, byteStream), StandardCharsets.UTF_8)
+
+    private fun readLengthPrefixedBytes(data: DataInputStream, byteStream: ByteArrayInputStream): ByteArray {
         val length = data.readInt()
+        require(length in 0..byteStream.available()) {
+            "malformed encoding: declared field length $length, only ${byteStream.available()} byte(s) remain"
+        }
         val bytes = ByteArray(length)
         data.readFully(bytes)
-        return ByteKey.of(bytes)
+        return bytes
+    }
+
+    private fun <T : Enum<T>> readEnum(data: DataInputStream, values: List<T>, fieldName: String): T {
+        val ordinal = data.readInt()
+        require(ordinal in values.indices) { "malformed encoding: invalid $fieldName ordinal $ordinal" }
+        return values[ordinal]
     }
 }

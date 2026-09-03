@@ -11,10 +11,31 @@ import com.dashbrains.stoneforge.storage.ByteKey
  */
 enum class DescriptorPhase { LEARNER, JOINT, FINAL }
 
-/** One replica's role in a range's Raft configuration, per the same protos' `ReplicaDescriptor`. */
+/**
+ * A replica's Raft-configuration role, per `admin-v1.proto`'s `ReplicaRole` enum
+ * (`client-v1.proto` has no equivalent — see [ReplicaDescriptor]'s doc). No
+ * `UNSPECIFIED` case, for the same reason [DescriptorPhase] has none.
+ */
+enum class ReplicaRole { VOTER, LEARNER, DRAINING }
+
+/**
+ * One replica's identity, network location, and Raft-configuration role.
+ *
+ * `client-v1.proto` and `admin-v1.proto` each declare a `ReplicaDescriptor` message
+ * with the *same name but different fields*: the client-facing one carries `address`
+ * (field 3) and no `role`; the admin-facing one carries `role` (field 3) and no
+ * `address`. Neither proto alone is "the" authoritative field set. This domain type
+ * is deliberately the union of both — a real replica genuinely has both a network
+ * address (needed to connect to it) and a Raft role (needed to know its membership
+ * status) — rather than picking one wire projection and calling it authoritative.
+ * A future protobuf-mapping layer projects this down to whichever subset each wire
+ * message needs.
+ */
 data class ReplicaDescriptor(
     val nodeId: ULong,
     val replicaId: ULong,
+    val address: String,
+    val role: ReplicaRole,
     val serving: Boolean,
     val locallyFenced: Boolean,
 )
@@ -45,12 +66,16 @@ data class RangeDescriptor(
 ) {
     companion object {
         /**
-         * The sole supported way to advance a descriptor: [next] must keep the same
-         * [rangeId] and strictly increase [generation] over [previous]. `range_id` is
-         * immutable for the life of a range and generation is a per-range fencing
-         * token that must never repeat or go backward (ADR 0002) — this function is
-         * where that invariant is actually enforced, rather than left as an
-         * unenforced doc comment on an otherwise-plain immutable data class.
+         * The validation rule a descriptor transition must satisfy: [next] must keep
+         * the same [rangeId] and strictly increase [generation] over [previous].
+         * Calling this directly does not, by itself, stop a caller from constructing
+         * or `copy()`-ing a `RangeDescriptor` that skips it — `RangeDescriptor` is a
+         * plain immutable value with a public constructor (needed for e.g. decoding
+         * one from storage), so no single value type can structurally prevent an
+         * unrelated caller from fabricating an invalid sequence. [RangeDescriptorState]
+         * is the actual enforced gate: it is the sole place in this codebase where an
+         * *existing* range's descriptor can be advanced, and it calls this rule
+         * internally on every transition.
          */
         fun requireValidSuccessor(previous: RangeDescriptor, next: RangeDescriptor) {
             require(next.rangeId == previous.rangeId) {
@@ -60,5 +85,32 @@ data class RangeDescriptor(
                 "generation must strictly increase: ${previous.generation} -> ${next.generation}"
             }
         }
+    }
+}
+
+/**
+ * Owns exactly one range's current descriptor and is the sole enforced boundary for
+ * advancing it. [current] can only change through [advanceTo], which validates
+ * [RangeDescriptor.requireValidSuccessor] before accepting the replacement — this is
+ * what makes "generation is monotonically increasing per descriptor" an actually
+ * enforced invariant for a range's *live* descriptor, rather than a validation
+ * function any caller could route around by handing a hand-built `RangeDescriptor` to
+ * unrelated code. A future replica implementation is expected to hold exactly one of
+ * these per range it serves.
+ */
+class RangeDescriptorState private constructor(current: RangeDescriptor) {
+
+    @Volatile
+    var current: RangeDescriptor = current
+        private set
+
+    @Synchronized
+    fun advanceTo(next: RangeDescriptor) {
+        RangeDescriptor.requireValidSuccessor(current, next)
+        current = next
+    }
+
+    companion object {
+        fun initial(descriptor: RangeDescriptor): RangeDescriptorState = RangeDescriptorState(descriptor)
     }
 }
