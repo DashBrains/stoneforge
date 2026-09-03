@@ -25,6 +25,19 @@ fun main(args: Array<String>) {
         logger.info("starting standalone node, dataDir={}", config.dataDir)
         val dataDirectoryLock = DataDirectoryLock.acquire(config.dataDir)
 
+        val components = NodeComponents.wire()
+        logger.info(
+            "wired node components: clientApi={}, adminPlane={}, router={}, replica={}, " +
+                "consensusAdapter={}, storageEngine={}, internalTransport={}",
+            components.clientApi::class.simpleName,
+            components.adminPlane::class.simpleName,
+            components.router::class.simpleName,
+            components.replica::class.simpleName,
+            components.consensusAdapter::class.simpleName,
+            components.storageEngine::class.simpleName,
+            components.internalTransport::class.simpleName,
+        )
+
         // The shutdown hook thread must perform the actual cleanup itself, not merely
         // signal another thread and return: the JVM halts as soon as every registered
         // shutdown hook *returns*, without waiting for any other thread (including
@@ -34,12 +47,21 @@ fun main(args: Array<String>) {
         val shutdownComplete = CountDownLatch(1)
         Runtime.getRuntime().addShutdownHook(
             Thread({
-                LogContext.withContext(LogContext.NODE_ID to config.nodeId) {
-                    logger.info("shutdown signal received, draining")
-                    dataDirectoryLock.close()
-                    logger.info("standalone node stopped cleanly")
+                try {
+                    LogContext.withContext(LogContext.NODE_ID to config.nodeId) {
+                        logger.info("shutdown signal received, draining")
+                        dataDirectoryLock.close()
+                        logger.info("standalone node stopped cleanly")
+                    }
+                } catch (e: Exception) {
+                    // Cleanup must never silently disappear: without this catch, an
+                    // exception here (e.g. lock release failure) would abort the hook
+                    // thread before countDown() below runs and before any log line
+                    // records that shutdown did not complete cleanly.
+                    logger.error("standalone node shutdown did not complete cleanly", e)
+                } finally {
+                    shutdownComplete.countDown()
                 }
-                shutdownComplete.countDown()
             }, "stoneforge-shutdown"),
         )
 

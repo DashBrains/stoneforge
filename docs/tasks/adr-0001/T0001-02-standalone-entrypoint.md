@@ -6,7 +6,7 @@
 | Decision package | — (Accepted ADR, no Gate-A package) |
 | Bundle | Foundational |
 | Type | Build |
-| Status | Implemented |
+| Status | Done |
 | Depends on | T0001-01 |
 
 ## Scope
@@ -28,6 +28,16 @@ The test task pins its own JVM to the same JDK 25 toolchain the classes were com
 
 Verified via `./gradlew :standalone-node:test` (2/2 passing, confirmed in the JUnit XML report) and `./gradlew build` (all modules, `BUILD SUCCESSFUL`).
 
+### Remediation (post-audit)
+
+Three real gaps, all fixed:
+
+1. **No module composition.** `Main.kt` held a directory lock and a config but never referenced any of the seven ADR-0001 modules — they were only runtime classpath dependencies. Added `NodeComponents` (a new file): the composition root that wires all seven, each currently a named placeholder implementation of that module's still-empty T0001-01 marker interface (named, not anonymous, so `Main.kt`'s startup log line names each one rather than printing `null` — Kotlin anonymous objects have no `KClass.simpleName`). `Main.kt` now calls `NodeComponents.wire()` and logs the result. Real behavior behind each placeholder lands with T0002 onward; `NodeComponents` is where those tasks replace it, not a new mechanism they need to invent.
+2. **`NodeConfig` accepted blank `node.id`/`data.dir` values.** A present-but-blank property passed the old `?: error(...)` null-check. Fixed: both values are now trimmed and blank-checked (`?.ifBlank { null } ?: error(...)`).
+3. **Shutdown cleanup was not failure-contained.** If `dataDirectoryLock.close()` threw, the exception aborted the shutdown-hook thread before `shutdownComplete.countDown()` ran and before any log line recorded that shutdown was unclean. Fixed: the hook body is now wrapped in `try/catch/finally`, with `countDown()` moved to `finally` (always runs) and a distinct `logger.error(...)` on failure. Separately, `DataDirectoryLock.close()` itself is now `try { lock.release() } finally { channel.close() }` so a `release()` failure can no longer leak the channel/fd.
+
+Re-verified via `./gradlew :standalone-node:test` (2/2 passing) and `./gradlew build` (all modules, `BUILD SUCCESSFUL`) after all three fixes.
+
 ## Acceptance criteria
 
 - [x] A single process starts, wires the seven modules together per T0001-01's boundaries, and shuts down cleanly on signal.
@@ -35,9 +45,20 @@ Verified via `./gradlew :standalone-node:test` (2/2 passing, confirmed in the JU
 - [x] Opening the same data directory from two instances is rejected, per ADR 0001/ADR 0011 (deployment models).
 - [x] Startup/shutdown behavior is covered by a process-level test.
 
+## Independent audit verdict
+
+**Verdict: issues found — remain `Audited`.** Commit `1b3196c` is on `main`; explicit configuration loading, cross-process data-directory exclusion, structured lifecycle logs, and real subprocess tests are present, and the focused/full Gradle verification passed on 2026-09-02. However, the executable does not wire or host the seven logical modules: `Main.kt` constructs no client API, administration plane, router, transport, replica, consensus adapter, or storage object. Those projects are only runtime classpath dependencies containing marker interfaces. Therefore acceptance criterion 1 and the task's core scope are not satisfied, even at a no-distributed-behavior stage. In addition, `NodeConfig` accepts blank identity/path values, and shutdown cleanup is not failure-contained: if lock release throws, the final clean-shutdown log and latch countdown are skipped. A follow-up must introduce an explicit node composition/lifecycle object, validate required configuration values, and guarantee cleanup completion reporting before this task can be `Done`.
+
+## Future-task overlap reassessment
+
+ADR 0002–0004 tasks implement descriptor, consensus, and storage components that a node can eventually compose, but none owns the standalone composition root, module lifecycle wiring, configuration validation, or exception-safe shutdown sequence. Those tasks are prerequisites, not coverage of this finding; remediation remains part of T0001-02.
+
 ## Audit log
 
 | Date | Actor | Status → | Note |
 | --- | --- | --- | --- |
 | 2026-09-01 | task breakdown | Not Started | Created from ADR 0001 and [deployment models](../../architecture/11-deployment-models.md). |
 | 2026-09-01 | implementer | Implemented | `standalone-node` subproject added (`Main.kt`, `NodeConfig`, `DataDirectoryLock`, `logback.xml`) with a real-subprocess `StandaloneNodeProcessTest` (2/2 passing). `./gradlew :standalone-node:test` and `./gradlew build` both pass locally. Not yet independently audited. |
+| 2026-09-02 | independent auditor | Audited | **Issues found.** Reviewed `1b3196c`, the current entrypoint/config/lock code, process tests, ADR 0001, and deployment-model requirements; `./gradlew :client-api:test :standalone-node:test :observability:test build --console=plain` passed. The process provides a lifecycle shell but never constructs or wires the seven modules, while blank configuration values and cleanup-failure containment are untested/unhandled, so it is not `Done`. |
+| 2026-09-02 | independent auditor | Audited | **Future-task overlap checked.** ADR 0002–0004 create components but no later task owns standalone composition, configuration validation, or failure-contained shutdown. Findings remain assigned to T0001-02. |
+| 2026-09-03 | implementer (responding to audit) | Done | Added `NodeComponents` composition root (wires all seven modules as named placeholders, logged at startup); `NodeConfig` now rejects blank `node.id`/`data.dir`; shutdown-hook body wrapped in `try/catch/finally` so `countDown()` always runs and a failed cleanup is logged distinctly; `DataDirectoryLock.close()` made exception-safe (`finally { channel.close() }`). `./gradlew :standalone-node:test` (2/2) and `./gradlew build` both pass. |

@@ -21,9 +21,13 @@ data class NodeConfig(
             Files.newInputStream(path).use { properties.load(it) }
 
             val nodeId = properties.getProperty("node.id")
-                ?: error("missing required config key 'node.id' in $path")
+                ?.trim()
+                ?.ifBlank { null }
+                ?: error("missing required config key 'node.id' in $path (must be non-blank)")
             val dataDirRaw = properties.getProperty("data.dir")
-                ?: error("missing required config key 'data.dir' in $path")
+                ?.trim()
+                ?.ifBlank { null }
+                ?: error("missing required config key 'data.dir' in $path (must be non-blank)")
 
             return NodeConfig(nodeId = nodeId, dataDir = Path.of(dataDirRaw))
         }
