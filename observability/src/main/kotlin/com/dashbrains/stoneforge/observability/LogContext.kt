@@ -1,5 +1,6 @@
 package com.dashbrains.stoneforge.observability
 
+import io.opentelemetry.api.trace.Span
 import org.slf4j.MDC
 
 /**
@@ -24,6 +25,8 @@ object LogContext {
     const val REPLICA_ID = "replicaId"
     const val RAFT_TERM = "raftTerm"
     const val APPLIED_INDEX = "appliedIndex"
+    const val TRACE_ID = "traceId"
+    const val SPAN_ID = "spanId"
 
     /**
      * Runs [block] with the given correlation fields present in the logging MDC,
@@ -40,15 +43,37 @@ object LogContext {
             }
         }
     }
+
+    /**
+     * The [TRACE_ID]/[SPAN_ID] fields for whichever span is current (per
+     * [io.opentelemetry.api.trace.Span.current]), or empty when no span is active —
+     * e.g. outside any [Tracing.withSpan] call, or before an application edge installs
+     * a real [Tracing.openTelemetry] SDK. Pass the result straight into [withContext]
+     * to correlate a log line with the active trace: `LogContext.withContext(*LogContext.currentTraceFields().toTypedArray()) { ... }`.
+     */
+    fun currentTraceFields(): List<Pair<String, String>> {
+        val spanContext = Span.current().spanContext
+        return if (spanContext.isValid) {
+            listOf(TRACE_ID to spanContext.traceId, SPAN_ID to spanContext.spanId)
+        } else {
+            emptyList()
+        }
+    }
 }
 
 /**
  * Wraps a value that must never appear in a log line, error message, or trace
  * attribute — request values, keys, credentials, tokens, and certificate material.
  * [toString] always returns a fixed placeholder regardless of the wrapped value, so an
- * accidental `logger.info("$secret")` cannot leak it.
+ * accidental `logger.info("$secret")` cannot leak it, and the wrapped value is
+ * `private` so it cannot leak via an implicit `.value` property access either —
+ * [reveal] is the sole, deliberately-named, grep-able escape hatch for legitimate use
+ * (e.g. handing a credential to an actual auth call). Never call [reveal] to log,
+ * format, or otherwise render the value; that defeats the point of this wrapper.
  */
 @JvmInline
-value class Redacted<T>(val value: T) {
+value class Redacted<T>(private val value: T) {
     override fun toString(): String = "[redacted]"
+
+    fun reveal(): T = value
 }

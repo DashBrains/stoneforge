@@ -10,6 +10,7 @@ import org.slf4j.LoggerFactory
 import org.slf4j.MDC
 import kotlin.test.Test
 import kotlin.test.assertContains
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -64,9 +65,10 @@ class StructuredLoggingSmokeTest {
     }
 
     @Test
-    fun `Redacted never reveals its wrapped value via toString`() {
+    fun `Redacted never reveals its wrapped value via toString, only through the deliberate reveal call`() {
         val secret = Redacted("super-secret-credential")
         assertFalse(secret.toString().contains("super-secret-credential"))
         assertContains(secret.toString(), "redacted")
+        assertEquals("super-secret-credential", secret.reveal())
     }
 }
