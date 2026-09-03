@@ -12,6 +12,9 @@ repositories {
 dependencies {
     implementation(project(":observability"))
     testImplementation(kotlin("test"))
+    // ByteKeyOrderingTest proves our comparator matches RocksDB's actual default
+    // bytewise comparator against a real engine, not just our own re-implementation.
+    testImplementation("org.rocksdb:rocksdbjni:10.2.1")
 }
 
 kotlin {
