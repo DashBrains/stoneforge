@@ -78,12 +78,12 @@ Foundational tasks (ADRs 0001–0006) come first — everything else depends on 
 
 | Task | Title | ADR | Type | Status | Depends on |
 | --- | --- | --- | --- | --- | --- |
-| [T0001-01](adr-0001/T0001-01-module-skeleton.md) | Module skeleton | 0001 | Build | Implemented | — |
-| [T0001-02](adr-0001/T0001-02-standalone-entrypoint.md) | Standalone node entrypoint | 0001 | Build | Implemented | T0001-01 |
-| [T0001-03](adr-0001/T0001-03-embedded-local-api.md) | Embedded local-mode API | 0001 | Build | Implemented | T0001-01 |
-| [T0001-04](adr-0001/T0001-04-embedded-distributed-hosting.md) | Embedded distributed-node hosting contract | 0001 | Build | Implemented | T0001-01 |
-| [T0001-05](adr-0001/T0001-05-continuous-integration.md) | Continuous integration (GitHub Actions) | 0001 | Build | Implemented | T0001-01 |
-| [T0001-06](adr-0001/T0001-06-logging-and-tracing-foundation.md) | Logging and tracing foundation | 0001 | Build | Implemented | T0001-01 |
+| [T0001-01](adr-0001/T0001-01-module-skeleton.md) | Module skeleton | 0001 | Build | Done | — |
+| [T0001-02](adr-0001/T0001-02-standalone-entrypoint.md) | Standalone node entrypoint | 0001 | Build | Done | T0001-01 |
+| [T0001-03](adr-0001/T0001-03-embedded-local-api.md) | Embedded local-mode API | 0001 | Build | Done | T0001-01 |
+| [T0001-04](adr-0001/T0001-04-embedded-distributed-hosting.md) | Embedded distributed-node hosting contract | 0001 | Build | Done | T0001-01 |
+| [T0001-05](adr-0001/T0001-05-continuous-integration.md) | Continuous integration (GitHub Actions) | 0001 | Build | Done | T0001-01 |
+| [T0001-06](adr-0001/T0001-06-logging-and-tracing-foundation.md) | Logging and tracing foundation | 0001 | Build | Done | T0001-01 |
 | [T0002-01](adr-0002/T0002-01-byte-key-ordering.md) | Byte-key ordering and comparator | 0002 | Build | Not Started | T0001-01 |
 | [T0002-02](adr-0002/T0002-02-range-descriptor-model.md) | Range descriptor model | 0002 | Build | Not Started | T0002-01 |
 | [T0002-03](adr-0002/T0002-03-generation-epoch-fencing.md) | Generation/epoch fencing logic | 0002 | Build | Not Started | T0002-02 |
@@ -212,7 +212,7 @@ Foundational tasks (ADRs 0001–0006) come first — everything else depends on 
 
 | ADR | Bundle | Tasks | Done | Task list complete? |
 | --- | --- | --- | --- | --- |
-| 0001 | Foundational | 6 | 0 | Yes (all 6 Implemented; none yet Audited) |
+| 0001 | Foundational | 6 | 6 | Yes (all 6 audited and Done as of 2026-09-03) |
 | 0002 | Foundational | 5 | 0 | No |
 | 0003 | Foundational | 6 | 0 | No |
 | 0004 | Foundational | 4 | 0 | No |
@@ -228,6 +228,6 @@ Foundational tasks (ADRs 0001–0006) come first — everything else depends on 
 | 0014 | A4 | 5 | 0 | No |
 | 0015 | A1 | 8 | 0 | No |
 | 0016 | A3 | 7 | 0 | No |
-| **Total** | | **89** | **0** | |
+| **Total** | | **89** | **6** | |
 
 Update this table's `Done` column and each task's row in the full index whenever a task's status changes — this file is the single place to look for current state; do not let it drift from the individual task files.
