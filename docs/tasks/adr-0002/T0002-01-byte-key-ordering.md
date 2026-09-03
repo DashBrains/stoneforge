@@ -6,7 +6,7 @@
 | Decision package | — (Accepted ADR, no Gate-A package) |
 | Bundle | Foundational |
 | Type | Build |
-| Status | Implemented |
+| Status | Done |
 | Depends on | T0001-01 |
 
 ## Scope
@@ -32,9 +32,15 @@ Verified via `./gradlew :storage-engine:test` (9/9 passing — 4 `ByteKeyOrderin
 - [x] A property test confirms the comparator's ordering is identical to RocksDB's default bytewise comparator across generated key sets.
 - [x] Installing a custom RocksDB comparator is explicitly prohibited in code/config (matches the architecture's stated prohibition).
 
+## Independent audit verdict
+
+**Verdict: accepted — `Done`.** Commit `fdfc0c4` is on `main`. The comparator implements unsigned lexicographic ordering with prefix-shorter-first semantics; `ByteKey` preserves immutable value identity; the namespace-length codec is collision-free and preserves ordering within a namespace; and the tests compare 500 generated keys against a real RocksDB instance using its default comparator. No production code installs a custom RocksDB comparator. All task acceptance criteria are satisfied. The RocksDB test leaves its temporary directory for process cleanup, which is minor test hygiene and not a correctness or scope blocker; ADR 0004's storage-opening task must continue to preserve the no-custom-comparator rule.
+
 ## Audit log
 
 | Date | Actor | Status → | Note |
 | --- | --- | --- | --- |
 | 2026-09-01 | task breakdown | Not Started | Created from [key model and consistency](../../architecture/01-key-model-and-consistency.md). |
 | 2026-09-03 | implementer | Implemented | `ByteKey`, `UnsignedLexicographicByteArrayComparator`, and `InternalKeyCodec` added to `storage-engine`, with a RocksDB-backed property test (9/9 passing). `./gradlew :storage-engine:test` passes locally. Not yet independently audited. |
+| 2026-09-03 | independent auditor | Audited | **Accepted.** Reviewed `fdfc0c4`, comparator/key/codec source, ADR 0002 and the key-model contract, plus the RocksDB-backed and codec tests. All four acceptance criteria are implemented; temporary-directory cleanup is a non-blocking test-hygiene note. |
+| 2026-09-03 | integration branch | Done | Independent audit passed and `fdfc0c4` is committed on `main`. |
