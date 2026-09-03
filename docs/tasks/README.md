@@ -85,10 +85,10 @@ Foundational tasks (ADRs 0001–0006) come first — everything else depends on 
 | [T0001-05](adr-0001/T0001-05-continuous-integration.md) | Continuous integration (GitHub Actions) | 0001 | Build | Done | T0001-01 |
 | [T0001-06](adr-0001/T0001-06-logging-and-tracing-foundation.md) | Logging and tracing foundation | 0001 | Build | Done | T0001-01 |
 | [T0002-01](adr-0002/T0002-01-byte-key-ordering.md) | Byte-key ordering and comparator | 0002 | Build | Implemented | T0001-01 |
-| [T0002-02](adr-0002/T0002-02-range-descriptor-model.md) | Range descriptor model | 0002 | Build | Not Started | T0002-01 |
-| [T0002-03](adr-0002/T0002-03-generation-epoch-fencing.md) | Generation/epoch fencing logic | 0002 | Build | Not Started | T0002-02 |
-| [T0002-04](adr-0002/T0002-04-system-range-bootstrap.md) | System-range bootstrap descriptor | 0002 | Build | Not Started | T0002-02 |
-| [T0002-05](adr-0002/T0002-05-split-protocol.md) | Split protocol | 0002 | Build | Not Started | T0002-03, T0004-04, T0003-02 |
+| [T0002-02](adr-0002/T0002-02-range-descriptor-model.md) | Range descriptor model | 0002 | Build | Implemented | T0002-01 |
+| [T0002-03](adr-0002/T0002-03-generation-epoch-fencing.md) | Generation/epoch fencing logic | 0002 | Build | Implemented | T0002-02 |
+| [T0002-04](adr-0002/T0002-04-system-range-bootstrap.md) | System-range bootstrap descriptor | 0002 | Build | Implemented | T0002-02 |
+| [T0002-05](adr-0002/T0002-05-split-protocol.md) | Split protocol | 0002 | Build | Blocked | T0002-03, T0004-04, T0003-02 |
 | [T0003-01](adr-0003/T0003-01-consensus-adapter-interface.md) | `ConsensusAdapter` interface | 0003 | Build | Not Started | T0002-02 |
 | [T0003-02](adr-0003/T0003-02-pin-ratis-3-node-spike.md) | Pin Apache Ratis + 3-node spike | 0003 | Build | Not Started | T0003-01 |
 | [T0003-03](adr-0003/T0003-03-crash-ordering-harness.md) | Crash-ordering harness | 0003 | Verification | Not Started | T0003-02, T0004-02 |
@@ -213,7 +213,7 @@ Foundational tasks (ADRs 0001–0006) come first — everything else depends on 
 | ADR | Bundle | Tasks | Done | Task list complete? |
 | --- | --- | --- | --- | --- |
 | 0001 | Foundational | 6 | 6 | Yes (all 6 audited and Done as of 2026-09-03) |
-| 0002 | Foundational | 5 | 0 | No |
+| 0002 | Foundational | 5 | 0 | No (4/5 Implemented; T0002-05 Blocked on T0003-02/T0004-04, which don't exist yet) |
 | 0003 | Foundational | 6 | 0 | No |
 | 0004 | Foundational | 4 | 0 | No |
 | 0005 | Foundational | 3 | 0 | No |
