@@ -22,8 +22,14 @@ class DataDirectoryLock private constructor(
 ) : AutoCloseable {
 
     override fun close() {
-        lock.release()
-        channel.close()
+        // channel.close() must run even if lock.release() throws, or the file
+        // descriptor leaks and the directory stays locked for the rest of the
+        // process's life despite the caller believing shutdown completed.
+        try {
+            lock.release()
+        } finally {
+            channel.close()
+        }
     }
 
     companion object {
