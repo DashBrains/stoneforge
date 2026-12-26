@@ -47,6 +47,9 @@ public class PreVoteTermTest extends BaseTest {
         List<RaftNodeImpl> followers = group.getNodesExcept(leader.getLocalEndpoint());
         eventually(() -> followers.forEach(follower -> assertThat(lastIndex(follower)).isEqualTo(lastIndex(leader))));
 
+        // From here on, the followers cannot elect a leader, however long the next steps take.
+        followers.forEach(follower -> group.dropMessagesToAll(follower.getLocalEndpoint(), VoteRequest.class));
+
         // The leader appends one more entry only to its own log.
         int term = getTerm(leader);
         long index = lastIndex(leader);
@@ -57,8 +60,7 @@ public class PreVoteTermTest extends BaseTest {
         RaftStore longerLogStore = getRaftStore(leader);
         assertThat(longerLog.getTermPersistentState().getTerm()).isEqualTo(term);
 
-        // The followers pass the pre-vote, but their vote requests get lost, so a candidate retries in later terms.
-        followers.forEach(follower -> group.dropMessagesToAll(follower.getLocalEndpoint(), VoteRequest.class));
+        // The followers pass the pre-vote, but nobody gets their vote requests, so a candidate retries in later terms.
         group.terminateNode(leader.getLocalEndpoint());
         eventually(() -> assertThat(followers).anyMatch(follower -> getTerm(follower) >= term + 2));
         RaftNodeImpl candidate = getTerm(followers.get(0)) >= term + 2 ? followers.get(0) : followers.get(1);

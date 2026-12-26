@@ -118,7 +118,7 @@ The cost is one larger transfer, which starts over as a whole if it fails.
 
 The `microraft` module holds the source of MicroRaft 0.9 with its tests. Release 0.9 has an election bug. If one of three nodes is down, the other two can refuse to elect each other forever. A node in an earlier term never learns the later one, although the refusal names it.
 
-Stoneforge first worked around this outside MicroRaft. It turned some refusals into consents, so that the node started an election that it had to lose. That could force an extra election on a working cluster. The fix inside MicroRaft is one condition and has no such effect.
+Stoneforge first worked around this outside MicroRaft. It turned some refusals into consents, so that the node started an election that it had to lose. Each such election opened a new term, so over a bad connection a node could disturb a working cluster again and again. The fix inside MicroRaft is one condition. The node only takes over a term that another node is already in. A leader in an earlier term steps down once when it meets that term, as Raft requires.
 
 A fork with its own releases was the alternative. It needs a place to publish them, and every build of Stoneforge would have to fetch them from there.
 
