@@ -9,10 +9,10 @@ group = "com.dashbrains"
 version = "1.0-SNAPSHOT"
 
 dependencies {
+    implementation(project(":microraft"))
     implementation(libs.grpc.netty)
     implementation(libs.grpc.protobuf)
     implementation(libs.grpc.stub)
-    implementation(libs.microraft)
     implementation(libs.opentelemetry.api)
     implementation(libs.protobuf.java)
     implementation(libs.rocksdb)

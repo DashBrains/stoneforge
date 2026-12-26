@@ -1,9 +1,12 @@
 [versions]
+assertj = "3.23.1"
+findbugs = "3.0.1"
 kotlin = "2.3.0"
 grpc = "1.86.0"
 junit = "5.10.1"
+junit4 = "4.13.2"
 logback = "1.5.18"
-microraft = "0.9"
+mockito = "3.12.4"
 opentelemetry = "1.51.0"
 protobuf = "4.36.2"
 protobuf-plugin = "0.10.1"
@@ -11,13 +14,16 @@ rocksdb = "10.2.1"
 slf4j = "2.0.17"
 
 [libraries]
+assertj = { module = "org.assertj:assertj-core", version.ref = "assertj" }
+findbugs-annotations = { module = "com.google.code.findbugs:annotations", version.ref = "findbugs" }
 grpc-netty = { module = "io.grpc:grpc-netty-shaded", version.ref = "grpc" }
 grpc-protobuf = { module = "io.grpc:grpc-protobuf", version.ref = "grpc" }
 grpc-protoc = { module = "io.grpc:protoc-gen-grpc-java", version.ref = "grpc" }
 grpc-stub = { module = "io.grpc:grpc-stub", version.ref = "grpc" }
 junit-api = { module = "org.junit.jupiter:junit-jupiter-api", version.ref = "junit" }
+junit4 = { module = "junit:junit", version.ref = "junit4" }
 logback = { module = "ch.qos.logback:logback-classic", version.ref = "logback" }
-microraft = { module = "io.microraft:microraft", version.ref = "microraft" }
+mockito = { module = "org.mockito:mockito-core", version.ref = "mockito" }
 opentelemetry-api = { module = "io.opentelemetry:opentelemetry-api", version.ref = "opentelemetry" }
 opentelemetry-sdk-testing = { module = "io.opentelemetry:opentelemetry-sdk-testing", version.ref = "opentelemetry" }
 protobuf-java = { module = "com.google.protobuf:protobuf-java", version.ref = "protobuf" }
