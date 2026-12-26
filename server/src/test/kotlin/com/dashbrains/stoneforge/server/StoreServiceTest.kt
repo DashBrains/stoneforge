@@ -1,0 +1,53 @@
+package com.dashbrains.stoneforge.server
+
+import com.dashbrains.stoneforge.Bytes
+import com.dashbrains.stoneforge.Consistency
+import com.dashbrains.stoneforge.KeyValueStore
+import com.dashbrains.stoneforge.Scan
+import com.dashbrains.stoneforge.ScanPage
+import com.dashbrains.stoneforge.Write
+import com.dashbrains.stoneforge.WriteResult
+import com.dashbrains.stoneforge.client.RemoteStore
+import com.dashbrains.stoneforge.network.localAddresses
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.TimeUnit
+import kotlin.test.Test
+import kotlin.test.assertEquals
+
+class StoreServiceTest {
+
+    @Test
+    fun `passes the consistency of each read to the store`() {
+        val asked = ConcurrentLinkedQueue<Pair<String, Consistency>>()
+        val store = object : KeyValueStore {
+            override fun get(key: Bytes, consistency: Consistency): CompletableFuture<Bytes?> {
+                asked += "get" to consistency
+                return CompletableFuture.completedFuture(null)
+            }
+
+            override fun scan(scan: Scan, consistency: Consistency): CompletableFuture<ScanPage> {
+                asked += "scan" to consistency
+                return CompletableFuture.completedFuture(ScanPage(emptyList(), nextKey = null))
+            }
+
+            override fun write(write: Write): CompletableFuture<WriteResult> = error("no write expected")
+        }
+        val addresses = localAddresses(listOf("n1"))
+        val server = NettyServerBuilder.forAddress(addresses.getValue("n1")).addService(StoreService(store)).build().start()
+
+        try {
+            RemoteStore(addresses).use { client ->
+                for (consistency in Consistency.entries) {
+                    client.get(Bytes.EMPTY, consistency).get(10, TimeUnit.SECONDS)
+                    client.scan(Scan(Bytes.EMPTY, end = null, limit = 1), consistency).get(10, TimeUnit.SECONDS)
+                }
+            }
+        } finally {
+            server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS)
+        }
+
+        assertEquals(Consistency.entries.flatMap { listOf("get" to it, "scan" to it) }, asked.toList())
+    }
+}

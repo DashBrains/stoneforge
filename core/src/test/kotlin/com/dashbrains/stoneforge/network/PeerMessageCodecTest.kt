@@ -5,6 +5,7 @@ import com.dashbrains.stoneforge.Condition
 import com.dashbrains.stoneforge.Entry
 import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Write
+import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.network.proto.PeerMessage
 import com.dashbrains.stoneforge.raft.GROUP_ID
 import com.dashbrains.stoneforge.raft.LogOperation
@@ -106,6 +107,21 @@ class PeerMessageCodecTest {
             ReplicaMessage.Data(-1, 5, key, StatePart(entries, nextKey = key)),
             ReplicaMessage.Data(1, 5, Bytes.EMPTY, StatePart(emptyList(), nextKey = null)),
             ReplicaMessage.DataExpired(Long.MIN_VALUE),
+        )
+
+        assertEquals(messages, messages.map(::overTheNetwork))
+    }
+
+    @Test
+    fun `keeps every field of a call that is passed to the leader`() {
+        val messages = listOf(
+            ReplicaMessage.WriteRequest(-1, Write(listOf(Mutation.Put(key, Bytes.EMPTY), Mutation.Delete(key)), listOf(Condition(key, null)))),
+            ReplicaMessage.WriteAnswer(Long.MIN_VALUE, WriteResult.Applied),
+            ReplicaMessage.WriteAnswer(1, WriteResult.ConditionFailed(Bytes.EMPTY)),
+            ReplicaMessage.ReadIndexRequest(-1),
+            ReplicaMessage.ReadIndex(-1, Long.MAX_VALUE),
+            ReplicaMessage.CallFailed(-1, hadNoEffect = true),
+            ReplicaMessage.CallFailed(-1, hadNoEffect = false),
         )
 
         assertEquals(messages, messages.map(::overTheNetwork))

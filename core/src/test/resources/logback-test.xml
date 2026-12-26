@@ -8,7 +8,7 @@
     <!-- MicroRaft reports every simulated fault, so its log is off unless you are debugging a seed. -->
     <logger name="io.microraft" level="OFF" />
 
-    <root level="WARN">
+    <root level="${stoneforge.log.level:-WARN}">
         <appender-ref ref="STDOUT" />
     </root>
 </configuration>

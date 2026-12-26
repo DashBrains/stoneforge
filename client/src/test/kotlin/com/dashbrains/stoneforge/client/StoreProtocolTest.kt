@@ -2,6 +2,7 @@ package com.dashbrains.stoneforge.client
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Condition
+import com.dashbrains.stoneforge.Consistency
 import com.dashbrains.stoneforge.Entry
 import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Scan
@@ -10,6 +11,7 @@ import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.client.proto.Failure
+import com.dashbrains.stoneforge.client.proto.GetRequest
 import com.dashbrains.stoneforge.client.proto.ScanRequest
 import com.dashbrains.stoneforge.client.proto.WriteRequest
 import kotlin.test.Test
@@ -30,10 +32,21 @@ class StoreProtocolTest {
         )
 
         assertEquals(write, StoreProtocol.write(StoreProtocol.writeRequest(write)))
-        assertEquals(key, StoreProtocol.key(StoreProtocol.getRequest(key)))
+        assertEquals(key, StoreProtocol.key(StoreProtocol.getRequest(key, Consistency.STRONG)))
         for (scan in listOf(Scan(Bytes.EMPTY, null, 1), Scan(key, Bytes.EMPTY, 7), Scan(key, value, 7))) {
-            assertEquals(scan, StoreProtocol.scan(StoreProtocol.scanRequest(scan)))
+            assertEquals(scan, StoreProtocol.scan(StoreProtocol.scanRequest(scan, Consistency.STRONG)))
         }
+    }
+
+    @Test
+    fun `keeps the consistency of a read and reads strongly without a known one`() {
+        for (consistency in Consistency.entries) {
+            assertEquals(consistency, StoreProtocol.consistency(StoreProtocol.getRequest(key, consistency)))
+            assertEquals(consistency, StoreProtocol.consistency(StoreProtocol.scanRequest(Scan(key, null, 1), consistency)))
+        }
+
+        assertEquals(Consistency.STRONG, StoreProtocol.consistency(GetRequest.getDefaultInstance()))
+        assertEquals(Consistency.STRONG, StoreProtocol.consistency(GetRequest.newBuilder().setConsistencyValue(99).build()))
     }
 
     @Test
@@ -51,11 +64,6 @@ class StoreProtocolTest {
 
     @Test
     fun `keeps the kind of a failure and treats an unknown kind as an unknown outcome`() {
-        val hint = StoreProtocol.exception(StoreProtocol.failure(StoreException.NotLeader("n2")))
-        assertEquals("n2", assertIs<StoreException.NotLeader>(hint).leaderId)
-        val noHint = StoreProtocol.exception(StoreProtocol.failure(StoreException.NotLeader(null)))
-        assertEquals(null, assertIs<StoreException.NotLeader>(noHint).leaderId)
-
         assertIs<StoreException.Unavailable>(StoreProtocol.exception(StoreProtocol.failure(StoreException.Unavailable())))
         assertIs<StoreException.OutcomeUnknown>(StoreProtocol.exception(StoreProtocol.failure(StoreException.OutcomeUnknown())))
         assertIs<StoreException.OutcomeUnknown>(StoreProtocol.exception(Failure.getDefaultInstance()))

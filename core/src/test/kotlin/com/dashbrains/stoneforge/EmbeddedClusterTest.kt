@@ -39,17 +39,7 @@ class EmbeddedClusterTest : ProcessClusterTest() {
         }
     }
 
-    /** Only the leader answers calls. If two nodes answered, the leader has just changed. */
-    override fun findLeader(): String? {
-        val before = ids.associateWith(::answerCount)
-        Thread.sleep(300)
-
-        return ids.filter { answerCount(it) > before.getValue(it) }.singleOrNull()
-    }
-
     /** Every client reads all keys now and then. */
     override fun hasReadEverything(time: Long): Boolean =
         recordedCalls().any { it.start > time && it.end != null && it.request == everything }
-
-    private fun answerCount(id: String): Int = recordedCalls(id).count { it.end != null }
 }

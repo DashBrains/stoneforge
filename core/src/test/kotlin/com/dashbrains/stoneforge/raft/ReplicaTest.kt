@@ -71,9 +71,11 @@ class ReplicaTest {
 
         var failure: Throwable? = null
         replica.get(Bytes.EMPTY).whenComplete { _, cause -> failure = cause }
-        loop.runFor(1_000)
+        loop.runFor(7_800)
+        assertEquals(null, failure, "gave up before a new leader could have taken over")
+        loop.runFor(300)
 
-        assertIs<StoreException.NotLeader>(failure)
+        assertIs<StoreException.Unavailable>(failure)
         assertEquals(StatusCode.ERROR, spans.finishedSpanItems.single().status.statusCode)
     }
 
@@ -233,7 +235,7 @@ class ReplicaTest {
             override fun submit(task: Runnable) = loop.after(0, task::run)
             override fun schedule(task: Runnable, delay: Long, timeUnit: TimeUnit) = loop.after(timeUnit.toMillis(delay), task::run)
         }
-        val transport = ReplicaTransport { _, message -> sent += message }
+        val transport = ReplicaTransport { _, message -> sent.add(message) }
         val telemetry = OpenTelemetrySdk.builder()
             .setTracerProvider(SdkTracerProvider.builder().addSpanProcessor(SimpleSpanProcessor.create(spans)).build())
             .build()

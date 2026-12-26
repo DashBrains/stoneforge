@@ -49,3 +49,19 @@ The network code between nodes is in `core`, because a node inside another appli
 A server's own failures travel inside a normal gRPC answer. The client treats every gRPC error on a write as an unknown outcome, because the write may have arrived.
 
 The cost is about 10 MB of libraries for every application that embeds a node. The client also depends on `core` and therefore on RocksDB. Splitting out the shared types would remove that.
+
+## 9. Nodes pass calls on, clients do not look for the leader
+
+A caller can use any node. The node passes a write to the leader. For a strong read it only asks the leader how current it has to be, and then reads its own data. etcd [passes both on in the same way](https://github.com/etcd-io/raft/blob/main/raft.go).
+
+The alternative was to name the leader in an error and let every caller follow it. An application with a node inside cannot do that, because it has no connection to the other nodes. Every client in another language would also need that logic.
+
+The cost is one more message each way for most calls. A client that always asks the leader would save it.
+
+## 10. Three kinds of reads, strong by default
+
+A read is `STRONG`, `BEST_EFFORT` or `EVENTUAL`. [Consul](https://developer.hashicorp.com/consul/api-docs/features/consistency) also offers a strong read and one that can be outdated. No common name exists for the one in between, and products give "best effort" different meanings. Here it means a strong read that falls back to the node's own data when the leader does not confirm it within a second.
+
+The answer does not say whether it fell back. A caller who needs to know can send a strong read, and an eventual one if that fails.
+
+Strong is the default, because outdated data in a read before a write leads to lost updates. Transactions built on Stoneforge must use it for the same reason.

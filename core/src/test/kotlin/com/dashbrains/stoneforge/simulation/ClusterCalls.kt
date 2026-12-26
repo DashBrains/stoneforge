@@ -10,13 +10,14 @@ internal fun <T> SimulatedCluster.await(future: CompletableFuture<T>): T {
     return future.join()
 }
 
-/** Runs the cluster until one node answers a linearizable read, which only a working leader can do. */
+/** Runs the cluster until the last node that became the leader can confirm a strong read. */
 internal fun SimulatedCluster.awaitLeader(): SimulatedCluster.Node {
     repeat(300) {
-        for (node in runningNodes) {
-            val probe = node.replica.get(Bytes.EMPTY)
+        val leader = lastLeader
+        if (leader != null) {
+            val probe = leader.replica.get(Bytes.EMPTY)
             loop.runUntil(200, probe::isDone)
-            if (probe.isDone && !probe.isCompletedExceptionally) return node
+            if (probe.isDone && !probe.isCompletedExceptionally && lastLeader == leader) return leader
         }
         loop.runFor(100)
     }

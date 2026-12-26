@@ -1,23 +1,20 @@
 package com.dashbrains.stoneforge.raft
 
 import com.dashbrains.stoneforge.Bytes
+import com.dashbrains.stoneforge.Consistency
 import com.dashbrains.stoneforge.KeyValueStore
 import com.dashbrains.stoneforge.Scan
 import com.dashbrains.stoneforge.ScanPage
-import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.storage.AppliedState
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.ReceivedFile
-import io.microraft.Ordered
-import io.microraft.QueryPolicy
 import io.microraft.RaftConfig
 import io.microraft.RaftEndpoint
 import io.microraft.RaftNode
 import io.microraft.RaftNodeStatus
-import io.microraft.exception.CannotReplicateException
-import io.microraft.exception.NotLeaderException
+import io.microraft.RaftRole
 import io.microraft.executor.RaftNodeExecutor
 import io.microraft.lifecycle.RaftNodeLifecycleAware
 import io.microraft.model.log.SnapshotChunk
@@ -25,13 +22,14 @@ import io.microraft.model.message.AppendEntriesRequest
 import io.microraft.model.message.InstallSnapshotRequest
 import io.microraft.model.message.RaftMessage
 import io.microraft.persistence.RestoredRaftState
+import io.microraft.report.RaftNodeReport
+import io.microraft.report.RaftNodeReport.RaftNodeReportReason
 import io.microraft.transport.Transport
 import io.opentelemetry.api.OpenTelemetry
 import io.opentelemetry.api.trace.Span
 import io.opentelemetry.api.trace.StatusCode
 import org.slf4j.LoggerFactory
 import java.time.Clock
-import java.util.Optional
 import java.util.Random
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
@@ -92,10 +90,11 @@ internal class Replica private constructor(
         .setGroupId(GROUP_ID)
         .setConfig(config.raft)
         .setExecutor(runtime.executor)
-        .setTransport(RaftTransport(runtime.transport, config.maxLogBatchBytes, onStopped = { stopped.complete(Unit) }))
+        .setTransport(RaftTransport(runtime.transport, config.maxLogBatchBytes, onStopped = ::onStopped))
         .setClock(runtime.clock)
         .setRandom(runtime.random)
         .setStore(store)
+        .setRaftNodeReportListener(::logLeadership)
         .setStateMachine(ReplicatedStateMachine(state, database.receivedDirectory, ::stopAfterFailedApply))
         .apply {
             if (restored != null) {
@@ -107,14 +106,16 @@ internal class Replica private constructor(
         }
         .build()
 
-    private val dataSender = DataSender(state, config.maxDataPartBytes, runtime.transport::send, ::runAfterSeconds)
+    private val router = CallRouter(config.nodeId, LocalRaft(node), runtime.executor, runtime.random, runtime.transport::send)
+
+    private val dataSender = DataSender(state, config.maxDataPartBytes, ::send, ::runAfterSeconds)
 
     private val dataReceiver = DataReceiver(
         state = state,
         directory = database.receivedDirectory,
         random = runtime.random,
         currentTerm = { node.term.term },
-        send = runtime.transport::send,
+        send = ::send,
         runAfterSeconds = ::runAfterSeconds,
         passOn = node::handle,
     )
@@ -137,8 +138,12 @@ internal class Replica private constructor(
         isStopping = true
         val released = CompletableFuture<Unit>()
         runtime.executor.execute {
-            dataSender.close()
-            dataReceiver.close()
+            try {
+                dataSender.close()
+                dataReceiver.close()
+            } catch (failure: Exception) {
+                logger.error("node {} could not clean up its data transfers", config.nodeId, failure)
+            }
             released.complete(Unit)
         }
 
@@ -150,6 +155,7 @@ internal class Replica private constructor(
         is ReplicaMessage.DataRequest -> runWhileActive { dataSender.onRequest(sender, message) }
         is ReplicaMessage.Data -> runWhileActive { dataReceiver.onData(sender, message) }
         is ReplicaMessage.DataExpired -> runWhileActive { dataReceiver.onExpired(sender, message) }
+        is ReplicaMessage.Call -> runWhileActive { router.receive(sender, message) }
     }
 
     private fun receive(message: RaftMessage) {
@@ -175,28 +181,38 @@ internal class Replica private constructor(
         try {
             task()
         } catch (failure: Exception) {
-            logger.error("node {} could not send or receive data", config.nodeId, failure)
+            logger.error("node {} could not handle a message", config.nodeId, failure)
         }
     }
 
-    override fun get(key: Bytes): CompletableFuture<Bytes?> = read("get", ReadOperation.Get(key))
+    override fun get(key: Bytes, consistency: Consistency): CompletableFuture<Bytes?> =
+        traced("get", consistency) { router.read(ReadOperation.Get(key), consistency) }
 
-    override fun scan(scan: Scan): CompletableFuture<ScanPage> = read("scan", ReadOperation.ReadPage(scan))
+    override fun scan(scan: Scan, consistency: Consistency): CompletableFuture<ScanPage> =
+        traced("scan", consistency) { router.read(ReadOperation.ReadPage(scan), consistency) }
 
     override fun write(write: Write): CompletableFuture<WriteResult> {
         // The log keeps this write after the call returns, so it must not share the caller's lists.
         val owned = Write(write.mutations.toList(), write.conditions.toList())
 
-        // A replica never runs again after it stops, so a write sent to a stopped one has no effect.
-        val unexpected = if (isRunning) StoreException::OutcomeUnknown else StoreException::Unavailable
-
-        return traced("write", unexpected) { node.replicate(LogOperation.ApplyWrite(owned)) }
+        return traced("write", consistency = null) { router.write(owned) }
     }
 
-    private fun <T> read(name: String, operation: ReadOperation): CompletableFuture<T> =
-        traced(name, StoreException::Unavailable) {
-            node.query(operation, QueryPolicy.LINEARIZABLE, Optional.empty(), Optional.empty())
-        }
+    /** The data transfer asks again for whatever gets no answer. */
+    private fun send(target: String, message: ReplicaMessage) {
+        runtime.transport.send(target, message)
+    }
+
+    private fun onStopped() {
+        router.close()
+        stopped.complete(Unit)
+    }
+
+    private fun logLeadership(report: RaftNodeReport) {
+        if (report.reason != RaftNodeReportReason.ROLE_CHANGE || report.role != RaftRole.LEADER) return
+
+        logger.info("node {} leads in term {}", config.nodeId, report.term.term)
+    }
 
     private fun stopAfterFailedApply(cause: Throwable) {
         logger.error("node {} is stopping because it could not apply a committed entry", config.nodeId, cause)
@@ -208,19 +224,15 @@ internal class Replica private constructor(
      * Runs [call] in a span. It completes a new future rather than returning a dependent stage,
      * because a dependent stage would hand callers a [CompletionException] around the failure.
      */
-    private fun <T> traced(
-        name: String,
-        unexpected: (Throwable) -> StoreException,
-        call: () -> CompletableFuture<Ordered<T>>,
-    ): CompletableFuture<T> {
+    private fun <T> traced(name: String, consistency: Consistency?, call: () -> CompletableFuture<T>): CompletableFuture<T> {
         val span = tracer.spanBuilder("stoneforge.$name").setAttribute("stoneforge.node", config.nodeId).startSpan()
+        consistency?.let { span.setAttribute("stoneforge.consistency", it.name.lowercase()) }
         val result = CompletableFuture<T>()
 
-        call().whenComplete { ordered, cause ->
-            val failure = cause?.toStoreException(unexpected)
+        call().whenComplete { value, failure ->
             span.finish(failure)
 
-            if (failure == null) result.complete(ordered.result) else result.completeExceptionally(failure)
+            if (failure == null) result.complete(value) else result.completeExceptionally(failure)
         }
 
         return result
@@ -276,16 +288,6 @@ private fun RestoredRaftState.requireMatches(config: ReplicaConfig) {
 
     val storedMembers = initialGroupMembers.members.map { it.nodeId }.toSet()
     check(storedMembers == config.members) { "this data belongs to a cluster of $storedMembers, not ${config.members}" }
-}
-
-/**
- * MicroRaft reports "not leader" only for a call it never logged. A leader that steps down fails
- * its logged writes as indeterminate before a new leader can overwrite them.
- */
-private fun Throwable.toStoreException(unexpected: (Throwable) -> StoreException): StoreException = when (this) {
-    is NotLeaderException -> StoreException.NotLeader(leader?.nodeId, this)
-    is CannotReplicateException -> StoreException.Unavailable(this)
-    else -> unexpected(this)
 }
 
 private fun Span.finish(failure: Throwable?) {

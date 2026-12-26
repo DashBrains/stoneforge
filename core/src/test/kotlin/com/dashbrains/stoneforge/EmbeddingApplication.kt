@@ -13,11 +13,11 @@ import kotlin.io.path.exists
 
 /**
  * An application that runs a node inside its own process and uses it without a network connection.
- * The node answers only while it leads. If the process is killed, its calls end with it.
+ * If the process is killed, its calls end with it.
  */
 object EmbeddingApplication {
 
-    const val CLIENT_COUNT = 4
+    const val CLIENT_COUNT = 2
 
     /**
      * Takes the node ID, the data directory, the history file, the snapshot entry count, the file
@@ -60,7 +60,7 @@ object EmbeddingApplication {
         }
     }
 
-    /** A node that just became the leader shows first whether it knows every write. */
+    /** Shows first whether the node knows every write, and again after each failed call. */
     private fun RecordingClient.issueCalls() {
         var isAnswered = pauseAfter { readEverything() }
         var remaining = 50

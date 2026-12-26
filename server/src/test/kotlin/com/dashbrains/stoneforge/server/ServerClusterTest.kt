@@ -1,6 +1,5 @@
 package com.dashbrains.stoneforge.server
 
-import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.client.RemoteStore
 import com.dashbrains.stoneforge.cluster.NodeProcess
 import com.dashbrains.stoneforge.cluster.ProcessClusterTest
@@ -25,8 +24,12 @@ class ServerClusterTest : ProcessClusterTest() {
 
     private val addresses = localAddresses(ids + ids.map { "$it-client" })
     private val clientAddresses = ids.associateWith { addresses.getValue("$it-client") }
-    private val stores = List(CLIENT_COUNT) { RemoteStore(clientAddresses, timeout = Duration.ofSeconds(2)) }
-    private val nodeStores = clientAddresses.mapValues { (id, address) -> RemoteStore(mapOf(id to address), timeout = Duration.ofMillis(500)) }
+
+    /** Each client prefers another server, so most calls reach a server that does not lead. */
+    private val stores = List(CLIENT_COUNT) { number ->
+        val order = List(ids.size) { ids[(number + it) % ids.size] }
+        RemoteStore(order.associateWith(clientAddresses::getValue), timeout = Duration.ofSeconds(9))
+    }
 
     private val random = Random()
     private val clients by lazy {
@@ -42,7 +45,7 @@ class ServerClusterTest : ProcessClusterTest() {
     fun closeStores() {
         isStopping.set(true)
         threads.shutdown()
-        (stores + nodeStores.values).forEach(RemoteStore::close)
+        stores.forEach(RemoteStore::close)
     }
 
     override fun launchProcess(id: String): NodeProcess =
@@ -63,10 +66,6 @@ class ServerClusterTest : ProcessClusterTest() {
         isStopping.set(true)
         load.forEach { it.get(30, TimeUnit.SECONDS) }
     }
-
-    /** Only the leader answers a read. */
-    override fun findLeader(): String? =
-        ids.firstOrNull { id -> runCatching { nodeStores.getValue(id).get(Bytes.EMPTY).get() }.isSuccess }
 
     override fun hasReadEverything(time: Long): Boolean = clients.first().readEverything()
 }

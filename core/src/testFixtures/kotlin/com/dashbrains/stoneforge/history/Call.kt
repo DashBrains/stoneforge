@@ -1,6 +1,7 @@
 package com.dashbrains.stoneforge.history
 
 import com.dashbrains.stoneforge.Bytes
+import com.dashbrains.stoneforge.Consistency
 import com.dashbrains.stoneforge.KeyValueStore
 import com.dashbrains.stoneforge.Scan
 import com.dashbrains.stoneforge.Write
@@ -23,8 +24,9 @@ sealed interface Request {
     data class Apply(val write: Write) : Request
 }
 
-fun KeyValueStore.execute(request: Request): CompletableFuture<out Any?> = when (request) {
-    is Request.Get -> get(request.key)
-    is Request.ReadPage -> scan(request.scan)
+/** Only reads use [consistency]. */
+fun KeyValueStore.execute(request: Request, consistency: Consistency = Consistency.STRONG): CompletableFuture<out Any?> = when (request) {
+    is Request.Get -> get(request.key, consistency)
+    is Request.ReadPage -> scan(request.scan, consistency)
     is Request.Apply -> write(request.write)
 }

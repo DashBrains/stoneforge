@@ -11,32 +11,44 @@ Stoneforge is a distributed RocksDB. It keeps an ordered key-value store on thre
 
 - The store supports `get`, `scan` and an atomic `write` that can require keys to hold expected values.
 - The cluster acknowledges a write after a majority of nodes has it on disk.
-- Reads see every write acknowledged before the read started.
+- Every node accepts every read and write, whichever node leads.
+- By default, a read sees every write acknowledged before the read started. A read can ask for less, see [read consistency](#read-consistency).
 - A node that crashes or loses power recovers from its own disk and catches up with the others.
 - The log stays short. A node that was offline too long to catch up from the log fetches the data from the leader.
 
-The tests run three replicas in one process, cut their power, drop their messages and split their network. Another test runs three nodes in separate processes and stops, kills or freezes them while clients use them. It runs once with servers and once with applications that have a node inside. All these tests check that all answers to the clients fit one correct order of operations.
+The tests run three replicas in one process, cut their power, drop their messages and split their network. Another test runs three nodes in separate processes and stops, kills or freezes them while clients use them. It runs once with servers and once with applications that have a node inside. All these tests check that the writes and strong reads of the clients fit one correct order of operations.
 
 ## The API
 
 ```kotlin
 interface KeyValueStore {
-    fun get(key: Bytes): CompletableFuture<Bytes?>
-    fun scan(scan: Scan): CompletableFuture<ScanPage>
+    fun get(key: Bytes, consistency: Consistency = Consistency.STRONG): CompletableFuture<Bytes?>
+    fun scan(scan: Scan, consistency: Consistency = Consistency.STRONG): CompletableFuture<ScanPage>
     fun write(write: Write): CompletableFuture<WriteResult>
 }
 ```
 
-`StoneforgeNode` implements it inside a JVM process that is itself a node of the cluster. `RemoteStore` in the `client` module implements it for clients of a server. It finds the leader and repeats calls that had no effect.
+`StoneforgeNode` implements it inside a JVM process that is itself a node of the cluster. `RemoteStore` in the `client` module implements it for clients of a server. It moves on to another server when one cannot answer, and it repeats calls that had no effect.
 
 The interface also has `put` and `delete`, which call `write` with one item. SQL, tables and schemas are out of scope. They belong in databases built on top of Stoneforge.
+
+### Read consistency
+
+| Consistency | What the read sees | When no leader answers |
+| --- | --- | --- |
+| `STRONG` (default) | Every write acknowledged before the read started | Fails with `Unavailable` after about eight seconds, or after the timeout of a `RemoteStore` |
+| `BEST_EFFORT` | The same, if the leader confirms it and this node catches up within about a second | Answers from the node's own data, which can be outdated |
+| `EVENTUAL` | The node's own data, which can be outdated | Makes no difference, because the node asks no other node |
+
+The answer to a `BEST_EFFORT` read does not say whether it can be outdated. No kind of read returns a write that the cluster can still lose.
+
+The conditions of a write are always checked against the latest data, whatever the caller read with. Stoneforge has no transactions beyond one write. A database that builds them on top must use `STRONG` for every read in a transaction.
 
 ## Current limits
 
 | Limit | Reason |
 | --- | --- |
 | Anyone who can reach a node can read and change all data. | Authentication and encryption have no design yet. |
-| A node inside an application answers only while it leads. | It does not pass calls on to the leader. The error names the leader if the node knows it. |
 | One write can hold up to 4 MiB. | Nodes send each other every write in one message. |
 | A node can stay behind if the store is large and writes never slow down. | A node has to fetch all data between two snapshots. See the [design](docs/design.md#limits). |
 | The member list is fixed when the cluster is created. | Replacing a node has no design yet. |
@@ -75,7 +87,7 @@ server/build/install/server/bin/server n1.properties
 | `member.<id>` | Where the node `<id>` listens for other nodes. |
 | `snapshot.entries` | How many log entries a node collects before it shortens its log. The default is 50,000. The node also keeps them in memory. |
 
-Connect from Kotlin with the client address of every node:
+Connect from Kotlin with the client addresses of the nodes. One is enough, but with more the client can move on when a server is down:
 
 ```kotlin
 val servers = mapOf(
@@ -101,11 +113,11 @@ val members = mapOf(
 val node = StoneforgeNode.start(NodeOptions("n1", members, Path.of("data/n1")))
 
 node.put(Bytes.ofUtf8("key"), Bytes.ofUtf8("value")).whenComplete { result, failure ->
-    // While another node leads, failure is StoreException.NotLeader.
+    // Works on every node. The node passes the write to the leader.
 }
 ```
 
-The nodes choose a leader within a few seconds after two of them have started. Until then, calls fail with `NotLeader` or `Unavailable`. Such a call had no effect, so the application can repeat it.
+The nodes choose a leader within a few seconds after two of them have started. A write or a strong read waits up to eight seconds for a leader and then fails with `Unavailable`. Such a call had no effect, so the application can repeat it. A write whose answer got lost fails with `OutcomeUnknown`. It may or may not take effect.
 
 Close the node before the application ends. A node that is killed instead recovers on its next start. If `node.stopped` completes and you did not close the node, its storage failed. Close it and start a new one. Do not call `close` in a callback of the node, because the node cannot wait for its own thread.
 

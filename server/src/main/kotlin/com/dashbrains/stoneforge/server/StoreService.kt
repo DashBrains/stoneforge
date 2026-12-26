@@ -22,13 +22,13 @@ private val logger = LoggerFactory.getLogger(StoreService::class.java)
 internal class StoreService(private val store: KeyValueStore) : StoreGrpc.StoreImplBase() {
 
     override fun get(request: GetRequest, responses: StreamObserver<GetResponse>) = responses.answer(
-        call = { store.get(StoreProtocol.key(request)) },
+        call = { store.get(StoreProtocol.key(request), StoreProtocol.consistency(request)) },
         toResponse = StoreProtocol::getResponse,
         toFailure = { GetResponse.newBuilder().setFailure(it).build() },
     )
 
     override fun scan(request: ScanRequest, responses: StreamObserver<ScanResponse>) = responses.answer(
-        call = { store.scan(StoreProtocol.scan(request)) },
+        call = { store.scan(StoreProtocol.scan(request), StoreProtocol.consistency(request)) },
         toResponse = StoreProtocol::scanResponse,
         toFailure = { ScanResponse.newBuilder().setFailure(it).build() },
     )

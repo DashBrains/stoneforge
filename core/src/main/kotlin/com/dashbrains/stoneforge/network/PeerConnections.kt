@@ -31,13 +31,13 @@ private const val KEEP_ALIVE_TIMEOUT_SECONDS = 5L
 
 /**
  * Sends messages to the other nodes, one stream to each. It drops a message to a node that is not
- * connected or too slow, because Raft and the data transfer repeat what gets no answer.
+ * connected or too slow, because the sender learns of it or repeats what gets no answer.
  */
 internal class PeerConnections(private val nodeId: String, addresses: Map<String, InetSocketAddress>) : ReplicaTransport, AutoCloseable {
 
     private val connections = (addresses - nodeId).mapValues { (peerId, address) -> Connection(peerId, address) }
 
-    override fun send(target: String, message: ReplicaMessage) = connections.getValue(target).send(message)
+    override fun send(target: String, message: ReplicaMessage): Boolean = connections.getValue(target).send(message)
 
     override fun close() = connections.values.forEach { it.channel.shutdownNow() }
 
@@ -52,11 +52,13 @@ internal class PeerConnections(private val nodeId: String, addresses: Map<String
         private var lastReconnect = System.nanoTime()
 
         @Synchronized
-        fun send(message: ReplicaMessage) {
+        fun send(message: ReplicaMessage): Boolean {
             val open = stream
-            val requests = if (open == null) openStream() else open.requests?.takeIf { it.isReady }
+            val requests = (if (open == null) openStream() else open.requests?.takeIf { it.isReady }) ?: return false
 
-            requests?.onNext(PeerMessageCodec.encode(nodeId, peerId, message))
+            requests.onNext(PeerMessageCodec.encode(nodeId, peerId, message))
+
+            return true
         }
 
         private fun openStream(): ClientCallStreamObserver<PeerMessage>? {

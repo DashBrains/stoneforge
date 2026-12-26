@@ -25,6 +25,11 @@ message PeerMessage {
     DataRequestMessage data_request = 4;
     DataMessage data = 5;
     DataExpiredMessage data_expired = 6;
+    WriteRequestMessage write_request = 7;
+    WriteAnswerMessage write_answer = 8;
+    ReadIndexRequestMessage read_index_request = 9;
+    ReadIndexMessage read_index = 10;
+    CallFailedMessage call_failed = 11;
   }
 }
 
@@ -119,4 +124,32 @@ message DataEntry {
 
 message DataExpiredMessage {
   fixed64 transfer_id = 1;
+}
+
+// Asks the leader to replicate a write that a client sent to another node.
+message WriteRequestMessage {
+  fixed64 call_id = 1;
+  com.dashbrains.stoneforge.raft.WriteRecord write = 2;
+}
+
+message WriteAnswerMessage {
+  fixed64 call_id = 1;
+  // Present if a condition on this key did not hold, so nothing was written.
+  optional bytes failed_condition = 2;
+}
+
+// Asks the leader which log entry a node must have applied to see every acknowledged write.
+message ReadIndexRequestMessage {
+  fixed64 call_id = 1;
+}
+
+message ReadIndexMessage {
+  fixed64 call_id = 1;
+  uint64 index = 2;
+}
+
+message CallFailedMessage {
+  fixed64 call_id = 1;
+  // Absent leaves the outcome of a write open.
+  bool had_no_effect = 2;
 }

@@ -11,6 +11,7 @@ import java.nio.file.Path
 import java.util.Random
 import java.util.concurrent.TimeUnit
 import kotlin.io.path.listDirectoryEntries
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import kotlin.test.fail
 
@@ -33,6 +34,7 @@ abstract class ProcessClusterTest {
     protected lateinit var directory: Path
 
     private val random = Random()
+    private val launched = mutableListOf<NodeProcess>()
     private val running = mutableMapOf<String, NodeProcess>()
     private var historyFileCount = 0
 
@@ -46,9 +48,6 @@ abstract class ProcessClusterTest {
 
     /** Returns once no client writes anymore. Fails if one hit an error that is not a normal answer of the store. */
     protected abstract fun stopWrites()
-
-    /** Returns the node that leads now, or `null` if none does. */
-    protected abstract fun findLeader(): String?
 
     /** Returns whether the store has answered a recorded read of every key that started after [time]. */
     protected abstract fun hasReadEverything(time: Long): Boolean
@@ -115,14 +114,14 @@ abstract class ProcessClusterTest {
         val leaderId = awaitLeader()
         val leader = running.getValue(leaderId)
         leader.freeze()
-        // The clients stop waiting for the frozen leader within two seconds.
-        Thread.sleep(2_500)
-        val before = recordedCalls().count(::isAppliedWrite)
-        Thread.sleep(5_500)
-        val writes = recordedCalls().count(::isAppliedWrite) - before
+        val freezeTime = System.nanoTime()
+        // The clients stop waiting for the frozen leader within nine seconds.
+        Thread.sleep(12_000)
+        val writes = recordedCalls().count { it.start > freezeTime && isAppliedWrite(it) }
         val resumeTime = System.nanoTime()
         leader.resume()
 
+        assertNotEquals(leaderId, findLeader(), "no other node took over")
         // Without other writes, the old leader could not give an outdated answer.
         assertTrue(writes > 0, "no write succeeded while the leader was frozen")
         await("a call of the old leader never ended") {
@@ -134,6 +133,16 @@ abstract class ProcessClusterTest {
     private fun isAppliedWrite(call: Call): Boolean = call.response == WriteResult.Applied
 
     private fun awaitLeader(): String = await("no node leads", ::findLeader)
+
+    /** Returns the node that leads now, or `null` if none does. Every leader has a higher term than the one before. */
+    private fun findLeader(): String? {
+        val lastTerm = launched.mapNotNull(::lastTermLed).maxOrNull() ?: return null
+
+        return running.entries.firstOrNull { (_, process) -> lastTermLed(process) == lastTerm }?.key
+    }
+
+    private fun lastTermLed(process: NodeProcess): Int? =
+        Regex("leads in term (\\d+)").findAll(process.text()).lastOrNull()?.groupValues?.get(1)?.toInt()
 
     private fun awaitReadOfEverything() {
         val time = System.nanoTime()
@@ -159,6 +168,6 @@ abstract class ProcessClusterTest {
     }
 
     private fun launch(id: String) {
-        running[id] = launchProcess(id)
+        running[id] = launchProcess(id).also(launched::add)
     }
 }
