@@ -50,11 +50,26 @@ Each node has one RocksDB database with three column families.
 | --- | --- |
 | `default` | User keys and values, unchanged |
 | `raft_log` | Log entries by index |
-| `metadata` | Node identity, member list, term, vote and applied index |
+| `metadata` | Node identity, member list, term, vote, applied index and snapshot markers |
 
 They share one write-ahead log, so one sync covers all of them. The replica writes the last applied index in the same batch as the entry's data. After a restart, Raft replays its log and the replica skips every entry it has already applied.
 
 RocksDB locks its directory, so a second process cannot open the same data.
+
+## Snapshots
+
+Every 50,000 log entries, each node takes a snapshot and deletes the older part of its log. The snapshot is a small marker. The applied data already holds everything the deleted entries did, and the sync that stores the marker makes that data durable too.
+
+A node that was offline for too long may need log entries that the leader has deleted. It then fetches the leader's data.
+
+1. The leader offers its snapshot. The node holds the offer back and asks the leader for data.
+2. The leader pins its current data with a RocksDB snapshot and sends it in key order, about 1 MiB at a time. The node asks for each part. It asks again if no answer arrives.
+3. The node writes the parts to a file in RocksDB's own format, syncs it and records durably that it has to install it.
+4. The node deletes its old data, loads the file and moves its applied index forward. If it crashes during this step, it repeats the step when it restarts.
+
+The leader's data is usually newer than the snapshot it offered. The node then skips the log entries that the data already holds.
+
+If the leader stops answering, the node deletes the file and starts over with the next offer.
 
 ## Failures
 
@@ -65,7 +80,8 @@ RocksDB locks its directory, so a second process cannot open the same data.
 
 ## Limits
 
-- Nothing shortens the log without snapshots. MicroRaft takes a snapshot after 50,000 entries by default. The replica does not support snapshots yet, so every node stops when the log reaches 50,000 entries. Each write is one entry, and so is each leader change.
+- A node must finish fetching data before the leader takes its next snapshot. Otherwise it starts over, so a large store under constant heavy writes can keep a node behind.
+- Each node also holds the log entries since its last snapshot in memory.
 - The member list is fixed when the cluster is created.
 - All keys are in one range with one Raft group.
 
@@ -73,6 +89,8 @@ RocksDB locks its directory, so a second process cannot open the same data.
 
 `ClusterSimulationTest` runs three or five replicas on real RocksDB files with simulated time and network. Each seed produces one repeatable run. Clients read and write a few keys while nodes lose power and the network splits, and drops, repeats or delays messages. To simulate power loss, the test copies the database files without unsynced bytes.
 
-The test checks that the recorded calls are linearizable. One order of operations must explain every answer. The test also checks that the replicas end with the same data.
+The test checks that the recorded calls are linearizable. One order of operations must explain every answer. The test also checks that replicas hold the same data whenever they reach the same log entry.
 
-The simulation does not reliably catch every storage bug. It never cuts the power between two syncs of one Raft task. Separate tests cover an unsynced vote, an entry applied twice and a sync that never reaches the disk.
+The simulated cluster takes a snapshot every 20 entries and sends one key per message. Nodes therefore fetch data often. Other writes land while they do.
+
+The simulation does not reliably catch every storage bug. It never cuts the power between two syncs of one Raft task. Separate tests cover an unsynced vote, an entry applied twice, a sync that never reaches the disk and a power loss while received data is installed.

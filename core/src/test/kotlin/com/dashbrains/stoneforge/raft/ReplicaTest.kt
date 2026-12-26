@@ -1,30 +1,37 @@
 package com.dashbrains.stoneforge.raft
 
 import com.dashbrains.stoneforge.Bytes
+import com.dashbrains.stoneforge.Condition
+import com.dashbrains.stoneforge.Entry
+import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.StoreException
+import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.simulation.EventLoop
+import com.dashbrains.stoneforge.storage.AppliedState
 import com.dashbrains.stoneforge.storage.NodeDatabase
+import com.dashbrains.stoneforge.storage.ReceivedFile
 import io.microraft.RaftConfig
-import io.microraft.RaftEndpoint
-import io.microraft.exception.RaftStoreException
 import io.microraft.executor.RaftNodeExecutor
-import io.microraft.model.message.RaftMessage
-import io.microraft.transport.Transport
+import io.microraft.model.impl.DefaultRaftModelFactory
 import io.opentelemetry.api.trace.StatusCode
 import io.opentelemetry.sdk.OpenTelemetrySdk
 import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter
 import io.opentelemetry.sdk.trace.SdkTracerProvider
 import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor
 import org.junit.jupiter.api.io.TempDir
+import org.rocksdb.FlushOptions
+import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Random
 import java.util.concurrent.TimeUnit
+import kotlin.io.path.listDirectoryEntries
+import kotlin.io.path.readBytes
+import kotlin.io.path.writeBytes
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
 import kotlin.test.assertIs
 
 class ReplicaTest {
@@ -33,6 +40,7 @@ class ReplicaTest {
     lateinit var directory: Path
 
     private val loop = EventLoop()
+    private val sent = mutableListOf<ReplicaMessage>()
     private val spans = InMemorySpanExporter.create()
     private val database by lazy { NodeDatabase.open(directory) }
 
@@ -79,34 +87,141 @@ class ReplicaTest {
     }
 
     @Test
-    fun `stops instead of hanging when the log is full`() {
-        val raft = RaftConfig.newBuilder().setCommitCountToTakeSnapshot(3).build()
-        val replica = open(ReplicaConfig("n1", setOf("n1"), raft))
+    fun `keeps working and restarts after it has shortened its log`() {
+        val raft = RaftConfig.newBuilder().setCommitCountToTakeSnapshot(3).setTransferSnapshotsFromFollowersEnabled(false).build()
+        val config = ReplicaConfig("n1", setOf("n1"), raft)
+        val replica = open(config)
         replica.start()
         loop.runFor(1_000)
 
-        // The leader's own first entry takes one of the three places.
-        val writes = (1..3).map { replica.put(Bytes.ofUtf8("key"), Bytes.ofUtf8("value$it")) }
-        assertFailsWith<RaftStoreException> { loop.runFor(1_000) }
+        val writes = (1..10).map { replica.put(Bytes.ofUtf8("key$it"), Bytes.ofUtf8("value$it")) }
+        loop.runFor(1_000)
+        assertEquals(List(10) { WriteResult.Applied }, writes.map { it.join() })
+        replica.stop()
+        loop.runFor(1_000)
 
-        assertEquals(listOf(WriteResult.Applied, WriteResult.Applied), writes.take(2).map { it.join() })
-        assertIs<StoreException.OutcomeUnknown>(writes[2].handle { _, cause -> cause }.getNow(null))
-        assertFalse(replica.isRunning)
-
-        val afterStop = replica.put(Bytes.ofUtf8("key"), Bytes.ofUtf8("value4"))
+        val afterStop = replica.put(Bytes.ofUtf8("key"), Bytes.EMPTY)
         assertIs<StoreException.Unavailable>(afterStop.handle { _, cause -> cause }.getNow(null))
+
+        val restarted = open(config)
+        restarted.start()
+        loop.runFor(1_000)
+        val read = restarted.get(Bytes.ofUtf8("key1"))
+        loop.runFor(1_000)
+
+        assertEquals(Bytes.ofUtf8("value1"), read.join())
     }
 
-    private fun open(config: ReplicaConfig): Replica {
+    @Test
+    fun `leaves its data alone until it has recovered`() {
+        prepareUninstalledData()
+        val replica = open(ReplicaConfig("n1", setOf("n1", "n2", "n3")))
+
+        // Until the start finishes, the data on disk may be half replaced.
+        replica.receive("n2", ReplicaMessage.DataRequest(transferId = 1, Bytes.EMPTY))
+        replica.receive("n2", ReplicaMessage.Raft(snapshotOffer("n2", snapshotIndex = 10, term = 2)))
+        loop.runFor(100)
+        assertEquals(emptyList(), sent)
+
+        replica.start()
+        loop.runFor(100)
+        assertEquals(7, replica.appliedIndex)
+
+        replica.receive("n2", ReplicaMessage.DataRequest(transferId = 1, Bytes.EMPTY))
+        loop.runFor(100)
+        assertEquals(7, sent.filterIsInstance<ReplicaMessage.Data>().single().appliedIndex)
+    }
+
+    @Test
+    fun `deletes received files that it no longer needs when it opens`() {
+        prepareUninstalledData()
+        Files.createFile(database.receivedDirectory.resolve("abandoned.sst"))
+        AppliedState(database).replaceWith(database.receivedDirectory.resolve("data.sst"), index = 7)
+
+        open(ReplicaConfig("n1", setOf("n1", "n2", "n3")))
+
+        assertEquals(emptyList(), database.receivedDirectory.listDirectoryEntries())
+    }
+
+    @Test
+    fun `a replica that failed to apply an entry can start again after a repair`() {
+        val raft = RaftConfig.newBuilder().setCommitCountToTakeSnapshot(20).setTransferSnapshotsFromFollowersEnabled(false).build()
+        val config = ReplicaConfig("n1", setOf("n1"), raft)
+        val file = NodeDatabase.open(directory.resolve("damaged")).use { damaged ->
+            val replica = open(config, damaged)
+            replica.start()
+            loop.runFor(1_000)
+            replica.put(Bytes.ofUtf8("a"), Bytes.ofUtf8("x".repeat(100)))
+            loop.runFor(100)
+            FlushOptions().use { damaged.rocks.flush(it, damaged.userData) }
+
+            val dataFile = damaged.rocks.liveFilesMetaData.single { it.columnFamilyName().decodeToString() == "default" }
+            directory.resolve("damaged").resolve(dataFile.fileName().removePrefix("/"))
+        }
+
+        // Reading "a" fails while its block is damaged, but writes to the log still work.
+        val healthy = file.readBytes()
+        file.writeBytes(healthy.copyOf().also { bytes -> (5..12).forEach { bytes[it]++ } })
+        NodeDatabase.open(directory.resolve("damaged")).use { damaged ->
+            val replica = open(config, damaged)
+            replica.start()
+            loop.runFor(1_000)
+            replica.write(Write(listOf(Mutation.Put(Bytes.ofUtf8("b"), Bytes.EMPTY)), listOf(Condition(Bytes.ofUtf8("a"), null))))
+            repeat(30) { replica.put(Bytes.ofUtf8("c$it"), Bytes.EMPTY) }
+            loop.runFor(1_000)
+            assertEquals(false, replica.isRunning)
+        }
+
+        file.writeBytes(healthy)
+        NodeDatabase.open(directory.resolve("damaged")).use { repaired ->
+            val replica = open(config, repaired)
+            replica.start()
+            loop.runFor(1_000)
+            val read = replica.get(Bytes.ofUtf8("c29"))
+            loop.runFor(1_000)
+
+            assertEquals(Bytes.EMPTY, read.join())
+        }
+    }
+
+    @Test
+    fun `sends no data once it has started to stop`() {
+        val replica = open(ReplicaConfig("n1", setOf("n1", "n2", "n3")))
+        replica.start()
+        loop.runFor(100)
+
+        replica.receive("n2", ReplicaMessage.DataRequest(transferId = 1, Bytes.EMPTY))
+        val stopped = replica.stop()
+        loop.runFor(100)
+
+        assertEquals(true, stopped.isDone)
+        assertEquals(emptyList(), sent.filterIsInstance<ReplicaMessage.Data>())
+    }
+
+    /** Leaves the database as a crash would, after it recorded received data but before it installed it. */
+    private fun prepareUninstalledData() {
+        val models = DefaultRaftModelFactory()
+        val store = RocksRaftStore(database)
+        store.persistAndFlushLocalEndpoint(
+            models.createRaftEndpointPersistentStateBuilder().setLocalEndpoint(NodeId("n1")).setVoting(true).build(),
+        )
+        store.persistAndFlushInitialGroupMembers(testMembers)
+        store.persistSnapshotChunk(snapshotChunk(index = 5, term = 1, SnapshotContent.ReceivedData(7, "data.sst")))
+        store.flush()
+
+        ReceivedFile(database.receivedDirectory.resolve("data.sst")).run {
+            append(listOf(Entry(Bytes.ofUtf8("a"), Bytes.ofUtf8("1"))))
+            finish()
+        }
+    }
+
+    private fun open(config: ReplicaConfig, database: NodeDatabase = this.database): Replica {
         val executor = object : RaftNodeExecutor {
             override fun execute(task: Runnable) = loop.after(0, task::run)
             override fun submit(task: Runnable) = loop.after(0, task::run)
             override fun schedule(task: Runnable, delay: Long, timeUnit: TimeUnit) = loop.after(timeUnit.toMillis(delay), task::run)
         }
-        val transport = object : Transport {
-            override fun send(target: RaftEndpoint, message: RaftMessage) = Unit
-            override fun isReachable(endpoint: RaftEndpoint) = false
-        }
+        val transport = ReplicaTransport { _, message -> sent += message }
         val telemetry = OpenTelemetrySdk.builder()
             .setTracerProvider(SdkTracerProvider.builder().addSpanProcessor(SimpleSpanProcessor.create(spans)).build())
             .build()

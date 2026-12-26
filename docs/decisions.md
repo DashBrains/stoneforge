@@ -8,7 +8,7 @@ Stoneforge uses MicroRaft 0.9. MicroRaft lets Stoneforge supply the storage, net
 
 Ratis 3.3.1 manages its own log files and timers, so neither would be possible without changing Ratis.
 
-MicroRaft has three costs. It is a smaller project, it passes snapshots through memory, and Stoneforge owns the log storage and network code.
+MicroRaft has three costs. It is a smaller project, it passes snapshots through memory, and Stoneforge owns the log storage and network code. Decision 7 avoids the second cost.
 
 ## 2. One RocksDB database per node
 
@@ -31,3 +31,11 @@ Stoneforge stores log entries and metadata as Protocol Buffers messages defined 
 ## 6. Atomic writes stop at one range
 
 A write is atomic across all keys today because there is one range. When ranges can split, a write will have to stay within one range. Databases built on Stoneforge provide wider transactions.
+
+## 7. Send live data instead of stored snapshots
+
+A Raft snapshot in Stoneforge is a marker. A node that needs the data streams it from the leader's live database. CockroachDB and TiKV also create this data only when a node needs it.
+
+A stored copy for every snapshot would cost disk space on every node, and most copies would never be used. RocksDB can export its files cheaply as hard links. Its Java API cannot import them on another machine.
+
+The cost is a transfer protocol next to MicroRaft's own messages.

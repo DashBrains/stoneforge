@@ -2,7 +2,6 @@ package com.dashbrains.stoneforge.storage
 
 import java.nio.file.Files
 import java.nio.file.Path
-import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.name
 
 /**
@@ -16,9 +15,9 @@ internal fun NodeDatabase.copyAfterPowerLoss(source: Path, target: Path) {
     rocks.pauseBackgroundWork()
 
     try {
-        source.listDirectoryEntries()
-            .filter { it.name != "LOCK" }
-            .forEach { Files.copy(it, target.resolve(it.name)) }
+        Files.walk(source).use { paths ->
+            paths.filter { it != source && it.name != "LOCK" }.forEach { Files.copy(it, target.resolve(source.relativize(it))) }
+        }
     } finally {
         rocks.continueBackgroundWork()
     }

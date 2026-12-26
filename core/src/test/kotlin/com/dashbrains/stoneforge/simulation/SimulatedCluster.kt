@@ -2,15 +2,13 @@ package com.dashbrains.stoneforge.simulation
 
 import com.dashbrains.stoneforge.raft.Replica
 import com.dashbrains.stoneforge.raft.ReplicaConfig
+import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.raft.ReplicaRuntime
-import com.dashbrains.stoneforge.raft.nodeId
+import com.dashbrains.stoneforge.raft.ReplicaTransport
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.copyAfterPowerLoss
 import io.microraft.RaftConfig
-import io.microraft.RaftEndpoint
 import io.microraft.executor.RaftNodeExecutor
-import io.microraft.model.message.RaftMessage
-import io.microraft.transport.Transport
 import java.nio.file.Path
 import java.util.Random
 import java.util.concurrent.TimeUnit
@@ -28,6 +26,10 @@ internal class SimulatedCluster(seed: Long, private val directory: Path, nodeCou
     val random = Random(seed)
     val nodeIds = (1..nodeCount).map { "n$it" }
 
+    /** How often a node that was too far behind received the last part of another node's data. */
+    var dataTransferCount = 0
+        private set
+
     /** The chance of losing a message, and separately of delivering it twice or late. */
     var messageFaultRate = 0.0
 
@@ -35,10 +37,13 @@ internal class SimulatedCluster(seed: Long, private val directory: Path, nodeCou
         .setLeaderHeartbeatPeriodSecs(1)
         .setLeaderHeartbeatTimeoutSecs(3)
         .setLeaderElectionTimeoutMillis(500)
+        .setCommitCountToTakeSnapshot(20)
+        .setTransferSnapshotsFromFollowersEnabled(false)
         .build()
     private val running = mutableMapOf<String, Node>()
     private val restarts = mutableMapOf<String, Int>()
     private var isolated = emptySet<String>()
+    private val agreement = ReplicaAgreement()
 
     val runningNodes: List<Node> get() = nodeIds.mapNotNull(running::get)
 
@@ -48,6 +53,7 @@ internal class SimulatedCluster(seed: Long, private val directory: Path, nodeCou
 
     inner class Node(val id: String, val database: NodeDatabase, val databaseDirectory: Path) {
         var alive = true
+        var lastCheckedIndex = 0L
         lateinit var replica: Replica
 
         val executor = object : RaftNodeExecutor {
@@ -58,12 +64,14 @@ internal class SimulatedCluster(seed: Long, private val directory: Path, nodeCou
             override fun schedule(task: Runnable, delay: Long, timeUnit: TimeUnit) = runLater(timeUnit.toMillis(delay), task)
         }
 
-        val transport = object : Transport {
-            override fun send(target: RaftEndpoint, message: RaftMessage) = deliver(id, target.nodeId, message)
-            override fun isReachable(endpoint: RaftEndpoint) = true
-        }
+        val transport = ReplicaTransport { target, message -> deliver(id, target, message) }
 
-        private fun runLater(delayMillis: Long, task: Runnable) = loop.after(delayMillis) { if (alive) task.run() }
+        private fun runLater(delayMillis: Long, task: Runnable) = loop.after(delayMillis) {
+            if (alive) {
+                task.run()
+                agreement.check(this)
+            }
+        }
     }
 
     fun node(id: String): Node? = running[id]
@@ -74,7 +82,7 @@ internal class SimulatedCluster(seed: Long, private val directory: Path, nodeCou
         val databaseDirectory = directory.resolve("$id-${restarts[id] ?: 0}")
         val node = Node(id, NodeDatabase.open(databaseDirectory), databaseDirectory)
         node.replica = Replica.open(
-            ReplicaConfig(id, nodeIds.toSet(), raftConfig),
+            ReplicaConfig(id, nodeIds.toSet(), raftConfig, maxDataPartBytes = 1),
             node.database,
             ReplicaRuntime(node.executor, node.transport, loop.clock, Random(random.nextLong())),
         )
@@ -111,13 +119,16 @@ internal class SimulatedCluster(seed: Long, private val directory: Path, nodeCou
         running.clear()
     }
 
-    private fun deliver(from: String, to: String, message: RaftMessage) {
+    private fun deliver(from: String, to: String, message: ReplicaMessage) {
         if (isUnlucky()) return
 
         repeat(if (isUnlucky()) 2 else 1) {
             loop.after(messageDelayMillis()) {
                 val connected = (from in isolated) == (to in isolated)
-                if (connected) running[to]?.replica?.receive(message)
+                if (connected && to in running) {
+                    running.getValue(to).replica.receive(from, message)
+                    if (message is ReplicaMessage.Data && message.part.nextKey == null) dataTransferCount++
+                }
             }
         }
     }

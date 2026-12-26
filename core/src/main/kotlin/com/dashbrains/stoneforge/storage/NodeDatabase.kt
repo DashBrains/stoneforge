@@ -5,6 +5,7 @@ import org.rocksdb.ColumnFamilyHandle
 import org.rocksdb.ColumnFamilyOptions
 import org.rocksdb.DBOptions
 import org.rocksdb.RocksDB
+import org.rocksdb.Snapshot
 import org.rocksdb.Statistics
 import org.rocksdb.WALRecoveryMode
 import org.rocksdb.WriteBatch
@@ -25,11 +26,14 @@ class NodeDatabase private constructor(
     internal val userData: ColumnFamilyHandle,
     internal val raftLog: ColumnFamilyHandle,
     internal val metadata: ColumnFamilyHandle,
+    /** Holds data files that arrive from other nodes until they are installed. RocksDB ignores it. */
+    internal val receivedDirectory: Path,
     private val databaseOptions: DBOptions,
     private val familyOptions: ColumnFamilyOptions,
 ) : AutoCloseable {
 
     private val writeOptions = WriteOptions()
+    private val openSnapshots = mutableSetOf<Snapshot>()
 
     /** Writes [batch] atomically. It becomes durable at the next [sync]. */
     internal fun write(batch: WriteBatch) = rocks.write(writeOptions, batch)
@@ -37,7 +41,15 @@ class NodeDatabase private constructor(
     /** Makes every earlier write durable. */
     internal fun sync() = rocks.flushWal(true)
 
+    /** Pins the current contents for reading. RocksDB keeps all replaced data until [releaseSnapshot]. */
+    internal fun openSnapshot(): Snapshot = rocks.snapshot.also(openSnapshots::add)
+
+    internal fun releaseSnapshot(snapshot: Snapshot) {
+        if (openSnapshots.remove(snapshot)) rocks.releaseSnapshot(snapshot)
+    }
+
     override fun close() {
+        openSnapshots.toList().forEach(::releaseSnapshot)
         listOf(userData, raftLog, metadata).forEach(ColumnFamilyHandle::close)
         writeOptions.close()
         try {
@@ -57,7 +69,8 @@ class NodeDatabase private constructor(
 
         /** Opens the database and counts its activity in [statistics]. */
         internal fun open(directory: Path, statistics: Statistics?): NodeDatabase {
-            Files.createDirectories(directory)
+            val receivedDirectory = directory.resolve("received")
+            Files.createDirectories(receivedDirectory)
 
             val databaseOptions = DBOptions()
                 .setCreateIfMissing(true)
@@ -78,7 +91,15 @@ class NodeDatabase private constructor(
                 throw failure
             }
 
-            return NodeDatabase(rocks, handles[0], handles[1], handles[2], databaseOptions, familyOptions)
+            return NodeDatabase(
+                rocks = rocks,
+                userData = handles[0],
+                raftLog = handles[1],
+                metadata = handles[2],
+                receivedDirectory = receivedDirectory,
+                databaseOptions = databaseOptions,
+                familyOptions = familyOptions,
+            )
         }
     }
 }
