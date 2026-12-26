@@ -5,7 +5,7 @@ The first milestone is three nodes that hold one range and keep every acknowledg
 | Step | Outcome | Status |
 | --- | --- | --- |
 | 1 | Three simulated replicas survive power loss, network splits and lost messages | Done, tested by `ClusterSimulationTest` |
-| 2 | Snapshots shorten the log, and a node that fell far behind recovers from one | Planned |
+| 2 | Snapshots shorten the log, and a node that fell far behind fetches the data | Done, tested by `ClusterSimulationTest` and `DataTransferTest` |
 | 3 | Three server processes and their clients talk over gRPC, and no acknowledged write is lost when processes are killed under load | Planned |
 | 4 | Library mode passes the same tests as server mode | Planned |
 | 5 | An experiment runs 1,000 idle ranges on one node before designing range splitting | Planned |

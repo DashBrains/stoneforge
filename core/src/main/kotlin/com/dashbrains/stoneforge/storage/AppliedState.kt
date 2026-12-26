@@ -8,8 +8,12 @@ import com.dashbrains.stoneforge.Scan
 import com.dashbrains.stoneforge.ScanPage
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
+import org.rocksdb.IngestExternalFileOptions
 import org.rocksdb.WriteBatch
 import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.nio.file.Path
+import kotlin.io.path.name
 
 private val APPLIED_INDEX_KEY = "applied_index".encodeToByteArray()
 
@@ -62,6 +66,53 @@ internal class AppliedState(private val database: NodeDatabase) {
         }
 
         return ScanPage(entries, nextKey = null)
+    }
+
+    /** Pins the current data so that it can be sent to another node while new writes are applied. */
+    fun openView(): StateView = StateView(database, appliedIndex)
+
+    /**
+     * Replaces all data with [file], or with nothing if that is `null`, and moves to [index].
+     *
+     * A crash part way leaves a mixture behind, with the old index. The caller must have stored
+     * durably that this has to run, and must run it again before it uses the data.
+     */
+    fun replaceWith(file: Path?, index: Long) {
+        replaceEntries(file)
+
+        advanceTo(index) {}
+        database.sync()
+    }
+
+    /** The part of [replaceWith] that a crash can interrupt or leave without its new index. */
+    fun replaceEntries(file: Path?) {
+        deleteAll()
+        file?.let(::ingest)
+    }
+
+    private fun deleteAll() {
+        val lastKey = database.rocks.newIterator(database.userData).use { iterator ->
+            iterator.seekToLast()
+            if (iterator.isValid) iterator.key() else null.also { iterator.status() }
+        } ?: return
+
+        WriteBatch().use { batch ->
+            batch.deleteRange(database.userData, ByteArray(0), lastKey)
+            batch.delete(database.userData, lastKey)
+            database.write(batch)
+        }
+    }
+
+    /** Hands RocksDB a second link to [file], because it takes the file away and a crash may need it again. */
+    private fun ingest(file: Path) {
+        val link = file.resolveSibling("${file.name}.ingest")
+        Files.deleteIfExists(link)
+        Files.createLink(link, file)
+
+        IngestExternalFileOptions().setMoveFiles(true).use { options ->
+            database.rocks.ingestExternalFile(database.userData, listOf(link.toString()), options)
+        }
+        Files.deleteIfExists(link)
     }
 
     private fun holds(condition: Condition): Boolean = get(condition.key) == condition.expectedValue

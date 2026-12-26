@@ -49,3 +49,18 @@ message MembersRecord {
   repeated string members = 1;
   repeated string voting_members = 2;
 }
+
+// Says that the log up to an index is replaced by the applied data. The key holds the index.
+message SnapshotRecord {
+  uint32 term = 1;
+  MembersRecord members = 2;
+  uint64 members_index = 3;
+  // Present if the data came from another node and may still have to be installed.
+  optional ReceivedDataRecord received = 4;
+}
+
+message ReceivedDataRecord {
+  uint64 applied_index = 1;
+  // Absent if the store was empty.
+  optional string file = 2;
+}

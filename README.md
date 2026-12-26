@@ -13,6 +13,7 @@ Stoneforge is a distributed RocksDB. It keeps an ordered key-value store on thre
 - The cluster acknowledges a write after a majority of nodes has it on disk.
 - Reads see every write acknowledged before the read started.
 - A node that crashes or loses power recovers from its own disk and catches up with the others.
+- The log stays short. A node that was offline too long to catch up from the log fetches the data from the leader.
 
 The tests run three replicas in one process, cut their power, drop their messages and split their network. They then check that every answer the clients got is consistent with one correct order of operations.
 
@@ -33,7 +34,7 @@ The interface also has `put` and `delete`, which call `write` with one item. SQL
 | Limit | Reason |
 | --- | --- |
 | The server opens its database but serves no requests. | The network API is step 3 of the [roadmap](docs/roadmap.md). |
-| Every node stops for good after about 50,000 writes. | Nothing shortens the Raft log until step 2 adds snapshots. |
+| A node can stay behind if the store is large and writes never slow down. | A node has to fetch all data between two snapshots. See the [design](docs/design.md#limits). |
 | The member list is fixed when the cluster is created. | Replacing a node has no design yet. |
 | All keys live in one range. | Splitting comes after the first three-node milestone. |
 

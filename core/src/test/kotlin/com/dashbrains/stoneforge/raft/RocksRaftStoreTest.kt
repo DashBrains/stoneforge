@@ -8,6 +8,7 @@ import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.copyAfterPowerLoss
 import io.microraft.model.impl.DefaultRaftModelFactory
 import io.microraft.model.log.LogEntry
+import io.microraft.model.log.SnapshotChunk
 import io.microraft.persistence.RestoredRaftState
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
@@ -103,13 +104,86 @@ class RocksRaftStoreTest {
         assertFailsWith<IllegalStateException> { store.restore() }
     }
 
+    @Test
+    fun `restores the newest snapshot and the entries after it`() {
+        persistIdentity()
+        store.persistLogEntries((1L..9L).map { entry(it, term = 1, LogOperation.NewTerm) })
+        takeSnapshot(index = 4, term = 1)
+        takeSnapshot(index = 8, term = 1, truncateUntil = 6)
+        store.flush()
+
+        val restored = restoreAfterPowerLoss()
+        assertEquals(8, restored.snapshotEntry?.index)
+        assertEquals(1, restored.snapshotEntry?.term)
+        assertEquals(nodes.toSet(), restored.snapshotEntry?.groupMembersView?.votingMembers?.toSet())
+        assertEquals(listOf(9L), restored.logEntries.map { it.index })
+    }
+
+    @Test
+    fun `keeps the older snapshot until the newer one is flushed`() {
+        persistIdentity()
+        store.persistLogEntries((1L..4L).map { entry(it, term = 1, LogOperation.NewTerm) })
+        takeSnapshot(index = 4, term = 1)
+        store.flush()
+
+        store.persistSnapshotChunk(snapshotChunk(index = 8, term = 1))
+
+        assertEquals(4, restoreAfterPowerLoss().snapshotEntry?.index)
+    }
+
+    @Test
+    fun `drops entries that a snapshot from a newer leader contradicts`() {
+        persistIdentity()
+        store.persistLogEntries((1L..9L).map { entry(it, term = 1, LogOperation.NewTerm) })
+        store.persistSnapshotChunk(snapshotChunk(index = 5, term = 3))
+        store.flush()
+
+        assertEquals(emptyList(), checkNotNull(store.restore()).logEntries)
+
+        // The dropped entries must not come back once the log grows past them again.
+        store.persistLogEntries(listOf(entry(6, term = 3, LogOperation.NewTerm)))
+        store.flush()
+        assertEquals(listOf(6L), restoreAfterPowerLoss().logEntries.map { it.index })
+    }
+
+    @Test
+    fun `continues after a snapshot that the log never reached`() {
+        persistIdentity()
+        store.persistLogEntries((1L..4L).map { entry(it, term = 1, LogOperation.NewTerm) })
+        store.persistSnapshotChunk(snapshotChunk(index = 8, term = 3))
+        store.flush()
+
+        assertEquals(emptyList(), checkNotNull(store.restore()).logEntries)
+        store.persistLogEntries(listOf(entry(9, term = 3, LogOperation.NewTerm)))
+        store.flush()
+
+        assertEquals(listOf(9L), restoreAfterPowerLoss().logEntries.map { it.index })
+    }
+
+    @Test
+    fun `restores where received data waits`() {
+        persistIdentity()
+        val received = listOf(SnapshotContent.ReceivedData(9, "data.sst"), SnapshotContent.ReceivedData(12, fileName = null))
+        received.forEachIndexed { position, content ->
+            store.persistSnapshotChunk(snapshotChunk(index = 8L + position, term = 1, content))
+            store.flush()
+
+            val chunks = checkNotNull(checkNotNull(store.restore()).snapshotEntry).operation as List<*>
+            assertEquals(content, (chunks.single() as SnapshotChunk).operation)
+        }
+    }
+
+    private fun takeSnapshot(index: Long, term: Int, truncateUntil: Long = index) {
+        store.persistSnapshotChunk(snapshotChunk(index, term))
+        store.flush()
+        store.truncateLogEntriesUntil(truncateUntil)
+    }
+
     private fun persistIdentity() {
         store.persistAndFlushLocalEndpoint(
             models.createRaftEndpointPersistentStateBuilder().setLocalEndpoint(nodes[0]).setVoting(true).build(),
         )
-        store.persistAndFlushInitialGroupMembers(
-            models.createRaftGroupMembersViewBuilder().setLogIndex(0).setMembers(nodes).setVotingMembers(nodes).build(),
-        )
+        store.persistAndFlushInitialGroupMembers(testMembers)
     }
 
     private fun restoreAfterPowerLoss(): RestoredRaftState {

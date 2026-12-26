@@ -1,13 +1,17 @@
 package com.dashbrains.stoneforge.raft
 
 import com.dashbrains.stoneforge.Bytes
+import com.dashbrains.stoneforge.Entry
 import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.storage.AppliedState
 import com.dashbrains.stoneforge.storage.NodeDatabase
+import com.dashbrains.stoneforge.storage.ReceivedFile
+import com.dashbrains.stoneforge.storage.copyAfterPowerLoss
 import org.junit.jupiter.api.io.TempDir
 import org.rocksdb.RocksDBException
 import java.nio.file.Path
+import kotlin.io.path.listDirectoryEntries
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -45,13 +49,83 @@ class ReplicatedStateMachineTest {
             assertFailsWith<RocksDBException> { machine.runOperation(1, put("value")) }
             assertFailsWith<IllegalStateException> { machine.runOperation(2, put("value")) }
             assertFailsWith<IllegalStateException> { machine.runOperation(2, ReadOperation.Get(key)) }
+            assertFailsWith<IllegalStateException> { machine.takeSnapshot(2) { } }
+            assertFailsWith<IllegalStateException> { machine.installSnapshot(5, listOf(SnapshotContent.ReceivedData(7, fileName = null))) }
 
             assertEquals(1, failures.size)
         }
     }
 
+    @Test
+    fun `installs received data that is newer than the snapshot and skips the entries it holds`() {
+        NodeDatabase.open(directory).use { database ->
+            val machine = stateMachine(database)
+            machine.runOperation(1, put("old"))
+            writeReceivedFile(database, "7.sst", "from entry 7")
+
+            machine.installSnapshot(5, listOf(SnapshotContent.ReceivedData(appliedIndex = 7, fileName = "7.sst")))
+            machine.runOperation(6, put("from entry 6"))
+            machine.runOperation(7, put("from entry 7"))
+
+            assertEquals(Bytes.ofUtf8("from entry 7"), machine.runOperation(7, ReadOperation.Get(key)))
+            machine.runOperation(8, put("from entry 8"))
+            assertEquals(Bytes.ofUtf8("from entry 8"), machine.runOperation(8, ReadOperation.Get(key)))
+            assertEquals(emptyList(), database.receivedDirectory.listDirectoryEntries())
+        }
+    }
+
+    @Test
+    fun `installed data survives a power loss, because its file is gone`() {
+        val original = directory.resolve("original")
+        val copy = directory.resolve("copy")
+        val received = listOf(SnapshotContent.ReceivedData(appliedIndex = 7, fileName = "7.sst"))
+        NodeDatabase.open(original).use { database ->
+            writeReceivedFile(database, "7.sst", "from entry 7")
+            stateMachine(database).installSnapshot(5, received)
+            database.copyAfterPowerLoss(original, copy)
+        }
+
+        NodeDatabase.open(copy).use { database ->
+            val machine = stateMachine(database)
+            machine.installSnapshot(5, received)
+
+            assertEquals(Bytes.ofUtf8("from entry 7"), machine.runOperation(7, ReadOperation.Get(key)))
+        }
+    }
+
+    @Test
+    fun `installing the same snapshot again after a restart changes nothing`() {
+        NodeDatabase.open(directory).use { database ->
+            val received = SnapshotContent.ReceivedData(appliedIndex = 7, fileName = null)
+            stateMachine(database).installSnapshot(5, listOf(received))
+            stateMachine(database).runOperation(8, put("new"))
+
+            stateMachine(database).installSnapshot(5, listOf(received))
+
+            assertEquals(Bytes.ofUtf8("new"), stateMachine(database).runOperation(8, ReadOperation.Get(key)))
+        }
+    }
+
+    @Test
+    fun `refuses a snapshot that its data does not reach`() {
+        NodeDatabase.open(directory).use { database ->
+            val failures = mutableListOf<Throwable>()
+
+            assertFailsWith<IllegalStateException> {
+                stateMachine(database, failures::add).installSnapshot(5, listOf(SnapshotContent.AppliedData))
+            }
+            assertEquals(1, failures.size)
+        }
+    }
+
+    private fun writeReceivedFile(database: NodeDatabase, name: String, value: String) {
+        val file = ReceivedFile(database.receivedDirectory.resolve(name))
+        file.append(listOf(Entry(key, Bytes.ofUtf8(value))))
+        file.finish()
+    }
+
     private fun stateMachine(database: NodeDatabase, onFailure: (Throwable) -> Unit = { throw it }) =
-        ReplicatedStateMachine(AppliedState(database), onFailure)
+        ReplicatedStateMachine(AppliedState(database), database.receivedDirectory, onFailure)
 
     private fun put(value: String) = LogOperation.ApplyWrite(Write(listOf(Mutation.Put(key, Bytes.ofUtf8(value)))))
 }

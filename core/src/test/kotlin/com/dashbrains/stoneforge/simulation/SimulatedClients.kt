@@ -10,6 +10,7 @@ import java.util.concurrent.CompletableFuture
 
 private const val CALL_TIMEOUT_MILLIS = 4_000L
 private const val RETRY_DELAY_MILLIS = 100L
+private const val FILLER_COUNT = 20
 private const val MAX_THINK_TIME_MILLIS = 1_000L
 
 /** Clients that issue random calls, follow leader hints and record what they observe. */
@@ -20,21 +21,32 @@ internal class SimulatedClients(private val cluster: SimulatedCluster, clientCou
     private val loop = cluster.loop
     private val random = cluster.random
     private val keys = listOf("a", "b", "c").map(Bytes::ofUtf8)
+    private val end = Bytes.ofUtf8("d")
     private var stepCount = 0L
     private var valueCount = 0
     private var stopping = false
 
     init {
+        storeFiller()
         repeat(clientCount) { issueNext() }
+    }
+
+    /**
+     * Stores entries that no client reads, in front of those they use. A node that fetches the data
+     * gets one entry per message, so other writes land between the start and the end of a transfer.
+     */
+    private fun storeFiller() {
+        val filler = (100 until 100 + FILLER_COUNT).map { Mutation.Put(Bytes.ofUtf8("$it"), Bytes.ofUtf8("filler")) }
+        cluster.await(cluster.awaitLeader().replica.write(Write(filler)))
     }
 
     fun stop() {
         stopping = true
     }
 
-    /** Records one last read of the whole store, so that the checker sees the final data as well. */
+    /** Records one last read of all keys the clients use, so that the checker sees the final data as well. */
     fun readEverything() {
-        val request = Request.ReadPage(Scan(Bytes.EMPTY, end = null, limit = 1_000))
+        val request = Request.ReadPage(Scan(keys.first(), end, limit = 1_000))
         val leader = cluster.awaitLeader()
         val call = Call(request, start = stepCount++)
 
@@ -113,7 +125,7 @@ internal class SimulatedClients(private val cluster: SimulatedCluster, clientCou
 
     private fun randomRequest(): Request = when (random.nextInt(10)) {
         0, 1, 2 -> Request.Get(keys.random())
-        3 -> Request.ReadPage(Scan(keys.first(), end = null, limit = 1 + random.nextInt(keys.size)))
+        3 -> Request.ReadPage(Scan(keys.first(), end, limit = 1 + random.nextInt(keys.size)))
         4, 5, 6 -> Request.Apply(Write(listOf(Mutation.Put(keys.random(), newValue()))))
         7 -> Request.Apply(Write(listOf(Mutation.Delete(keys.random()))))
         8 -> newValue().let { value -> Request.Apply(Write(keys.map { Mutation.Put(it, value) })) }

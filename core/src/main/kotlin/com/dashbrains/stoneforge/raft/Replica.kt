@@ -9,13 +9,18 @@ import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.storage.AppliedState
 import com.dashbrains.stoneforge.storage.NodeDatabase
+import com.dashbrains.stoneforge.storage.ReceivedFile
 import io.microraft.Ordered
 import io.microraft.QueryPolicy
 import io.microraft.RaftConfig
+import io.microraft.RaftEndpoint
 import io.microraft.RaftNode
+import io.microraft.RaftNodeStatus
 import io.microraft.exception.CannotReplicateException
 import io.microraft.exception.NotLeaderException
 import io.microraft.executor.RaftNodeExecutor
+import io.microraft.model.log.SnapshotChunk
+import io.microraft.model.message.InstallSnapshotRequest
 import io.microraft.model.message.RaftMessage
 import io.microraft.persistence.RestoredRaftState
 import io.microraft.transport.Transport
@@ -28,15 +33,20 @@ import java.util.Optional
 import java.util.Random
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
+import java.util.concurrent.TimeUnit
 
 private val logger = LoggerFactory.getLogger(Replica::class.java)
 
 internal data class ReplicaConfig(
     val nodeId: String,
     val members: Set<String>,
-    val raft: RaftConfig = RaftConfig.DEFAULT_RAFT_CONFIG,
+    val raft: RaftConfig = RaftConfig.newBuilder().setTransferSnapshotsFromFollowersEnabled(false).build(),
+    /** A message to a node that is too far behind ends with the entry that brings its data to this size. */
+    val maxDataPartBytes: Int = 1024 * 1024,
 ) {
     init {
+        require(maxDataPartBytes > 0) { "a data part needs a positive size, got $maxDataPartBytes" }
+        require(!raft.isTransferSnapshotsFromFollowersEnabled) { "data is fetched from one node, so disable transfers from followers" }
         require(nodeId in members) { "node $nodeId is not one of the members $members" }
     }
 }
@@ -49,7 +59,7 @@ internal data class ReplicaConfig(
  */
 internal class ReplicaRuntime(
     val executor: RaftNodeExecutor,
-    val transport: Transport,
+    val transport: ReplicaTransport,
     val clock: Clock,
     val random: Random,
     val openTelemetry: OpenTelemetry = OpenTelemetry.noop(),
@@ -59,9 +69,10 @@ internal class ReplicaRuntime(
 internal class Replica private constructor(
     private val config: ReplicaConfig,
     private val state: AppliedState,
+    database: NodeDatabase,
     store: RocksRaftStore,
     restored: RestoredRaftState?,
-    runtime: ReplicaRuntime,
+    private val runtime: ReplicaRuntime,
 ) : KeyValueStore {
 
     private val tracer = runtime.openTelemetry.getTracer("com.dashbrains.stoneforge")
@@ -70,11 +81,11 @@ internal class Replica private constructor(
         .setGroupId("stoneforge")
         .setConfig(config.raft)
         .setExecutor(runtime.executor)
-        .setTransport(runtime.transport)
+        .setTransport(RaftTransport(runtime.transport))
         .setClock(runtime.clock)
         .setRandom(runtime.random)
         .setStore(store)
-        .setStateMachine(ReplicatedStateMachine(state, ::stopAfterFailedApply))
+        .setStateMachine(ReplicatedStateMachine(state, database.receivedDirectory, ::stopAfterFailedApply))
         .apply {
             if (restored != null) {
                 setRestoredState(restored)
@@ -85,16 +96,74 @@ internal class Replica private constructor(
         }
         .build()
 
+    private val dataSender = DataSender(state, config.maxDataPartBytes, runtime.transport::send, ::runAfterSeconds)
+
+    private val dataReceiver = DataReceiver(
+        state = state,
+        directory = database.receivedDirectory,
+        random = runtime.random,
+        currentTerm = { node.term.term },
+        send = runtime.transport::send,
+        runAfterSeconds = ::runAfterSeconds,
+        passOn = node::handle,
+    )
+
+    /** Set as soon as the replica starts to stop. Its data may be half replaced from then on. */
+    @Volatile
+    private var isStopping = false
+
     val appliedIndex: Long get() = state.appliedIndex
 
-    val isRunning: Boolean get() = !io.microraft.RaftNodeStatus.isTerminal(node.status)
+    val isRunning: Boolean get() = !RaftNodeStatus.isTerminal(node.status)
 
     fun start(): CompletableFuture<Unit> = node.start().thenApply { }
 
     /** Stops taking part in the cluster. The caller still owns the database and closes it afterwards. */
-    fun stop(): CompletableFuture<Unit> = node.terminate().thenApply { }
+    fun stop(): CompletableFuture<Unit> {
+        isStopping = true
+        val released = CompletableFuture<Unit>()
+        runtime.executor.execute {
+            dataSender.close()
+            dataReceiver.close()
+            released.complete(Unit)
+        }
 
-    fun receive(message: RaftMessage) = node.handle(message)
+        return released.thenCompose { node.terminate() }.thenApply { }
+    }
+
+    fun receive(sender: String, message: ReplicaMessage) = when (message) {
+        is ReplicaMessage.Raft -> receive(message.message)
+        is ReplicaMessage.DataRequest -> runWhileActive { dataSender.onRequest(sender, message) }
+        is ReplicaMessage.Data -> runWhileActive { dataReceiver.onData(sender, message) }
+        is ReplicaMessage.DataExpired -> runWhileActive { dataReceiver.onExpired(sender, message) }
+    }
+
+    private fun receive(message: RaftMessage) {
+        if (message is InstallSnapshotRequest && message.snapshotChunk != null) {
+            runWhileActive { dataReceiver.onOffer(message) }
+        } else {
+            node.handle(message)
+        }
+    }
+
+    private fun runWhileActive(task: () -> Unit) = runtime.executor.execute { ifActive(task) }
+
+    private fun runAfterSeconds(seconds: Long, task: () -> Unit) =
+        runtime.executor.schedule({ ifActive(task) }, seconds, TimeUnit.SECONDS)
+
+    /**
+     * Before the start finishes, a crash may have left the data half replaced. Once the replica has
+     * stopped, its host may have closed the database.
+     */
+    private fun ifActive(task: () -> Unit) {
+        if (isStopping || !isRunning || node.status == RaftNodeStatus.INITIAL) return
+
+        try {
+            task()
+        } catch (failure: Exception) {
+            logger.error("node {} could not send or receive data", config.nodeId, failure)
+        }
+    }
 
     override fun get(key: Bytes): CompletableFuture<Bytes?> = read("get", ReadOperation.Get(key))
 
@@ -117,6 +186,7 @@ internal class Replica private constructor(
 
     private fun stopAfterFailedApply(cause: Throwable) {
         logger.error("node {} is stopping because it could not apply a committed entry", config.nodeId, cause)
+        isStopping = true
         node.terminate()
     }
 
@@ -150,14 +220,29 @@ internal class Replica private constructor(
             restored?.requireMatches(config)
 
             val state = AppliedState(database)
+            ReceivedFile.deleteOthers(database.receivedDirectory, keep = restored?.dataToInstall(state)?.fileName)
             logger.info(
-                "opening replica {}, members={}, logEntries={}, appliedIndex={}",
-                config.nodeId, config.members, restored?.logEntries?.size ?: 0, state.appliedIndex,
+                "opening replica {}, members={}, snapshotIndex={}, logEntries={}, appliedIndex={}",
+                config.nodeId, config.members, restored?.snapshotEntry?.index ?: 0, restored?.logEntries?.size ?: 0, state.appliedIndex,
             )
 
-            return Replica(config, state, store, restored, runtime)
+            return Replica(config, state, database, store, restored, runtime)
         }
     }
+}
+
+private class RaftTransport(private val transport: ReplicaTransport) : Transport {
+    override fun send(target: RaftEndpoint, message: RaftMessage) = transport.send(target.nodeId, ReplicaMessage.Raft(message))
+
+    override fun isReachable(endpoint: RaftEndpoint): Boolean = true
+}
+
+/** The received data that a crash kept this node from installing. MicroRaft installs it during the start. */
+private fun RestoredRaftState.dataToInstall(state: AppliedState): SnapshotContent.ReceivedData? {
+    val snapshot = snapshotEntry?.takeIf { it.index > state.appliedIndex } ?: return null
+    val chunk = (snapshot.operation as List<*>).single() as SnapshotChunk
+
+    return chunk.operation as? SnapshotContent.ReceivedData
 }
 
 /** Starting under another identity or member list could give one term two leaders. */

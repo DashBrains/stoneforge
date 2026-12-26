@@ -10,6 +10,7 @@ import com.dashbrains.stoneforge.storage.AppliedState
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Files
 import java.nio.file.Path
+import kotlin.io.path.listDirectoryEntries
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -45,9 +46,11 @@ class ClusterSimulationTest {
         val acknowledged = runs.sumOf { run -> run.history.count { it.end != null } }
         val unknown = runs.sumOf { run -> run.history.count { it.end == null } }
         val crashes = runs.sumOf { it.crashCount }
-        println("simulated $seedCount seeds: $acknowledged acknowledged calls, $unknown unknown outcomes, $crashes crashes")
+        val transfers = runs.sumOf { it.dataTransferCount }
+        println("simulated $seedCount seeds: $acknowledged acknowledged calls, $unknown unknown outcomes, $crashes crashes, $transfers data transfers")
         assertTrue(acknowledged > seedCount * 50, "too few calls succeeded to prove anything: $acknowledged")
         assertTrue(crashes > seedCount, "too few crashes to prove anything: $crashes")
+        assertTrue(transfers >= seedCount, "too few data transfers to prove anything: $transfers")
     }
 
     @Test
@@ -111,6 +114,56 @@ class ClusterSimulationTest {
         }
     }
 
+    @Test
+    fun `a node that fell far behind fetches the data and keeps it through a crash`() {
+        newCluster(seed = 1).use { cluster ->
+            val behind = cluster.awaitLeader().let { leader -> cluster.runningNodes.first { it != leader } }.id
+            val key = Bytes.ofUtf8("key")
+            cluster.await(cluster.awaitLeader().replica.put(Bytes.ofUtf8("deleted"), key))
+            cluster.loop.runFor(1_000)
+
+            cluster.isolate(setOf(behind))
+            cluster.await(cluster.awaitLeader().replica.delete(Bytes.ofUtf8("deleted")))
+            repeat(60) { cluster.await(cluster.awaitLeader().replica.put(key, Bytes.ofUtf8("value$it"))) }
+            assertEquals(0, cluster.dataTransferCount)
+
+            cluster.heal()
+            cluster.awaitSameIndexAsLeader(behind)
+            assertTrue(cluster.dataTransferCount > 0, "the node caught up without a transfer")
+            assertEquals(listOf(Entry(key, Bytes.ofUtf8("value59"))), contents(checkNotNull(cluster.node(behind))))
+
+            cluster.crash(behind)
+            cluster.start(behind)
+            cluster.awaitSameIndexAsLeader(behind)
+            assertEquals(listOf(Entry(key, Bytes.ofUtf8("value59"))), contents(checkNotNull(cluster.node(behind))))
+        }
+    }
+
+    @Test
+    fun `a node that is fetching data starts over when the sender crashes`() {
+        newCluster(seed = 1).use { cluster ->
+            val behind = cluster.awaitLeader().let { leader -> cluster.runningNodes.first { it != leader } }.id
+            cluster.isolate(setOf(behind))
+            repeat(60) { cluster.await(cluster.awaitLeader().replica.put(Bytes.ofUtf8("key$it"), Bytes.ofUtf8("value"))) }
+
+            // Every part holds one entry, so the transfer is still running when its first part arrives.
+            val sender = cluster.awaitLeader().id
+            cluster.heal()
+            val receivedDirectory = checkNotNull(cluster.node(behind)).database.receivedDirectory
+            assertTrue(cluster.loop.runUntil(10_000) { receivedDirectory.listDirectoryEntries().isNotEmpty() }, "no transfer started")
+            assertEquals(0, cluster.dataTransferCount)
+            cluster.crash(sender)
+
+            cluster.awaitSameIndexAsLeader(behind)
+            assertEquals(60, contents(checkNotNull(cluster.node(behind))).size)
+        }
+    }
+
+    private fun SimulatedCluster.awaitSameIndexAsLeader(id: String) {
+        val target = awaitLeader().replica.appliedIndex
+        assertTrue(loop.runUntil(30_000) { checkNotNull(node(id)).replica.appliedIndex >= target }, "$id did not catch up")
+    }
+
     private class Run(
         val seed: Long,
         val nodeCount: Int,
@@ -118,15 +171,16 @@ class ClusterSimulationTest {
         val finalIndexes: List<Long>,
         val finalStates: List<List<Entry>>,
         val crashCount: Int,
+        val dataTransferCount: Int,
     ) {
         var isLinearizable = false
     }
 
     /** Every fourth seed runs five nodes, where a minority of two can agree on writes that are later overwritten. */
     private fun runWithFaults(seed: Long): Run = newCluster(seed, nodeCount = if (seed % 4 == 0L) 5 else 3).use { cluster ->
-        cluster.messageFaultRate = 0.02
-        val faults = SimulatedFaults(cluster)
         val clients = SimulatedClients(cluster, clientCount = 4)
+        val faults = SimulatedFaults(cluster)
+        cluster.messageFaultRate = 0.02
         cluster.loop.runFor(FAULT_PHASE_MILLIS)
 
         faults.stopAndRepair()
@@ -143,6 +197,7 @@ class ClusterSimulationTest {
             finalIndexes = cluster.runningNodes.filter { it.replica.isRunning }.map { it.replica.appliedIndex },
             finalStates = cluster.runningNodes.map(::contents),
             crashCount = faults.crashCount,
+            dataTransferCount = cluster.dataTransferCount,
         )
     }
 

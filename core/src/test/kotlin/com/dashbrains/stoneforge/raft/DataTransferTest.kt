@@ -1,0 +1,244 @@
+package com.dashbrains.stoneforge.raft
+
+import com.dashbrains.stoneforge.Bytes
+import com.dashbrains.stoneforge.Entry
+import com.dashbrains.stoneforge.Mutation
+import com.dashbrains.stoneforge.Write
+import com.dashbrains.stoneforge.simulation.EventLoop
+import com.dashbrains.stoneforge.storage.AppliedState
+import com.dashbrains.stoneforge.storage.NodeDatabase
+import com.dashbrains.stoneforge.storage.StatePart
+import io.microraft.model.message.InstallSnapshotRequest
+import org.junit.jupiter.api.io.TempDir
+import java.nio.file.Path
+import java.util.Random
+import kotlin.io.path.fileSize
+import kotlin.io.path.listDirectoryEntries
+import kotlin.io.path.name
+import kotlin.test.AfterTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
+
+class DataTransferTest {
+
+    @TempDir
+    lateinit var directory: Path
+
+    private val loop = EventLoop()
+    private var term = 1
+    private val sent = mutableListOf<ReplicaMessage>()
+    private val targets = mutableListOf<String>()
+    private val passedOn = mutableListOf<InstallSnapshotRequest>()
+    private val database by lazy { NodeDatabase.open(directory) }
+    private val state by lazy { AppliedState(database) }
+    private val sender by lazy { DataSender(state, maxPartBytes = 1, ::send, ::runAfterSeconds) }
+    private val receiver by lazy { DataReceiver(state, database.receivedDirectory, Random(1), { term }, ::send, ::runAfterSeconds, passedOn::add) }
+
+    @AfterTest
+    fun close() = database.close()
+
+    @Test
+    fun `the sender never continues a transfer from newer data`() {
+        put(1, "a", "b")
+        sender.onRequest("n2", ReplicaMessage.DataRequest(transferId = 1, Bytes.EMPTY))
+        put(2, "c")
+        sender.onRequest("n2", ReplicaMessage.DataRequest(transferId = 1, Bytes.EMPTY))
+        assertEquals(listOf(1L, 1L), sent.map { (it as ReplicaMessage.Data).appliedIndex }, "a repeated request changed the data")
+
+        sender.onRequest("n2", ReplicaMessage.DataRequest(transferId = 2, Bytes.EMPTY))
+        sender.onRequest("n2", ReplicaMessage.DataRequest(transferId = 1, bytes("b")))
+        sender.onRequest("n2", ReplicaMessage.DataRequest(transferId = 2, bytes("b")))
+
+        assertEquals(ReplicaMessage.DataExpired(1), sent[3])
+        assertEquals(2, assertIs<ReplicaMessage.Data>(sent[4]).appliedIndex)
+    }
+
+    @Test
+    fun `the sender forgets an idle transfer but not an active one`() {
+        put(1, "a", "b")
+        sender.onRequest("n2", ReplicaMessage.DataRequest(transferId = 1, Bytes.EMPTY))
+        repeat(5) {
+            loop.runFor(8_000)
+            sender.onRequest("n2", ReplicaMessage.DataRequest(transferId = 1, bytes("b")))
+        }
+        assertIs<ReplicaMessage.Data>(sent.last())
+
+        assertEquals(1, database.rocks.getLongProperty("rocksdb.num-snapshots"))
+
+        loop.runFor(30_000)
+        assertEquals(0, database.rocks.getLongProperty("rocksdb.num-snapshots"))
+        sender.onRequest("n2", ReplicaMessage.DataRequest(transferId = 1, bytes("b")))
+        assertEquals(ReplicaMessage.DataExpired(1), sent.last())
+    }
+
+    @Test
+    fun `the receiver takes each part once, in order and from one transfer`() {
+        receiver.onOffer(offer(snapshotIndex = 5))
+        val id = lastRequest().transferId
+        val first = data(id, 7, start = "", "a", next = "b")
+
+        receiver.onData("n3", first)
+        receiver.onData("n1", data(id + 1, 9, start = "", "a", next = null))
+        assertEquals(1, sent.size)
+
+        receiver.onData("n1", first)
+        receiver.onData("n1", first)
+        assertEquals(ReplicaMessage.DataRequest(id, bytes("b")), sent.last())
+        assertEquals(2, sent.size)
+
+        receiver.onData("n1", data(id, 7, start = "b", "b", next = null))
+        val received = assertIs<SnapshotContent.ReceivedData>(passedOn.single().snapshotChunk?.operation)
+        assertEquals(7, received.appliedIndex)
+        assertEquals(listOf(received.fileName), database.receivedDirectory.listDirectoryEntries().map { it.name })
+    }
+
+    @Test
+    fun `the receiver repeats a lost request, then gives up and accepts a new offer`() {
+        receiver.onOffer(offer(snapshotIndex = 5))
+        loop.runFor(3_000)
+        assertEquals(3, sent.size)
+        assertEquals(1, sent.toSet().size)
+
+        loop.runFor(20_000)
+        val count = sent.size
+        loop.runFor(20_000)
+        assertEquals(count, sent.size, "the receiver kept asking")
+
+        receiver.onOffer(offer(snapshotIndex = 5))
+        assertEquals(count + 1, sent.size)
+    }
+
+    @Test
+    fun `the receiver fetches again when the data is older than the latest offer`() {
+        receiver.onOffer(offer(snapshotIndex = 5))
+        val first = lastRequest()
+        receiver.onOffer(offer(snapshotIndex = 10))
+
+        receiver.onData("n1", data(first.transferId, 7, start = "", "a", next = null))
+        assertEquals(emptyList(), passedOn)
+        val second = lastRequest()
+        assertNotEquals(first.transferId, second.transferId)
+
+        receiver.onData("n1", data(second.transferId, 12, start = "", "a", next = null))
+        assertEquals(10, passedOn.single().snapshotIndex)
+        assertEquals(12, assertIs<SnapshotContent.ReceivedData>(passedOn.single().snapshotChunk?.operation).appliedIndex)
+    }
+
+    @Test
+    fun `a late message from a finished transfer does not touch the file handed over`() {
+        receiver.onOffer(offer(snapshotIndex = 5))
+        val last = data(lastRequest().transferId, 7, start = "", "a", next = null)
+        receiver.onData("n1", last)
+        val handedOver = database.receivedDirectory.listDirectoryEntries().single()
+        val size = handedOver.fileSize()
+
+        receiver.onOffer(offer(snapshotIndex = 10))
+        receiver.onData("n1", last)
+
+        assertEquals(size, handedOver.fileSize())
+    }
+
+    @Test
+    fun `the receiver never mixes parts taken at different entries`() {
+        receiver.onOffer(offer(snapshotIndex = 5))
+        val id = lastRequest().transferId
+        receiver.onData("n1", data(id, 7, start = "", "a", next = "b"))
+
+        receiver.onData("n1", data(id, 9, start = "b", "b", next = null))
+
+        assertEquals(emptyList(), passedOn)
+        assertEquals(emptyList(), database.receivedDirectory.listDirectoryEntries())
+    }
+
+    @Test
+    fun `the receiver starts over when it cannot store the data`() {
+        receiver.onOffer(offer(snapshotIndex = 5))
+        val id = lastRequest().transferId
+        // The file can be written, but syncing its directory fails.
+        database.receivedDirectory.toFile().setReadable(false)
+        try {
+            receiver.onData("n1", data(id, 7, start = "", "a", next = null))
+        } finally {
+            database.receivedDirectory.toFile().setReadable(true)
+        }
+
+        assertEquals(emptyList(), database.receivedDirectory.listDirectoryEntries())
+        receiver.onOffer(offer(snapshotIndex = 5))
+
+        assertEquals(emptyList(), passedOn)
+        assertNotEquals(id, lastRequest().transferId)
+    }
+
+    @Test
+    fun `closing drops what both sides hold`() {
+        put(1, "a", "b")
+        sender.onRequest("n2", ReplicaMessage.DataRequest(transferId = 1, Bytes.EMPTY))
+        receiver.onOffer(offer(snapshotIndex = 5))
+        val id = lastRequest().transferId
+        receiver.onData("n1", data(id, 7, start = "", "a", next = "b"))
+
+        sender.close()
+        receiver.close()
+
+        assertEquals(emptyList(), database.receivedDirectory.listDirectoryEntries())
+        sender.onRequest("n2", ReplicaMessage.DataRequest(transferId = 1, bytes("b")))
+        assertEquals(ReplicaMessage.DataExpired(1), sent.last())
+    }
+
+    @Test
+    fun `the receiver keeps the newest offer of a leader`() {
+        receiver.onOffer(offer(snapshotIndex = 5))
+        val id = lastRequest().transferId
+
+        receiver.onOffer(offer(snapshotIndex = 4))
+        receiver.onData("n1", data(id, 7, start = "", "a", next = null))
+
+        assertEquals(5, passedOn.single().snapshotIndex)
+    }
+
+    @Test
+    fun `the receiver leaves an old leader's offer to MicroRaft and follows a new leader`() {
+        term = 2
+        receiver.onOffer(offer(snapshotIndex = 5, term = 2))
+        val first = lastRequest()
+
+        receiver.onOffer(offer(snapshotIndex = 4, term = 1))
+        assertEquals(1, passedOn.single().term, "MicroRaft has to reject the offer of an old leader")
+        receiver.onOffer(offer(snapshotIndex = 5, term = 3, sender = "n3"))
+
+        assertEquals(listOf("n1", "n3"), targets)
+        assertNotEquals(first.transferId, lastRequest().transferId)
+    }
+
+    @Test
+    fun `the receiver fetches nothing when its own data reaches the snapshot`() {
+        put(5, "a")
+
+        receiver.onOffer(offer(snapshotIndex = 5))
+
+        assertEquals(emptyList(), sent)
+        assertEquals(SnapshotContent.AppliedData, passedOn.single().snapshotChunk?.operation)
+    }
+
+    private fun send(target: String, message: ReplicaMessage) {
+        targets += target
+        sent += message
+    }
+
+    private fun lastRequest() = sent.last() as ReplicaMessage.DataRequest
+
+    private fun runAfterSeconds(seconds: Long, task: () -> Unit) = loop.after(seconds * 1_000, task)
+
+    private fun put(index: Long, vararg keys: String) {
+        state.apply(index, Write(keys.map { Mutation.Put(bytes(it), bytes("value")) }))
+    }
+
+    private fun data(id: Long, index: Long, start: String, key: String, next: String?) =
+        ReplicaMessage.Data(id, index, bytes(start), StatePart(listOf(Entry(bytes(key), bytes("value"))), next?.let(::bytes)))
+
+    private fun bytes(text: String) = Bytes.ofUtf8(text)
+
+    private fun offer(snapshotIndex: Long, term: Int = 1, sender: String = "n1") = snapshotOffer(sender, snapshotIndex, term)
+}

@@ -1,0 +1,39 @@
+package com.dashbrains.stoneforge.raft
+
+import io.microraft.model.impl.DefaultRaftModelFactory
+import io.microraft.model.log.RaftGroupMembersView
+import io.microraft.model.log.SnapshotChunk
+import io.microraft.model.message.InstallSnapshotRequest
+
+private val models = DefaultRaftModelFactory()
+private val nodes = listOf("n1", "n2", "n3").map(::NodeId)
+
+internal val testMembers: RaftGroupMembersView =
+    models.createRaftGroupMembersViewBuilder().setLogIndex(0).setMembers(nodes).setVotingMembers(nodes).build()
+
+internal fun snapshotChunk(index: Long, term: Int, content: SnapshotContent = SnapshotContent.AppliedData): SnapshotChunk =
+    models.createSnapshotChunkBuilder()
+        .setIndex(index)
+        .setTerm(term)
+        .setOperation(content)
+        .setSnapshotChunkIndex(0)
+        .setSnapshotChunkCount(1)
+        .setGroupMembersView(testMembers)
+        .build()
+
+/** The message with which the leader [sender] offers its snapshot. */
+internal fun snapshotOffer(sender: String, snapshotIndex: Long, term: Int): InstallSnapshotRequest =
+    models.createInstallSnapshotRequestBuilder()
+        .setGroupId("stoneforge")
+        .setSender(NodeId(sender))
+        .setTerm(term)
+        .setSenderLeader(true)
+        .setSnapshotTerm(1)
+        .setSnapshotIndex(snapshotIndex)
+        .setTotalSnapshotChunkCount(1)
+        .setSnapshotChunk(snapshotChunk(snapshotIndex, term = 1))
+        .setSnapshottedMembers(emptyList())
+        .setGroupMembersView(testMembers)
+        .setQuerySequenceNumber(0)
+        .setFlowControlSequenceNumber(0)
+        .build()
