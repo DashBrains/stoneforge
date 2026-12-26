@@ -9,7 +9,7 @@ The first milestone is three nodes that hold one range and keep every acknowledg
 | 3 | Three server processes and their clients talk over gRPC, and no acknowledged write is lost when processes are killed under load | Done, tested by `ServerClusterTest` |
 | 4 | Library mode passes the same tests as server mode | Done, tested by `EmbeddedClusterTest` |
 | 5 | Every node accepts every call, and a read chooses its consistency | Done, tested by `ClusterSimulationTest`, `AnyNodeTest`, `CallRouterTest`, `ServerClusterTest` and `EmbeddedClusterTest` |
-| 6 | An experiment runs 1,000 idle ranges on one node before designing range splitting | Planned |
+| 6 | An experiment runs 1,000 idle ranges on one node before designing range splitting | Done, see [decision 12](decisions.md#12-one-raft-group-and-one-virtual-thread-per-range) |
 
 The `benchmark` module measures a running cluster. A comparison on rented machines is planned.
 
