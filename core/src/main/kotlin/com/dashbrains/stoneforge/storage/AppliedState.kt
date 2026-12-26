@@ -27,7 +27,9 @@ private val APPLIED_INDEX_KEY = "applied_index".encodeToByteArray()
  *
  * One thread applies entries and replaces the data. Any thread may call [get], [getMany] and [scan].
  */
-internal class AppliedState(private val database: NodeDatabase) {
+internal class AppliedState(private val database: NodeDatabase, private val keyPrefix: ByteArray = ByteArray(0)) {
+
+    private val appliedIndexKey = keyPrefix + APPLIED_INDEX_KEY
 
     /** Set by the first step of a replacement and cleared by the last. It changes only while no read runs. */
     private var isHalfReplaced = false
@@ -77,10 +79,12 @@ internal class AppliedState(private val database: NodeDatabase) {
         var size = 0L
 
         database.rocks.newIterator(database.userData).use { iterator ->
-            iterator.seek(scan.start.toByteArray())
+            iterator.seek(keyPrefix + scan.start.toByteArray())
 
             while (iterator.isValid) {
-                val key = Bytes.of(iterator.key())
+                val storedKey = iterator.key()
+                if (storedKey.size < keyPrefix.size || keyPrefix.indices.any { storedKey[it] != keyPrefix[it] }) break
+                val key = Bytes.of(storedKey.copyOfRange(keyPrefix.size, storedKey.size))
 
                 if (scan.end != null && key >= scan.end) return ScanPage(entries, nextKey = null)
                 if (entries.size == scan.limit || size >= maxBytes) return ScanPage(entries, nextKey = key)
@@ -99,7 +103,10 @@ internal class AppliedState(private val database: NodeDatabase) {
     }
 
     /** Pins the current data so that it can be sent to another node while new writes are applied. */
-    fun openView(): StateView = StateView(database, appliedIndex)
+    fun openView(): StateView {
+        check(keyPrefix.isEmpty()) { "the range experiment only catches up through the log" }
+        return StateView(database, appliedIndex)
+    }
 
     /**
      * Replaces all data with [file], or with nothing if that is `null`, and moves to [index].
@@ -118,6 +125,7 @@ internal class AppliedState(private val database: NodeDatabase) {
 
     /** The part of [replaceWith] that a crash can interrupt or leave without its new index. */
     fun replaceEntries(file: Path?) = database.exclusively {
+        check(keyPrefix.isEmpty()) { "the range experiment only catches up through the log" }
         isHalfReplaced = true
 
         deleteAll()
@@ -151,7 +159,7 @@ internal class AppliedState(private val database: NodeDatabase) {
 
     private fun holds(condition: Condition): Boolean = find(condition.key) == condition.expectedValue
 
-    private fun find(key: Bytes): Bytes? = database.rocks.get(database.userData, key.toByteArray())?.let(Bytes::of)
+    private fun find(key: Bytes): Bytes? = database.rocks.get(database.userData, keyPrefix + key.toByteArray())?.let(Bytes::of)
 
     private fun <T> read(operation: () -> T): T = database.read {
         check(!isHalfReplaced) { "the data is half replaced" }
@@ -163,7 +171,7 @@ internal class AppliedState(private val database: NodeDatabase) {
 
         WriteBatch().use { batch ->
             addChanges(batch)
-            batch.put(database.metadata, APPLIED_INDEX_KEY, ByteBuffer.allocate(Long.SIZE_BYTES).putLong(index).array())
+            batch.put(database.metadata, appliedIndexKey, ByteBuffer.allocate(Long.SIZE_BYTES).putLong(index).array())
             database.write(batch)
         }
 
@@ -171,10 +179,10 @@ internal class AppliedState(private val database: NodeDatabase) {
     }
 
     private fun WriteBatch.add(mutation: Mutation) = when (mutation) {
-        is Mutation.Put -> put(database.userData, mutation.key.toByteArray(), mutation.value.toByteArray())
-        is Mutation.Delete -> delete(database.userData, mutation.key.toByteArray())
+        is Mutation.Put -> put(database.userData, keyPrefix + mutation.key.toByteArray(), mutation.value.toByteArray())
+        is Mutation.Delete -> delete(database.userData, keyPrefix + mutation.key.toByteArray())
     }
 
     private fun readAppliedIndex(): Long =
-        database.rocks.get(database.metadata, APPLIED_INDEX_KEY)?.let { ByteBuffer.wrap(it).getLong() } ?: 0
+        database.rocks.get(database.metadata, appliedIndexKey)?.let { ByteBuffer.wrap(it).getLong() } ?: 0
 }

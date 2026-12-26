@@ -48,6 +48,7 @@ internal data class ReplicaConfig(
     val maxDataPartBytes: Int = 1024 * 1024,
     /** A message with log entries ends with the entry that brings it to this size. */
     val maxLogBatchBytes: Int = 1024 * 1024,
+    val groupId: Any = GROUP_ID,
 ) {
     init {
         require(maxDataPartBytes > 0) { "a data part needs a positive size, got $maxDataPartBytes" }
@@ -69,6 +70,7 @@ internal class ReplicaRuntime(
     val clock: Clock,
     val random: Random,
     val openTelemetry: OpenTelemetry = OpenTelemetry.noop(),
+    val report: (RaftNodeReport) -> Unit = {},
 )
 
 /** One node's copy of the store, kept in step with the other members through Raft. */
@@ -87,7 +89,7 @@ internal class Replica private constructor(
     private val tracer = runtime.openTelemetry.getTracer("com.dashbrains.stoneforge")
 
     private val node: RaftNode = RaftNode.newBuilder()
-        .setGroupId(GROUP_ID)
+        .setGroupId(config.groupId)
         .setConfig(config.raft)
         .setExecutor(runtime.executor)
         .setTransport(RaftTransport(runtime.transport, config.maxLogBatchBytes, onStopped = ::onStopped))
@@ -223,6 +225,7 @@ internal class Replica private constructor(
     }
 
     private fun logLeadership(report: RaftNodeReport) {
+        runtime.report(report)
         if (report.reason != RaftNodeReportReason.ROLE_CHANGE || report.role != RaftRole.LEADER) return
 
         logger.info("node {} leads in term {}", config.nodeId, report.term.term)
@@ -254,13 +257,22 @@ internal class Replica private constructor(
 
     companion object {
         /** Creates the replica from what [database] holds. Call [start] to join the cluster. */
-        fun open(config: ReplicaConfig, database: NodeDatabase, runtime: ReplicaRuntime): Replica {
-            val store = RocksRaftStore(database)
+        fun open(
+            config: ReplicaConfig,
+            database: NodeDatabase,
+            runtime: ReplicaRuntime,
+            rangePrefix: ByteArray = ByteArray(0),
+            onInitialSync: ((Long, Long) -> Unit)? = null,
+            syncWal: () -> Unit = database::sync,
+        ): Replica {
+            val store = RocksRaftStore(database, rangePrefix, onInitialSync, syncWal)
             val restored = store.restore()
             restored?.requireMatches(config)
 
-            val state = AppliedState(database)
-            ReceivedFile.deleteOthers(database.receivedDirectory, keep = restored?.dataToInstall(state)?.fileName)
+            val state = AppliedState(database, rangePrefix)
+            if (rangePrefix.isEmpty()) {
+                ReceivedFile.deleteOthers(database.receivedDirectory, keep = restored?.dataToInstall(state)?.fileName)
+            }
             logger.info(
                 "opening replica {}, members={}, snapshotIndex={}, logEntries={}, appliedIndex={}",
                 config.nodeId, config.members, restored?.snapshotEntry?.index ?: 0, restored?.logEntries?.size ?: 0, state.appliedIndex,

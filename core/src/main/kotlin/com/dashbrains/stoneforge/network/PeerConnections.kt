@@ -1,6 +1,7 @@
 package com.dashbrains.stoneforge.network
 
 import com.dashbrains.stoneforge.network.proto.PeerGrpc
+import com.dashbrains.stoneforge.network.proto.PeerBatch
 import com.dashbrains.stoneforge.network.proto.PeerMessage
 import com.dashbrains.stoneforge.network.proto.SendResponse
 import com.dashbrains.stoneforge.raft.ReplicaMessage
@@ -12,6 +13,7 @@ import io.grpc.stub.ClientCallStreamObserver
 import io.grpc.stub.StreamObserver
 import org.slf4j.LoggerFactory
 import java.net.InetSocketAddress
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 
 private val logger = LoggerFactory.getLogger(PeerConnections::class.java)
@@ -33,11 +35,19 @@ private const val KEEP_ALIVE_TIMEOUT_SECONDS = 5L
  * Sends messages to the other nodes, one stream to each. It drops a message to a node that is not
  * connected or too slow, because the sender learns of it or repeats what gets no answer.
  */
-internal class PeerConnections(private val nodeId: String, addresses: Map<String, InetSocketAddress>) : ReplicaTransport, AutoCloseable {
+internal class PeerConnections(
+    private val nodeId: String,
+    addresses: Map<String, InetSocketAddress>,
+    private val batchTimer: ScheduledExecutorService? = null,
+    private val onSent: ((Int) -> Unit)? = null,
+) : ReplicaTransport, AutoCloseable {
 
     private val connections = (addresses - nodeId).mapValues { (peerId, address) -> Connection(peerId, address) }
 
-    override fun send(target: String, message: ReplicaMessage): Boolean = connections.getValue(target).send(message)
+    override fun send(target: String, message: ReplicaMessage): Boolean = send(target, message, 0)
+
+    fun send(target: String, message: ReplicaMessage, rangeId: Int): Boolean =
+        connections.getValue(target).send(message, rangeId)
 
     override fun close() = connections.values.forEach { it.channel.shutdownNow() }
 
@@ -50,15 +60,45 @@ internal class PeerConnections(private val nodeId: String, addresses: Map<String
 
         private var stream: OpenStream? = null
         private var lastReconnect = System.nanoTime()
+        private val pending = ArrayList<PeerMessage>()
+        private var pendingBytes = 0
 
         @Synchronized
-        fun send(message: ReplicaMessage): Boolean {
-            val open = stream
-            val requests = (if (open == null) openStream() else open.requests?.takeIf { it.isReady }) ?: return false
-
-            requests.onNext(PeerMessageCodec.encode(nodeId, peerId, message))
+        fun send(message: ReplicaMessage, rangeId: Int): Boolean {
+            val requests = readyStream() ?: return false
+            val encoded = PeerMessageCodec.encode(nodeId, peerId, message).let {
+                if (rangeId == 0) it else it.toBuilder().setRangeId(rangeId).build()
+            }
+            if (batchTimer == null) {
+                sendFrame(requests, encoded)
+            } else {
+                val size = encoded.serializedSize + 5
+                if (pendingBytes + size > MAX_MESSAGE_BYTES - 64) return false
+                if (pending.isEmpty()) batchTimer.schedule(::flushBatch, 4, TimeUnit.MILLISECONDS)
+                pending += encoded
+                pendingBytes += size
+            }
 
             return true
+        }
+
+        private fun readyStream(): ClientCallStreamObserver<PeerMessage>? {
+            val open = stream
+            return if (open == null) openStream() else open.requests?.takeIf { it.isReady }
+        }
+
+        @Synchronized
+        private fun flushBatch() {
+            val frame = PeerMessage.newBuilder().setFrom(nodeId).setTo(peerId)
+                .setRangeBatch(PeerBatch.newBuilder().addAllMessages(pending)).build()
+            pending.clear()
+            pendingBytes = 0
+            readyStream()?.let { sendFrame(it, frame) }
+        }
+
+        private fun sendFrame(requests: ClientCallStreamObserver<PeerMessage>, frame: PeerMessage) {
+            requests.onNext(frame)
+            onSent?.invoke(frame.serializedSize + 5)
         }
 
         private fun openStream(): ClientCallStreamObserver<PeerMessage>? {

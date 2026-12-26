@@ -30,7 +30,13 @@ message PeerMessage {
     ReadIndexRequestMessage read_index_request = 9;
     ReadIndexMessage read_index = 10;
     CallFailedMessage call_failed = 11;
+    PeerBatch range_batch = 13;
   }
+  uint32 range_id = 12;
+}
+
+message PeerBatch {
+  repeated PeerMessage messages = 1;
 }
 
 message RaftContent {

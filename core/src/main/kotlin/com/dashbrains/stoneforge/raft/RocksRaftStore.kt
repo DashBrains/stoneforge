@@ -25,17 +25,23 @@ private val TERM_KEY = "raft_term".encodeToByteArray()
 private val SNAPSHOT_PREFIX = "raft_snapshot/".encodeToByteArray()
 
 /** Keeps MicroRaft's log, term, vote and snapshot markers in the node's database. */
-internal class RocksRaftStore(private val database: NodeDatabase) : RaftStore {
+internal class RocksRaftStore(
+    private val database: NodeDatabase,
+    private val keyPrefix: ByteArray = ByteArray(0),
+    private val onInitialSync: ((Long, Long) -> Unit)? = null,
+    private val syncWal: () -> Unit = database::sync,
+) : RaftStore {
 
     private val models = DefaultRaftModelFactory()
+    private val snapshotPrefix = keyPrefix + SNAPSHOT_PREFIX
 
     override fun persistAndFlushLocalEndpoint(state: RaftEndpointPersistentState) {
         val record = EndpointRecord.newBuilder().setId(state.localEndpoint.nodeId).setVoting(state.isVoting).build()
-        putMetadataAndSync(ENDPOINT_KEY, record.toByteArray())
+        putMetadataAndSync(ENDPOINT_KEY, record.toByteArray(), onInitialSync)
     }
 
     override fun persistAndFlushInitialGroupMembers(members: RaftGroupMembersView) {
-        putMetadataAndSync(MEMBERS_KEY, members.toRecord().toByteArray())
+        putMetadataAndSync(MEMBERS_KEY, members.toRecord().toByteArray(), onInitialSync)
     }
 
     override fun persistAndFlushTerm(state: RaftTermPersistentState) {
@@ -85,7 +91,7 @@ internal class RocksRaftStore(private val database: NodeDatabase) : RaftStore {
         batch.delete(database.metadata, snapshotKey(logIndex))
     }
 
-    override fun flush() = wrapFailure { database.sync() }
+    override fun flush() = wrapFailure(syncWal)
 
     /** Returns what this node knew before it stopped, or `null` if it never finished its first start. */
     fun restore(): RestoredRaftState? {
@@ -112,7 +118,7 @@ internal class RocksRaftStore(private val database: NodeDatabase) : RaftStore {
 
     private fun readSnapshot(): SnapshotEntry? {
         val index = snapshotIndexes().lastOrNull() ?: return null
-        val record = SnapshotRecord.parseFrom(metadata(snapshotKey(index)))
+        val record = SnapshotRecord.parseFrom(database.rocks.get(database.metadata, snapshotKey(index)))
         val members = record.members.toView(record.membersIndex)
         val content = if (record.hasReceived()) {
             record.received.run { SnapshotContent.ReceivedData(appliedIndex, if (hasFile()) file else null) }
@@ -163,10 +169,10 @@ internal class RocksRaftStore(private val database: NodeDatabase) : RaftStore {
         val indexes = mutableListOf<Long>()
 
         database.rocks.newIterator(database.metadata).use { iterator ->
-            iterator.seek(SNAPSHOT_PREFIX)
+            iterator.seek(snapshotPrefix)
 
-            while (iterator.isValid && iterator.key().startsWith(SNAPSHOT_PREFIX)) {
-                indexes += ByteBuffer.wrap(iterator.key(), SNAPSHOT_PREFIX.size, Long.SIZE_BYTES).getLong()
+            while (iterator.isValid && iterator.key().startsWith(snapshotPrefix)) {
+                indexes += ByteBuffer.wrap(iterator.key(), snapshotPrefix.size, Long.SIZE_BYTES).getLong()
                 iterator.next()
             }
 
@@ -180,10 +186,10 @@ internal class RocksRaftStore(private val database: NodeDatabase) : RaftStore {
         val entries = mutableListOf<LogEntry>()
 
         database.rocks.newIterator(database.raftLog).use { iterator ->
-            iterator.seekToFirst()
+            iterator.seek(keyPrefix)
 
-            while (iterator.isValid) {
-                val index = ByteBuffer.wrap(iterator.key()).getLong()
+            while (iterator.isValid && iterator.key().startsWith(keyPrefix)) {
+                val index = ByteBuffer.wrap(iterator.key(), keyPrefix.size, Long.SIZE_BYTES).getLong()
                 val previous = entries.lastOrNull()?.index
                 check(previous == null || index == previous + 1) { "the log is damaged: entry $index follows entry $previous" }
 
@@ -202,11 +208,13 @@ internal class RocksRaftStore(private val database: NodeDatabase) : RaftStore {
         return entries
     }
 
-    private fun metadata(key: ByteArray): ByteArray? = database.rocks.get(database.metadata, key)
+    private fun metadata(key: ByteArray): ByteArray? = database.rocks.get(database.metadata, keyPrefix + key)
 
-    private fun putMetadataAndSync(key: ByteArray, value: ByteArray) {
-        write { batch -> batch.put(database.metadata, key, value) }
+    private fun putMetadataAndSync(key: ByteArray, value: ByteArray, timing: ((Long, Long) -> Unit)? = null) {
+        write { batch -> batch.put(database.metadata, keyPrefix + key, value) }
+        val before = if (timing != null) System.nanoTime() else 0
         flush()
+        timing?.invoke(before, System.nanoTime())
     }
 
     private fun write(fill: (WriteBatch) -> Unit) = wrapFailure {
@@ -216,9 +224,11 @@ internal class RocksRaftStore(private val database: NodeDatabase) : RaftStore {
         }
     }
 
-    private fun logKey(index: Long): ByteArray = ByteBuffer.allocate(Long.SIZE_BYTES).putLong(index).array()
+    private fun logKey(index: Long): ByteArray = keyPrefix + indexBytes(index)
 
-    private fun snapshotKey(index: Long): ByteArray = SNAPSHOT_PREFIX + logKey(index)
+    private fun snapshotKey(index: Long): ByteArray = snapshotPrefix + indexBytes(index)
+
+    private fun indexBytes(index: Long): ByteArray = ByteBuffer.allocate(Long.SIZE_BYTES).putLong(index).array()
 
     private fun ByteArray.startsWith(prefix: ByteArray): Boolean =
         size >= prefix.size && prefix.indices.all { this[it] == prefix[it] }

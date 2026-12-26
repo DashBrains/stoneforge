@@ -59,3 +59,12 @@ tasks.test {
         providers.gradleProperty(name).orNull?.let { systemProperty(name, it) }
     }
 }
+
+// Scratch harness. The Python driver starts three independent JVMs on this classpath.
+tasks.register("rangeExperimentClasspath") {
+    dependsOn(tasks.testClasses)
+    doLast {
+        layout.buildDirectory.file("range-experiment-classpath").get().asFile
+            .writeText(sourceSets.test.get().runtimeClasspath.asPath)
+    }
+}

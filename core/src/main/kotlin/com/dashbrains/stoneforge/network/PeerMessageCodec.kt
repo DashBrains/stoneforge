@@ -12,6 +12,7 @@ import com.dashbrains.stoneforge.network.proto.ReadIndexMessage
 import com.dashbrains.stoneforge.network.proto.ReadIndexRequestMessage
 import com.dashbrains.stoneforge.network.proto.WriteAnswerMessage
 import com.dashbrains.stoneforge.network.proto.WriteRequestMessage
+import com.dashbrains.stoneforge.raft.GROUP_ID
 import com.dashbrains.stoneforge.raft.LogRecordCodec
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.raft.toByteString
@@ -49,7 +50,7 @@ internal object PeerMessageCodec {
 
     /** Throws an [IllegalArgumentException] for a message this version does not know. */
     fun decode(message: PeerMessage): ReplicaMessage = when (message.contentCase) {
-        PeerMessage.ContentCase.RAFT -> ReplicaMessage.Raft(RaftMessageCodec.decode(message.from, message.raft))
+        PeerMessage.ContentCase.RAFT -> ReplicaMessage.Raft(RaftMessageCodec.decode(message.from, message.raft, if (message.rangeId == 0) GROUP_ID else message.rangeId))
         PeerMessage.ContentCase.DATA_REQUEST -> message.dataRequest.run { ReplicaMessage.DataRequest(transferId, start.toBytes()) }
         PeerMessage.ContentCase.DATA -> decode(message.data)
         PeerMessage.ContentCase.DATA_EXPIRED -> ReplicaMessage.DataExpired(message.dataExpired.transferId)
@@ -58,7 +59,8 @@ internal object PeerMessageCodec {
         PeerMessage.ContentCase.READ_INDEX_REQUEST -> ReplicaMessage.ReadIndexRequest(message.readIndexRequest.callId)
         PeerMessage.ContentCase.READ_INDEX -> message.readIndex.run { ReplicaMessage.ReadIndex(callId, index) }
         PeerMessage.ContentCase.CALL_FAILED -> message.callFailed.run { ReplicaMessage.CallFailed(callId, hadNoEffect) }
-        PeerMessage.ContentCase.CONTENT_NOT_SET, null -> throw IllegalArgumentException("unknown message from ${message.from}")
+        PeerMessage.ContentCase.RANGE_BATCH, PeerMessage.ContentCase.CONTENT_NOT_SET, null ->
+            throw IllegalArgumentException("unknown message from ${message.from}")
     }
 
     private fun encode(answer: ReplicaMessage.WriteAnswer): WriteAnswerMessage {
