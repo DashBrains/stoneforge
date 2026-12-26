@@ -16,7 +16,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.name
 
-private const val MAX_PAGE_BYTES = 1024 * 1024
+private const val MAX_ANSWER_BYTES = 1024 * 1024
 private val APPLIED_INDEX_KEY = "applied_index".encodeToByteArray()
 
 /**
@@ -47,7 +47,23 @@ internal class AppliedState(private val database: NodeDatabase) {
 
     fun get(key: Bytes): Bytes? = database.rocks.get(database.userData, key.toByteArray())?.let(Bytes::of)
 
-    fun scan(scan: Scan, maxBytes: Int = MAX_PAGE_BYTES): ScanPage {
+    /** Returns the values of the first [keys], and stops once they reach [maxBytes]. */
+    fun getMany(keys: List<Bytes>, maxBytes: Int = MAX_ANSWER_BYTES): List<Bytes?> {
+        val values = mutableListOf<Bytes?>()
+        var size = 0L
+
+        for (key in keys) {
+            if (size >= maxBytes) break
+
+            val value = get(key)
+            values += value
+            size += entrySize(Bytes.EMPTY, value)
+        }
+
+        return values
+    }
+
+    fun scan(scan: Scan, maxBytes: Int = MAX_ANSWER_BYTES): ScanPage {
         val entries = mutableListOf<Entry>()
         var size = 0L
 

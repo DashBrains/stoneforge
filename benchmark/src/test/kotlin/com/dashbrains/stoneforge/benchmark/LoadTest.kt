@@ -82,6 +82,8 @@ class LoadTest {
             return answer { values[key] }
         }
 
+        override fun getMany(keys: List<Bytes>, consistency: Consistency): CompletableFuture<List<Bytes?>> = answer { keys.map(values::get) }
+
         override fun scan(scan: Scan, consistency: Consistency): CompletableFuture<ScanPage> = answer { ScanPage(emptyList(), null) }
 
         override fun write(write: Write): CompletableFuture<WriteResult> = answer {

@@ -16,6 +16,13 @@ interface KeyValueStore {
     fun get(key: Bytes, consistency: Consistency = Consistency.STRONG): CompletableFuture<Bytes?>
 
     /**
+     * Returns the values of the first of these [keys], in the same order, with `null` for a key that
+     * does not exist. An answer of about 1 MiB ends early, so it can hold fewer values than there are
+     * keys, but always at least one. Ask again for the rest. The values can come from different moments.
+     */
+    fun getMany(keys: List<Bytes>, consistency: Consistency = Consistency.STRONG): CompletableFuture<List<Bytes?>>
+
+    /**
      * Reads up to [Scan.limit] entries in key order. One page is a consistent view of the store.
      * A page of about 1 MiB ends early, so only [ScanPage.nextKey] says whether more entries follow.
      */

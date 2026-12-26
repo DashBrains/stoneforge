@@ -188,6 +188,13 @@ internal class Replica private constructor(
     override fun get(key: Bytes, consistency: Consistency): CompletableFuture<Bytes?> =
         traced("get", consistency) { router.read(ReadOperation.Get(key), consistency) }
 
+    override fun getMany(keys: List<Bytes>, consistency: Consistency): CompletableFuture<List<Bytes?>> {
+        require(keys.isNotEmpty()) { "a read needs at least one key" }
+        val owned = keys.toList()
+
+        return traced("getMany", consistency) { router.read(ReadOperation.GetMany(owned), consistency) }
+    }
+
     override fun scan(scan: Scan, consistency: Consistency): CompletableFuture<ScanPage> =
         traced("scan", consistency) { router.read(ReadOperation.ReadPage(scan), consistency) }
 

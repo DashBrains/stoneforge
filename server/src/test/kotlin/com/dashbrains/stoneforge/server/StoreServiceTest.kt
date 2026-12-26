@@ -27,6 +27,8 @@ class StoreServiceTest {
                 return CompletableFuture.completedFuture(null)
             }
 
+            override fun getMany(keys: List<Bytes>, consistency: Consistency): CompletableFuture<List<Bytes?>> = error("no such read expected")
+
             override fun scan(scan: Scan, consistency: Consistency): CompletableFuture<ScanPage> {
                 asked += "scan" to consistency
                 return CompletableFuture.completedFuture(ScanPage(emptyList(), nextKey = null))

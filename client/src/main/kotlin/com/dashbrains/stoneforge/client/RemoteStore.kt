@@ -64,6 +64,13 @@ class RemoteStore(
         }.start()
     }
 
+    override fun getMany(keys: List<Bytes>, consistency: Consistency): CompletableFuture<List<Bytes?>> {
+        require(keys.isNotEmpty()) { "a read needs at least one key" }
+
+        // One value is a complete answer. The protocol has no request for several keys yet.
+        return get(keys.first(), consistency).thenApply(::listOf)
+    }
+
     override fun scan(scan: Scan, consistency: Consistency): CompletableFuture<ScanPage> {
         val request = StoreProtocol.scanRequest(scan, consistency)
 
