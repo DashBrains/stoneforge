@@ -126,6 +126,8 @@ class LoadTest {
             WriteResult.Applied
         }
 
+        override fun split(key: Bytes): CompletableFuture<Unit> = error("the load splits nothing")
+
         private fun <T> answer(value: () -> T): CompletableFuture<T> {
             val later = CompletableFuture.delayedExecutor(delayMillis, TimeUnit.MILLISECONDS)
 

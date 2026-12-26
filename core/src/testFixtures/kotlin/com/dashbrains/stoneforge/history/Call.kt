@@ -6,6 +6,7 @@ import com.dashbrains.stoneforge.KeyValueStore
 import com.dashbrains.stoneforge.Scan
 import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.Write
+import com.dashbrains.stoneforge.WriteResult
 import java.util.concurrent.CompletableFuture
 
 /** One client call. [end] is `null` when the client never learned the outcome. */
@@ -23,9 +24,12 @@ sealed interface Request {
     data class Get(val key: Bytes) : Request
     data class ReadPage(val scan: Scan) : Request
     data class Apply(val write: Write) : Request
+
+    /** Its answer is [WriteResult.Applied]. */
+    data class Split(val key: Bytes) : Request
 }
 
-/** The answer to a write with keys in more than one range. It had no effect. */
+/** The answer to a write with keys in more than one range, one of which starts at [splitKey]. It had no effect. */
 data class CrossedRanges(val splitKey: Bytes)
 
 /** Only reads use [consistency]. */
@@ -41,6 +45,11 @@ fun KeyValueStore.execute(request: Request, consistency: Consistency = Consisten
                 else -> answer.completeExceptionally(failure)
             }
         }
+        answer
+    }
+    is Request.Split -> {
+        val answer = CompletableFuture<Any?>()
+        split(request.key).whenComplete { _, failure -> if (failure == null) answer.complete(WriteResult.Applied) else answer.completeExceptionally(failure) }
         answer
     }
 }

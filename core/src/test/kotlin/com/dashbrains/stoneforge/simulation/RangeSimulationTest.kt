@@ -106,8 +106,9 @@ class RangeSimulationTest {
         val range = cluster.ranges[1]
         val leader = cluster.awaitLeader(range)
 
-        // The replica trusts its caller to send only its own keys, and refuses others when it applies them.
-        leader.replicas[range.id].write(Write(listOf(Mutation.Put(Bytes.ofUtf8("z"), value))))
+        // The other ranges write nothing, so they do not notice that they cannot either.
+        for (node in cluster.runningNodes) node.database.rocks.dropColumnFamily(node.database.metadata)
+        leader.store.put(range.start, value)
 
         val isDown = { cluster.runningNodes.all { node -> node.replicas.stopped.isDone && cluster.ranges.none { node.replicas[it.id].isRunning } } }
         assertTrue(cluster.loop.runUntil(20_000, isDown), "a range kept running")

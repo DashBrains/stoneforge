@@ -11,13 +11,13 @@ Stoneforge is a distributed RocksDB. It keeps an ordered key-value store on thre
 
 - The store supports `get`, `getMany`, `scan` and an atomic `write` that can require keys to hold expected values.
 - The cluster acknowledges a write after a majority of nodes has it on disk.
-- A cluster can split its keys into fixed ranges, each with its own leader. See [ranges](#ranges).
-- Every node accepts every read and write, whichever node leads the range.
+- A cluster divides its keys into ranges, each with its own leader, and can split a range while it runs. See [ranges](#ranges).
+- Every node accepts every read, write and split, whichever node leads the range.
 - By default, a read sees every write acknowledged before the read started. A read can ask for less, see [read consistency](#read-consistency).
 - A node that crashes or loses power recovers from its own disk and catches up with the others.
 - Each range keeps its log short. A node that was offline too long to catch up from the log of a range fetches the data of that range from its leader.
 
-The tests run three or five nodes with up to five ranges in one process, cut their power, drop their messages and split their network. Another test runs three nodes with three ranges in separate processes and stops, kills or freezes them while clients use them. It runs once with servers and once with applications that have a node inside. All these tests check that the writes and strong reads of the clients fit one correct order of operations.
+The tests run three or five nodes in one process, cut their power, drop their messages and partition their network while clients read, write and split ranges. Another test runs three nodes in separate processes and stops, kills or freezes them while clients do the same. It runs once with servers and once with applications that have a node inside. All these tests check that the writes and strong reads of the clients fit one correct order of operations.
 
 ## The API
 
@@ -27,10 +27,11 @@ interface KeyValueStore {
     fun getMany(keys: List<Bytes>, consistency: Consistency = Consistency.STRONG): CompletableFuture<List<Bytes?>>
     fun scan(scan: Scan, consistency: Consistency = Consistency.STRONG): CompletableFuture<ScanPage>
     fun write(write: Write): CompletableFuture<WriteResult>
+    fun split(key: Bytes): CompletableFuture<Unit>
 }
 ```
 
-`StoneforgeNode` implements it inside a JVM process that is itself a node of the cluster. `RemoteStore` in the `client` module implements it for clients of a server. It moves on to another server when one cannot answer, and it repeats calls that had no effect.
+`StoneforgeNode` implements it inside a JVM process that is itself a node of the cluster. `RemoteStore` in the `client` module implements it for clients of a server. It moves on to another server when one cannot answer. It repeats calls that had no effect, and splits in any case.
 
 `getMany` returns the values of the first keys and always at least one. An answer ends early at about 1 MiB of values, or before a key whose range does not answer. An answer from a `RemoteStore` also ends at 1,024 keys or 4 MiB of keys. The values can come from different moments. `RemoteStore` already sends single `get` calls that wait for the same server together, so most applications need no change.
 
@@ -50,9 +51,11 @@ The conditions of a write are always checked against the latest data, whatever t
 
 ### Ranges
 
-A server divides the keys into ranges with `split.keys`, and an application with `NodeOptions.splitKeys`. Without split keys, one range holds all keys. Each range has its own leader, so different nodes can lead different ranges. Nothing spreads the leaders over the nodes yet.
+The setting `split.keys` of a server, or `NodeOptions.splitKeys` in an application, defines the first ranges. Without it, one range holds all keys. Each range has its own leader, so different nodes can lead different ranges. Nothing spreads the leaders over the nodes yet.
 
-All keys of a write must lie in one range, also those of its conditions. Otherwise the write fails with `StoreException.CrossesRanges` and has no effect.
+Call `split(key)` on any node or through `RemoteStore` to split a range while the cluster runs. The new range starts at `key`. If a range already starts there, the call succeeds and changes nothing, so you can repeat it safely. No range is split by itself, and ranges cannot be merged.
+
+All keys of a write must lie in one range, also those of its conditions. Otherwise the write fails with `StoreException.CrossesRanges` and has no effect. That also happens after a split between keys that you write together, so choose the split key with care.
 
 A `scan` page ends with its range and can be empty. Continue from `nextKey` until it is `null`.
 
@@ -65,7 +68,7 @@ A `scan` page ends with its range and can be empty. Continue from `nextKey` unti
 | A node can stay behind if the store is large and writes never slow down. | A node has to fetch all data between two snapshots. See the [design](docs/design.md#limits). |
 | The member list is fixed when the cluster is created. | Replacing a node has no design yet. |
 | Nodes and clients must all run the same version. | Rolling upgrades have no design yet. |
-| The ranges are fixed when the cluster is created. | Splitting a range while the cluster runs has no design yet. |
+| No range is split by itself, and ranges cannot be merged. | Both have no design yet. |
 | A node refuses a data directory from an earlier version. Start with an empty one. | There is no migration between storage formats. |
 
 ## Run three servers
@@ -99,7 +102,7 @@ server/build/install/server/bin/server n1.properties
 | `data.dir` | Where this node keeps its data. |
 | `client.address` | Where this node serves clients. |
 | `member.<id>` | Where the node `<id>` listens for other nodes. |
-| `split.keys` | The keys at which a new range starts, in ascending order and separated by commas. Each is ASCII text, or hex after `0x`. Every node needs the same keys, and they cannot change once the cluster is created. Without this setting there is one range. |
+| `split.keys` | The keys at which the first ranges are cut, in ascending order and separated by commas. Each is ASCII text, or hex after `0x`. Every node needs the same keys. Never change them, also not after a later split. Without this setting, the cluster starts with one range. |
 | `snapshot.entries` | How many log entries each range collects before it shortens its log. The default is 50,000. The node also keeps them in memory, so set a smaller number when there are many ranges. |
 
 Connect from Kotlin with the client addresses of the nodes. One is enough, but with more the client can move on when a server is down:
@@ -145,7 +148,7 @@ benchmark/build/install/benchmark/bin/benchmark workloads=write,read-strong seco
 
 ## Run a node inside an application
 
-Each of the three applications starts one node. Give every node the same members and the same split keys, if any.
+Each of the three applications starts one node. Give every node the same members and the same first split keys, if any.
 
 ```kotlin
 val members = mapOf(
@@ -160,7 +163,7 @@ node.put(Bytes.ofUtf8("key"), Bytes.ofUtf8("value")).whenComplete { result, fail
 }
 ```
 
-Each range gets a leader within a few seconds after two nodes have started. A write or a strong read waits up to eight seconds for a leader and then fails with `Unavailable`. Such a call had no effect, so the application can repeat it. A write whose answer got lost fails with `OutcomeUnknown`. It may or may not take effect.
+Each range gets a leader within a few seconds after two nodes have started. A write, a split or a strong read waits up to eight seconds for a leader and then fails with `Unavailable`. Such a call had no effect, so the application can repeat it. A write whose answer got lost fails with `OutcomeUnknown`. It may or may not take effect. A split can fail the same way, and repeating it is harmless.
 
 Close the node before the application ends. A node that is killed instead recovers on its next start. If `node.stopped` completes and you did not close the node, its storage failed. Close it and start a new one. Do not call `close` in a callback of the node, because the node cannot wait for its own thread.
 

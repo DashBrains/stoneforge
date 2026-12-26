@@ -4,6 +4,7 @@ import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Consistency
 import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.WriteResult
+import com.dashbrains.stoneforge.raft.put
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture

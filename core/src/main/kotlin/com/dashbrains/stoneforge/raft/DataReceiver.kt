@@ -2,7 +2,9 @@ package com.dashbrains.stoneforge.raft
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.storage.AppliedState
+import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.ReceivedFile
+import com.dashbrains.stoneforge.storage.ReceivedRange
 import io.microraft.model.impl.DefaultRaftModelFactory
 import io.microraft.model.message.InstallSnapshotRequest
 import org.rocksdb.RocksDBException
@@ -61,33 +63,54 @@ internal class DataReceiver(
     fun onData(sender: String, data: ReplicaMessage.Data) {
         val current = transfer?.takeIf { it.source == sender && it.id == data.transferId && it.nextKey == data.start } ?: return
 
-        // A sender that restarted can answer a late copy of the first request with newer data.
-        if (current.file != null && data.appliedIndex != current.appliedIndex) return abandon(current)
+        val isFromOtherView = current.viewId.let { it != null && it != data.viewId }
+        val hasCaughtUp = current.offer.snapshotIndex <= state.appliedIndex
+        if (isFromOtherView || hasCaughtUp) return abandon(current)
+
+        current.viewId = data.viewId
 
         try {
-            val file = current.file ?: ReceivedFile(directory.resolve(current.fileName)).also { current.file = it }
-            current.appliedIndex = data.appliedIndex
+            requireInside(current, data)
             current.retries = 0
-            // The file goes into the store as it is, so a foreign key would replace data of another range.
-            if (data.part.entries.any { it.key !in state.range }) throw IOException("the data holds a key of another range")
-
-            file.append(data.part.entries)
+            pieceFor(current, data).file.append(data.part.entries)
 
             if (data.part.nextKey == null) {
-                file.finish()
-                finish(current, SnapshotContent.ReceivedData(data.appliedIndex, current.fileName.takeUnless { file.isEmpty }))
+                current.pieces.last().file.finish()
+                finish(current)
             } else {
                 current.nextKey = data.part.nextKey
                 request(current)
             }
         } catch (failure: RocksDBException) {
             // For example a full disk. The node keeps its old data and stays behind until a later attempt works.
-            logger.warn("could not store the data of range {} received from {}", state.range.id, sender, failure)
+            logger.warn("could not store the data of range {} received from {}", state.range.label, sender, failure)
             abandon(current)
         } catch (failure: IOException) {
-            logger.warn("could not store the data of range {} received from {}", state.range.id, sender, failure)
+            logger.warn("could not store the data of range {} received from {}", state.range.label, sender, failure)
             abandon(current)
         }
+    }
+
+    /** The files go into the store as they are, so a foreign key would replace data of another range. */
+    private fun requireInside(current: Transfer, data: ReplicaMessage.Data) {
+        val start = maxOf(data.start, current.range.start)
+        val end = data.part.nextKey ?: current.range.end
+        val isInside = data.part.entries.all { it.key >= start && KeyRange.isBefore(it.key, end) }
+        val isOwnFirst = current.pieces.isNotEmpty() || data.part.rangeId == current.range.id
+
+        if (!isInside || !isOwnFirst) throw IOException("the data does not belong to the range")
+    }
+
+    /** Returns the piece that the [data] continues, which is a new one where the next range starts. */
+    private fun pieceFor(current: Transfer, data: ReplicaMessage.Data): Piece {
+        val newest = current.pieces.lastOrNull()
+        if (newest?.rangeId == data.part.rangeId) return newest
+
+        newest?.file?.finish()
+        val fileName = ReceivedFile.nameOf(current.range, current.id, current.pieces.size)
+
+        return Piece(data.part.rangeId, data.start, data.part.appliedIndex, fileName, ReceivedFile(directory.resolve(fileName)))
+            .also(current.pieces::add)
     }
 
     fun onExpired(sender: String, expired: ReplicaMessage.DataExpired) {
@@ -100,25 +123,25 @@ internal class DataReceiver(
 
     private fun start(offer: InstallSnapshotRequest) {
         // MicroRaft may still be about to install the data handed over last.
-        ReceivedFile.deleteOthers(directory, state.range, keep = handedOver?.fileName)
+        ReceivedFile.deleteOthers(directory, state.range, keep = handedOver?.fileNames.orEmpty())
 
         // Random, because a restarted node must not reuse the number of a transfer that is still running.
         val id = random.nextLong()
-        val started = Transfer(id, ReceivedFile.nameOf(state.range, id), offer.sender.nodeId, offer)
+        val started = Transfer(id, state.range, offer.sender.nodeId, offer)
         transfer = started
-        logger.info("fetching data of range {} from {} for the snapshot at {}", state.range.id, started.source, offer.snapshotIndex)
+        logger.info("fetching data of range {} from {} for the snapshot at {}", state.range.label, started.source, offer.snapshotIndex)
         request(started)
         retryUntilDone(started)
     }
 
     private fun request(current: Transfer) =
-        send(current.source, ReplicaMessage.DataRequest(current.id, current.nextKey))
+        send(current.source, ReplicaMessage.DataRequest(current.id, current.nextKey, current.range.end))
 
     private fun retryUntilDone(current: Transfer): Unit = runAfterSeconds(RETRY_SECONDS) {
         if (transfer !== current) return@runAfterSeconds
 
         if (current.retries++ == MAX_RETRIES) {
-            logger.warn("{} stopped sending data of range {}", current.source, state.range.id)
+            logger.warn("{} stopped sending data of range {}", current.source, state.range.label)
             abandon(current)
         } else {
             if (current.retries > 1) request(current)
@@ -126,10 +149,13 @@ internal class DataReceiver(
         }
     }
 
-    private fun finish(current: Transfer, received: SnapshotContent.ReceivedData) {
+    private fun finish(current: Transfer) {
+        val own = current.pieces.first()
+        val following = current.pieces.drop(1).map { ReceivedRange(it.rangeId, it.start, it.appliedIndex, it.storedFileName) }
+        val received = SnapshotContent.ReceivedData(own.appliedIndex, own.storedFileName, following)
         transfer = null
         handedOver = received
-        logger.info("received data of range {} as of entry {} from {}", state.range.id, received.appliedIndex, current.source)
+        logger.info("received data of range {} as of entry {} from {}", state.range.label, received.appliedIndex, current.source)
 
         onOffer(current.offer)
     }
@@ -137,7 +163,14 @@ internal class DataReceiver(
     /** Gives up. MicroRaft's next offer, which may come from another leader, starts a new transfer. */
     private fun abandon(current: Transfer) {
         transfer = null
-        current.file?.discard()
+
+        for (piece in current.pieces) {
+            try {
+                piece.file.discard()
+            } catch (failure: IOException) {
+                logger.warn("could not delete a received file of range {}, the next transfer tries again", state.range.label, failure)
+            }
+        }
     }
 
     private fun InstallSnapshotRequest.with(content: SnapshotContent): InstallSnapshotRequest {
@@ -166,10 +199,19 @@ internal class DataReceiver(
             .build()
     }
 
-    private class Transfer(val id: Long, val fileName: String, val source: String, var offer: InstallSnapshotRequest) {
+    /** The [range] is what this node had when the transfer began. */
+    private class Transfer(val id: Long, val range: KeyRange, val source: String, var offer: InstallSnapshotRequest) {
         var nextKey = Bytes.EMPTY
-        var file: ReceivedFile? = null
-        var appliedIndex = 0L
+
+        /** Which view of its data the source sends. Parts of two views do not fit together. Unknown until the first part arrives. */
+        var viewId: Long? = null
         var retries = 0
+
+        /** The data of the range itself, and then of the ranges that the source has cut off it. */
+        val pieces = mutableListOf<Piece>()
+    }
+
+    private class Piece(val rangeId: Long, val start: Bytes, val appliedIndex: Long, private val fileName: String, val file: ReceivedFile) {
+        val storedFileName: String? get() = fileName.takeUnless { file.isEmpty }
     }
 }

@@ -8,6 +8,7 @@ import com.dashbrains.stoneforge.raft.proto.ConditionRecord
 import com.dashbrains.stoneforge.raft.proto.LogRecord
 import com.dashbrains.stoneforge.raft.proto.MutationRecord
 import com.dashbrains.stoneforge.raft.proto.NewTermRecord
+import com.dashbrains.stoneforge.raft.proto.SplitRecord
 import com.dashbrains.stoneforge.raft.proto.WriteRecord
 import com.google.protobuf.ByteString
 
@@ -21,6 +22,7 @@ internal object LogRecordCodec {
 
         when (operation) {
             is LogOperation.ApplyWrite -> record.setWrite(toRecord(operation.write))
+            is LogOperation.Split -> record.setSplit(toRecord(operation))
             LogOperation.NewTerm -> record.setNewTerm(NewTermRecord.getDefaultInstance())
         }
 
@@ -32,6 +34,7 @@ internal object LogRecordCodec {
     fun fromRecord(record: LogRecord): DecodedLogRecord {
         val operation = when (record.operationCase) {
             LogRecord.OperationCase.WRITE -> LogOperation.ApplyWrite(fromRecord(record.write))
+            LogRecord.OperationCase.SPLIT -> fromRecord(record.split)
             LogRecord.OperationCase.NEW_TERM -> LogOperation.NewTerm
             LogRecord.OperationCase.OPERATION_NOT_SET, null -> error("log record has no operation this version knows")
         }
@@ -43,6 +46,11 @@ internal object LogRecordCodec {
         .addAllConditions(write.conditions.map { it.toRecord() })
         .addAllMutations(write.mutations.map { it.toRecord() })
         .build()
+
+    fun toRecord(split: LogOperation.Split): SplitRecord =
+        SplitRecord.newBuilder().setKey(split.key.toByteString()).setNewRangeId(split.newRangeId).build()
+
+    fun fromRecord(split: SplitRecord) = LogOperation.Split(split.key.toBytes(), split.newRangeId)
 
     private fun Condition.toRecord(): ConditionRecord {
         val record = ConditionRecord.newBuilder().setKey(key.toByteString())

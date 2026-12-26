@@ -34,7 +34,8 @@ private const val MIN_READ_ATTEMPT_MILLIS = 2_500L
  *
  * A call that had no effect is repeated until [timeout] has passed. It then fails with
  * [StoreException.Unavailable]. A write that may have reached a server is never repeated, and
- * fails with [StoreException.OutcomeUnknown].
+ * fails with [StoreException.OutcomeUnknown]. A split is always repeated, because that is harmless. It
+ * fails that way only if no attempt succeeds in time and one of them may have reached a server.
  *
  * [servers] maps node IDs to the addresses where the nodes serve clients. The store asks the first one
  * first. It can use only the servers listed here.
@@ -59,7 +60,7 @@ class RemoteStore(
     private var preferredNode = nodeIds.first()
 
     override fun get(key: Bytes, consistency: Consistency): CompletableFuture<Bytes?> =
-        Call(isWrite = false, send = { connection, deadline, isShort ->
+        Call(Kind.READ, send = { connection, deadline, isShort ->
             // In a shared request, a read with little time left would also cut the time of the others.
             if (isShort) {
                 connection.readNow(listOf(key), consistency, deadline)
@@ -71,7 +72,7 @@ class RemoteStore(
     override fun getMany(keys: List<Bytes>, consistency: Consistency): CompletableFuture<List<Bytes?>> {
         val prefix = readKeyPrefix(keys)
 
-        return Call(isWrite = false, send = { connection, deadline, _ ->
+        return Call(Kind.READ, send = { connection, deadline, _ ->
             connection.readNow(prefix, consistency, deadline)
         }) { it }.start()
     }
@@ -79,7 +80,7 @@ class RemoteStore(
     override fun scan(scan: Scan, consistency: Consistency): CompletableFuture<ScanPage> {
         val request = StoreProtocol.scanRequest(scan, consistency)
 
-        return Call(isWrite = false, send = { connection, deadline, _ -> connection.openStub()?.withDeadline(deadline)?.scan(request) }) { response ->
+        return Call(Kind.READ, send = { connection, deadline, _ -> connection.openStub()?.withDeadline(deadline)?.scan(request) }) { response ->
             if (response.hasFailure()) throw StoreProtocol.exception(response.failure)
             StoreProtocol.page(response)
         }.start()
@@ -88,9 +89,17 @@ class RemoteStore(
     override fun write(write: Write): CompletableFuture<WriteResult> {
         val request = StoreProtocol.writeRequest(write)
 
-        return Call(isWrite = true, send = { connection, deadline, _ -> connection.openStub()?.withDeadline(deadline)?.write(request) }) { response ->
+        return Call(Kind.WRITE, send = { connection, deadline, _ -> connection.openStub()?.withDeadline(deadline)?.write(request) }) { response ->
             if (response.hasFailure()) throw StoreProtocol.exception(response.failure)
             StoreProtocol.result(response)
+        }.start()
+    }
+
+    override fun split(key: Bytes): CompletableFuture<Unit> {
+        val request = StoreProtocol.splitRequest(key)
+
+        return Call(Kind.SPLIT, send = { connection, deadline, _ -> connection.openStub()?.withDeadline(deadline)?.split(request) }) { response ->
+            if (response.hasFailure()) throw StoreProtocol.exception(response.failure)
         }.start()
     }
 
@@ -100,9 +109,12 @@ class RemoteStore(
         timer.shutdown()
     }
 
+    /** What a call does decides whether it may be repeated once it can have reached a server. */
+    private enum class Kind { READ, WRITE, SPLIT }
+
     /** One call by the application, which can take several attempts. [decode] throws the failure a server answered with. */
     private inner class Call<R, T>(
-        private val isWrite: Boolean,
+        private val kind: Kind,
         private val send: (connection: ServerConnection, deadline: Deadline, isShort: Boolean) -> ListenableFuture<R>?,
         private val decode: (R) -> T,
     ) {
@@ -110,8 +122,12 @@ class RemoteStore(
         private val result = CompletableFuture<T>()
         private var lastFailure: Throwable? = null
         private var attemptStart = 0L
+        private val isWrite = kind == Kind.WRITE
 
-        /** A frozen server must leave a read enough time to ask the others. A write gets only one attempt. */
+        /** Whether an attempt may have reached a server that gave no clear answer. */
+        private var isInDoubt = false
+
+        /** A frozen server must leave a call that can be repeated enough time to ask the others. A write gets only one attempt. */
         private val attemptNanos =
             if (isWrite) timeout.toNanos() else maxOf(timeout.toNanos() / 3, TimeUnit.MILLISECONDS.toNanos(MIN_READ_ATTEMPT_MILLIS))
 
@@ -123,10 +139,7 @@ class RemoteStore(
 
         private fun attempt(nodeId: String) {
             val remaining = deadline.timeRemaining(TimeUnit.NANOSECONDS)
-            if (remaining <= 0) {
-                fail(StoreException.Unavailable(lastFailure))
-                return
-            }
+            if (remaining <= 0) return giveUp(lastFailure)
 
             attemptStart = System.nanoTime()
             val limit = if (isWrite) deadline else Deadline.after(attemptNanos, TimeUnit.NANOSECONDS)
@@ -161,6 +174,10 @@ class RemoteStore(
             lastFailure = failure
 
             when (failure) {
+                is StoreException.OutcomeUnknown if kind == Kind.SPLIT -> {
+                    isInDoubt = true
+                    retryAfter(nodeId)
+                }
                 is StoreException.Unavailable -> if (canFinishAnotherAttempt()) {
                     retryAfter(nodeId)
                 } else {
@@ -189,6 +206,7 @@ class RemoteStore(
 
         private fun afterLostAnswer(nodeId: String, cause: Throwable) {
             lastFailure = cause
+            isInDoubt = true
 
             if (isWrite) {
                 preferredNode = nodeAfter(nodeId)
@@ -206,9 +224,12 @@ class RemoteStore(
             try {
                 timer.schedule({ attempt(nodeId) }, delay, TimeUnit.NANOSECONDS)
             } catch (closed: RejectedExecutionException) {
-                fail(StoreException.Unavailable(closed))
+                giveUp(closed)
             }
         }
+
+        private fun giveUp(cause: Throwable?) =
+            fail(if (isInDoubt && kind == Kind.SPLIT) StoreException.OutcomeUnknown(cause) else StoreException.Unavailable(cause))
 
         private fun fail(failure: StoreException) = complete { result.completeExceptionally(failure) }
 

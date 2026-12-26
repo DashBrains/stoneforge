@@ -20,7 +20,10 @@ class StateTransferTest {
 
     private val sourceDatabase by lazy { NodeDatabase.open(directory.resolve("source")) }
     private val targetDatabase by lazy { NodeDatabase.open(directory.resolve("target")) }
-    private val source by lazy { AppliedState(sourceDatabase, KeyRange.ALL) }
+    private val source by lazy {
+        NodeIdentity("n1", setOf("n1"), splitKeys = emptyList()).claim(sourceDatabase)
+        AppliedState(sourceDatabase, KeyRange.ALL)
+    }
     private val target by lazy { AppliedState(targetDatabase, KeyRange.ALL) }
 
     @AfterTest
@@ -33,10 +36,10 @@ class StateTransferTest {
     fun `a view does not change when later writes are applied`() {
         source.put(1, "a" to "old", "b" to "old")
 
-        source.openView().use { view ->
+        source.view { view ->
             source.put(2, "a" to "new", "c" to "new")
 
-            assertEquals(1, view.appliedIndex)
+            assertEquals(1, view.read(Bytes.EMPTY, maxBytes = 1_000).appliedIndex)
             assertEquals(entries("a" to "old", "b" to "old"), view.read(Bytes.EMPTY, maxBytes = 1_000).entries)
         }
     }
@@ -46,7 +49,7 @@ class StateTransferTest {
         val expected = (100..199).map { "key$it" to "x".repeat(it) }.toTypedArray()
         source.put(1, *expected)
 
-        source.openView().use { view ->
+        source.view { view ->
             val parts = generateSequence(view.read(Bytes.EMPTY, maxBytes = 1_000)) { part ->
                 part.nextKey?.let { view.read(it, maxBytes = 1_000) }
             }.toList()
@@ -100,7 +103,7 @@ class StateTransferTest {
         targetDatabase.sync()
         val file = checkNotNull(transfer())
 
-        target.replaceEntries(file)
+        target.replaceEntries(listOf(file))
         val copy = directory.resolve("copy")
         targetDatabase.copyAfterPowerLoss(directory.resolve("target"), copy)
 
@@ -137,7 +140,7 @@ class StateTransferTest {
         val path = targetDatabase.receivedDirectory.resolve("data.sst")
         val file = ReceivedFile(path)
 
-        source.openView().use { view ->
+        source.view { view ->
             var start: Bytes? = Bytes.EMPTY
             while (start != null) {
                 val part = view.read(start, maxBytes = 1)
@@ -149,6 +152,8 @@ class StateTransferTest {
 
         return if (file.isEmpty) null else path
     }
+
+    private fun AppliedState.view(read: (StateView) -> Unit) = checkNotNull(openView(end = null)).use(read)
 
     private fun AppliedState.put(index: Long, vararg pairs: Pair<String, String>) {
         apply(index, Write(entries(*pairs).map { Mutation.Put(it.key, it.value) }))

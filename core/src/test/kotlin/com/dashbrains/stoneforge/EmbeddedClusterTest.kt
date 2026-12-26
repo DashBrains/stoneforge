@@ -15,7 +15,7 @@ class EmbeddedClusterTest : ProcessClusterTest() {
     override val stoppedLine = "node closed"
 
     private val members = localAddresses(ids)
-    private val everything = RandomRequests(Random(), splitKeys = splitKeys).readEverything
+    private val requests = RandomRequests(Random())
     private val processes = mutableMapOf<String, NodeProcess>()
 
     override fun launchProcess(id: String): NodeProcess = NodeProcess.launch(
@@ -29,10 +29,14 @@ class EmbeddedClusterTest : ProcessClusterTest() {
             "${newHistoryPath(id)}",
             "$snapshotEntryCount",
             "${directory.resolve(STOP_WRITES_FILE)}",
-            splitKeys.joinToString(",") { it.toByteArray().decodeToString() },
+            commaSeparated(splitKeys),
+            commaSeparated(laterSplitKeys),
+            "$splitInterval",
         ) + members.map { (member, address) -> "$member=${address.hostString}:${address.port}" },
         directory = directory,
     ).also { processes[id] = it }
+
+    private fun commaSeparated(keys: List<Bytes>) = keys.joinToString(",") { it.toByteArray().decodeToString() }
 
     /** The applications start their own load, and end if a call fails in an unexpected way. */
     override fun startClients() = Unit
@@ -47,8 +51,11 @@ class EmbeddedClusterTest : ProcessClusterTest() {
 
     /** Every client reads all keys now and then. */
     override fun hasReadEverything(time: Long): Boolean {
-        val answered = recordedCalls().filter { it.start > time && it.end != null }.map { it.request }.toSet()
+        val pages = recordedCalls().filter { it.start > time && it.end != null }.associate { it.request to it.response }
+        var next: Bytes? = requests.keys.first()
 
-        return answered.containsAll(everything)
+        while (next != null) next = (pages[requests.readAll(next)] as ScanPage? ?: return false).nextKey
+
+        return true
     }
 }

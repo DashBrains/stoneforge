@@ -12,6 +12,7 @@ service Store {
   rpc GetMany(GetManyRequest) returns (GetManyResponse);
   rpc Scan(ScanRequest) returns (ScanResponse);
   rpc Write(WriteRequest) returns (WriteResponse);
+  rpc Split(SplitRequest) returns (SplitResponse);
 }
 
 // The store's own answer that a call failed. A gRPC error instead leaves open whether the call
@@ -28,7 +29,7 @@ message Failure {
 // The call had no effect.
 message Unavailable {}
 
-// The write may or may not take effect.
+// The write or split may or may not take effect.
 message OutcomeUnknown {}
 
 // The write has keys in more than one range. It had no effect, and repeating it is useless.
@@ -104,4 +105,15 @@ message WriteResponse {
   // Present if a condition on this key did not hold, so nothing was written.
   optional bytes failed_condition = 1;
   optional Failure failure = 2;
+}
+
+// Cuts the range that holds the key. Nothing changes if a range starts there already, so a client can
+// repeat the call.
+message SplitRequest {
+  // The first key of the new range. It must not be empty.
+  bytes key = 1;
+}
+
+message SplitResponse {
+  optional Failure failure = 1;
 }

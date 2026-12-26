@@ -1,5 +1,6 @@
 package com.dashbrains.stoneforge.range
 
+import com.dashbrains.stoneforge.storage.KeyRange
 import io.microraft.executor.RaftNodeExecutor
 import org.slf4j.LoggerFactory
 import java.util.concurrent.CopyOnWriteArrayList
@@ -30,7 +31,7 @@ internal class RangeExecutors(private val nodeId: String) {
     val isCurrentThread: Boolean get() = executors.any { it.isCurrentThread }
 
     /** Returns a new executor. Call this once for each range. */
-    fun forRange(rangeId: Int): RaftNodeExecutor = RangeExecutor("stoneforge-$nodeId-range-$rangeId").also(executors::add)
+    fun forRange(range: KeyRange): RaftNodeExecutor = RangeExecutor("stoneforge-$nodeId-range-${range.label}").also(executors::add)
 
     /** Runs the tasks already queued and returns whether they finished in time. */
     fun shutdown(timeoutSeconds: Long): Boolean {

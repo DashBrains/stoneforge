@@ -19,7 +19,7 @@ private const val MESSAGE_OVERHEAD_BYTES = 512
 
 internal fun interface PeerMessageReceiver {
     /** Must call [onHandled] once the message no longer takes up memory, also if it drops the message. */
-    fun receive(sender: String, rangeId: Int, message: ReplicaMessage, onHandled: () -> Unit)
+    fun receive(sender: String, rangeId: Long, message: ReplicaMessage, onHandled: () -> Unit)
 }
 
 /**
@@ -38,7 +38,7 @@ internal class PeerService(
     private val receiver: PeerMessageReceiver,
 ) : PeerGrpc.PeerImplBase() {
 
-    override fun sendToRanges(responses: StreamObserver<SendResponse>): StreamObserver<PeerMessage> {
+    override fun deliver(responses: StreamObserver<SendResponse>): StreamObserver<PeerMessage> {
         val stream = responses as ServerCallStreamObserver<SendResponse>
         stream.disableAutoRequest()
         stream.request(1)

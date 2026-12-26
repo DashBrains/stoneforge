@@ -6,23 +6,26 @@ import com.google.protobuf.ByteString
 import org.rocksdb.WriteBatch
 
 /** Raise this when a change to the stored data would mislead older code or needs data that older code did not write. */
-private const val FORMAT_VERSION = 2
+private const val FORMAT_VERSION = 3
 
 /** No range uses this key, because the keys of ranges start with their ID and end in other names. */
 private val IDENTITY_KEY = "node_identity".encodeToByteArray()
 
-/** Whose data a database holds. It never changes after the first start. */
+/**
+ * Whose data a database holds. It never changes after the first start. The [splitKeys] are those of
+ * the first ranges. [RangeList] holds the ranges that later splits have made of them.
+ */
 internal data class NodeIdentity(val nodeId: String, val members: Set<String>, val splitKeys: List<Bytes>) {
     init {
         KeyRange.requireValid(splitKeys)
     }
 
     /**
-     * Stores this identity durably if [database] is new. Otherwise it fails unless the database
+     * Stores this identity and the first ranges durably if [database] is new. Otherwise it fails unless the database
      * already belongs to the same identity. Call it before anything else uses the database.
      *
-     * Another node ID or member list could give one term two leaders. Other split keys would look
-     * for a key in a range that does not hold it.
+     * Another node ID or member list could give one term two leaders. With other split keys, two nodes
+     * could hold different ranges under the same ID.
      */
     fun claim(database: NodeDatabase) {
         val stored = database.rocks.get(database.metadata, IDENTITY_KEY)?.let(NodeIdentityRecord::parseFrom)
@@ -49,6 +52,7 @@ internal data class NodeIdentity(val nodeId: String, val members: Set<String>, v
 
         WriteBatch().use { batch ->
             batch.put(database.metadata, IDENTITY_KEY, record.toByteArray())
+            for (range in KeyRange.cutAt(splitKeys)) RangeList.put(batch, database, range)
             database.write(batch)
         }
         database.sync()

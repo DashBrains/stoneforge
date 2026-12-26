@@ -12,6 +12,7 @@ import com.dashbrains.stoneforge.simulation.EventLoop
 import com.dashbrains.stoneforge.storage.AppliedState
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
+import com.dashbrains.stoneforge.storage.NodeIdentity
 import com.dashbrains.stoneforge.storage.ReceivedFile
 import io.microraft.RaftConfig
 import io.microraft.executor.RaftNodeExecutor
@@ -45,7 +46,10 @@ class ReplicaTest {
     private val loop = EventLoop()
     private val sent = mutableListOf<ReplicaMessage>()
     private val spans = InMemorySpanExporter.create()
-    private val database by lazy { NodeDatabase.open(directory) }
+    private val database by lazy {
+        NodeDatabase.open(directory).also { NodeIdentity("n1", setOf("n1", "n2", "n3"), splitKeys = emptyList()).claim(it) }
+    }
+    private val dataRequest = ReplicaMessage.DataRequest(transferId = 1, Bytes.EMPTY, end = null)
 
     @AfterTest
     fun close() = database.close()
@@ -113,8 +117,8 @@ class ReplicaTest {
         prepareUninstalledData()
         val replica = open(ReplicaConfig("n1", setOf("n1", "n2", "n3"), KeyRange.ALL))
 
-        // Until the start finishes, the data on disk may be half replaced.
-        replica.receive("n2", ReplicaMessage.DataRequest(transferId = 1, Bytes.EMPTY))
+        // Until the start finishes, the received file still has to be installed.
+        replica.receive("n2", dataRequest)
         replica.receive("n2", ReplicaMessage.Raft(snapshotOffer("n2", snapshotIndex = 10, term = 2)))
         loop.runFor(100)
         assertEquals(emptyList(), sent)
@@ -123,9 +127,9 @@ class ReplicaTest {
         loop.runFor(100)
         assertEquals(7, replica.appliedIndex)
 
-        replica.receive("n2", ReplicaMessage.DataRequest(transferId = 1, Bytes.EMPTY))
+        replica.receive("n2", dataRequest)
         loop.runFor(100)
-        assertEquals(7, sent.filterIsInstance<ReplicaMessage.Data>().single().appliedIndex)
+        assertEquals(7, sent.filterIsInstance<ReplicaMessage.Data>().single().part.appliedIndex)
     }
 
     /** The crash hit after the old data was gone and before the new data was there. */
@@ -134,7 +138,7 @@ class ReplicaTest {
         val key = Bytes.ofUtf8("a")
         AppliedState(database, KeyRange.ALL).apply(1, Write(listOf(Mutation.Put(key, Bytes.ofUtf8("old")))))
         prepareUninstalledData()
-        AppliedState(database, KeyRange.ALL).replaceEntries(file = null)
+        AppliedState(database, KeyRange.ALL).replaceEntries(files = emptyList())
         val replica = open(ReplicaConfig("n1", setOf("n1", "n2", "n3"), KeyRange.ALL))
         val early = listOf(Consistency.EVENTUAL, Consistency.BEST_EFFORT).map { replica.get(key, it) }.toMutableList()
         loop.runFor(10)
@@ -243,7 +247,7 @@ class ReplicaTest {
         replica.start()
         loop.runFor(100)
 
-        replica.receive("n2", ReplicaMessage.DataRequest(transferId = 1, Bytes.EMPTY))
+        replica.receive("n2", dataRequest)
         val stopped = replica.stop()
         loop.runFor(100)
 

@@ -8,11 +8,14 @@ import com.dashbrains.stoneforge.simulation.EventLoop
 import com.dashbrains.stoneforge.storage.AppliedState
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
+import com.dashbrains.stoneforge.storage.NodeIdentity
 import com.dashbrains.stoneforge.storage.StatePart
 import io.microraft.model.message.InstallSnapshotRequest
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
 import java.util.Random
+import kotlin.io.path.createDirectories
+import kotlin.io.path.deleteExisting
 import kotlin.io.path.fileSize
 import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.name
@@ -33,8 +36,11 @@ class DataTransferTest {
     private val targets = mutableListOf<String>()
     private val passedOn = mutableListOf<InstallSnapshotRequest>()
     private val database by lazy { NodeDatabase.open(directory) }
-    private val state by lazy { AppliedState(database, KeyRange.ALL) }
-    private val sender by lazy { DataSender(state, maxPartBytes = 1, ::send, ::runAfterSeconds) }
+    private val state by lazy {
+        NodeIdentity("n1", setOf("n1", "n2", "n3"), splitKeys = emptyList()).claim(database)
+        AppliedState(database, KeyRange.ALL)
+    }
+    private val sender by lazy { DataSender(state, maxPartBytes = 1, Random(2), ::send, ::runAfterSeconds) }
     private val receiver by lazy { DataReceiver(state, database.receivedDirectory, Random(1), { term }, ::send, ::runAfterSeconds, passedOn::add) }
 
     @AfterTest
@@ -43,26 +49,26 @@ class DataTransferTest {
     @Test
     fun `the sender never continues a transfer from newer data`() {
         put(1, "a", "b")
-        sender.onRequest("n2", ReplicaMessage.DataRequest(transferId = 1, Bytes.EMPTY))
+        sender.onRequest("n2", request(1, Bytes.EMPTY))
         put(2, "c")
-        sender.onRequest("n2", ReplicaMessage.DataRequest(transferId = 1, Bytes.EMPTY))
-        assertEquals(listOf(1L, 1L), sent.map { (it as ReplicaMessage.Data).appliedIndex }, "a repeated request changed the data")
+        sender.onRequest("n2", request(1, Bytes.EMPTY))
+        assertEquals(listOf(1L, 1L), sent.map { (it as ReplicaMessage.Data).part.appliedIndex }, "a repeated request changed the data")
 
-        sender.onRequest("n2", ReplicaMessage.DataRequest(transferId = 2, Bytes.EMPTY))
-        sender.onRequest("n2", ReplicaMessage.DataRequest(transferId = 1, bytes("b")))
-        sender.onRequest("n2", ReplicaMessage.DataRequest(transferId = 2, bytes("b")))
+        sender.onRequest("n2", request(2, Bytes.EMPTY))
+        sender.onRequest("n2", request(1, bytes("b")))
+        sender.onRequest("n2", request(2, bytes("b")))
 
         assertEquals(ReplicaMessage.DataExpired(1), sent[3])
-        assertEquals(2, assertIs<ReplicaMessage.Data>(sent[4]).appliedIndex)
+        assertEquals(2, assertIs<ReplicaMessage.Data>(sent[4]).part.appliedIndex)
     }
 
     @Test
     fun `the sender forgets an idle transfer but not an active one`() {
         put(1, "a", "b")
-        sender.onRequest("n2", ReplicaMessage.DataRequest(transferId = 1, Bytes.EMPTY))
+        sender.onRequest("n2", request(1, Bytes.EMPTY))
         repeat(5) {
             loop.runFor(8_000)
-            sender.onRequest("n2", ReplicaMessage.DataRequest(transferId = 1, bytes("b")))
+            sender.onRequest("n2", request(1, bytes("b")))
         }
         assertIs<ReplicaMessage.Data>(sent.last())
 
@@ -70,7 +76,7 @@ class DataTransferTest {
 
         loop.runFor(30_000)
         assertEquals(0, database.rocks.getLongProperty("rocksdb.num-snapshots"))
-        sender.onRequest("n2", ReplicaMessage.DataRequest(transferId = 1, bytes("b")))
+        sender.onRequest("n2", request(1, bytes("b")))
         assertEquals(ReplicaMessage.DataExpired(1), sent.last())
     }
 
@@ -86,7 +92,7 @@ class DataTransferTest {
 
         receiver.onData("n1", first)
         receiver.onData("n1", first)
-        assertEquals(ReplicaMessage.DataRequest(id, bytes("b")), sent.last())
+        assertEquals(request(id, bytes("b")), sent.last())
         assertEquals(2, sent.size)
 
         receiver.onData("n1", data(id, 7, start = "b", "b", next = null))
@@ -142,12 +148,12 @@ class DataTransferTest {
     }
 
     @Test
-    fun `the receiver never mixes parts taken at different entries`() {
+    fun `the receiver never mixes parts of different views`() {
         receiver.onOffer(offer(snapshotIndex = 5))
         val id = lastRequest().transferId
         receiver.onData("n1", data(id, 7, start = "", "a", next = "b"))
 
-        receiver.onData("n1", data(id, 9, start = "b", "b", next = null))
+        receiver.onData("n1", data(id, 7, start = "b", "b", next = null, viewId = 2))
 
         assertEquals(emptyList(), passedOn)
         assertEquals(emptyList(), database.receivedDirectory.listDirectoryEntries())
@@ -163,6 +169,78 @@ class DataTransferTest {
 
         assertEquals(emptyList(), passedOn)
         assertEquals(emptyList(), database.receivedDirectory.listDirectoryEntries())
+    }
+
+    /** Both sides start with one range, and the sender has cut it twice. */
+    @Test
+    fun `a transfer goes on with the ranges that the sender has cut off`() = NodeDatabase.open(directory.resolve("behind")).use { behind ->
+        val receiver = DataReceiver(AppliedState(behind, KeyRange.ALL), behind.receivedDirectory, Random(1), { term }, ::send, ::runAfterSeconds, passedOn::add)
+        put(1, "a", "b", "z")
+        state.split(2, bytes("m"), newRangeId = 7) { _, _ -> }
+        state.split(3, bytes("b"), newRangeId = 8) { _, _ -> }
+        receiver.onOffer(offer(snapshotIndex = 3))
+        val request = lastRequest()
+
+        var next: Bytes? = Bytes.EMPTY
+        while (next != null) {
+            check(sent.size < 20) { "the transfer does not end" }
+            sender.onRequest("n2", request.copy(start = next))
+            val data = assertIs<ReplicaMessage.Data>(sent.last())
+            receiver.onData("n1", data)
+            next = data.part.nextKey
+        }
+
+        val received = assertIs<SnapshotContent.ReceivedData>(passedOn.single().snapshotChunk?.operation)
+        assertEquals(3, received.appliedIndex)
+        assertEquals(listOf(8L to bytes("b"), 7L to bytes("m")), received.following.map { it.id to it.start })
+        assertEquals(listOf(1L, 1L), received.following.map { it.appliedIndex })
+        assertEquals(received.fileNames.toSet(), behind.receivedDirectory.listDirectoryEntries().map { it.name }.toSet())
+    }
+
+    /** The network delivers the first request again after the sender has lost the transfer and applied a split. */
+    @Test
+    fun `the receiver never mixes data from before and after a split`() = NodeDatabase.open(directory.resolve("behind")).use { behind ->
+        val receiver = DataReceiver(AppliedState(behind, KeyRange.ALL), behind.receivedDirectory, Random(1), { term }, ::send, ::runAfterSeconds, passedOn::add)
+        put(1, "a", "z")
+        receiver.onOffer(offer(snapshotIndex = 1))
+        val firstRequest = lastRequest()
+        sender.onRequest("n2", firstRequest)
+        receiver.onData("n1", assertIs<ReplicaMessage.Data>(sent.last()))
+        val secondRequest = lastRequest()
+        assertEquals(bytes("z"), secondRequest.start)
+
+        sender.close()
+        state.split(2, bytes("m"), newRangeId = 7) { _, _ -> }
+        sender.onRequest("n2", firstRequest)
+        sender.onRequest("n2", secondRequest)
+        receiver.onData("n1", assertIs<ReplicaMessage.Data>(sent.last()))
+
+        assertEquals(emptyList(), passedOn)
+        assertEquals(emptyList(), behind.receivedDirectory.listDirectoryEntries())
+    }
+
+    @Test
+    fun `the receiver drops a transfer that it no longer needs`() {
+        receiver.onOffer(offer(snapshotIndex = 5))
+        val id = lastRequest().transferId
+        receiver.onData("n1", data(id, 7, start = "", "a", next = "b"))
+
+        put(5, "a")
+        receiver.onData("n1", data(id, 7, start = "b", "b", next = null))
+
+        assertEquals(emptyList(), passedOn)
+        assertEquals(emptyList(), database.receivedDirectory.listDirectoryEntries())
+    }
+
+    /** The other node has applied a split that this one has not reached. */
+    @Test
+    fun `the sender refuses a request for a range that it has not cut yet`() {
+        put(1, "a", "z")
+
+        sender.onRequest("n2", ReplicaMessage.DataRequest(1, Bytes.EMPTY, end = bytes("m")))
+
+        assertEquals(listOf<ReplicaMessage>(ReplicaMessage.DataExpired(1)), sent)
+        assertEquals(0, database.rocks.getLongProperty("rocksdb.num-snapshots"))
     }
 
     @Test
@@ -185,9 +263,26 @@ class DataTransferTest {
     }
 
     @Test
+    fun `the receiver drops every file of a transfer even if one of them cannot be deleted`() {
+        receiver.onOffer(offer(snapshotIndex = 5))
+        val id = lastRequest().transferId
+        receiver.onData("n1", data(id, 7, start = "", "a", next = "m"))
+        val first = database.receivedDirectory.listDirectoryEntries().single()
+        receiver.onData("n1", data(id, 1, start = "m", "m", next = "z", rangeId = 7))
+        assertEquals(2, database.receivedDirectory.listDirectoryEntries().size)
+        // A directory that is not empty cannot be deleted like a file.
+        first.deleteExisting()
+        first.resolve("inside").createDirectories()
+
+        receiver.onExpired("n1", ReplicaMessage.DataExpired(id))
+
+        assertEquals(listOf(first), database.receivedDirectory.listDirectoryEntries())
+    }
+
+    @Test
     fun `closing drops what both sides hold`() {
         put(1, "a", "b")
-        sender.onRequest("n2", ReplicaMessage.DataRequest(transferId = 1, Bytes.EMPTY))
+        sender.onRequest("n2", request(1, Bytes.EMPTY))
         receiver.onOffer(offer(snapshotIndex = 5))
         val id = lastRequest().transferId
         receiver.onData("n1", data(id, 7, start = "", "a", next = "b"))
@@ -196,7 +291,7 @@ class DataTransferTest {
         receiver.close()
 
         assertEquals(emptyList(), database.receivedDirectory.listDirectoryEntries())
-        sender.onRequest("n2", ReplicaMessage.DataRequest(transferId = 1, bytes("b")))
+        sender.onRequest("n2", request(1, bytes("b")))
         assertEquals(ReplicaMessage.DataExpired(1), sent.last())
     }
 
@@ -248,8 +343,10 @@ class DataTransferTest {
         state.apply(index, Write(keys.map { Mutation.Put(bytes(it), bytes("value")) }))
     }
 
-    private fun data(id: Long, index: Long, start: String, key: String, next: String?) =
-        ReplicaMessage.Data(id, index, bytes(start), StatePart(listOf(Entry(bytes(key), bytes("value"))), next?.let(::bytes)))
+    private fun data(id: Long, index: Long, start: String, key: String, next: String?, rangeId: Long = 1, viewId: Long = 1) =
+        ReplicaMessage.Data(id, viewId, bytes(start), StatePart(rangeId, index, listOf(Entry(bytes(key), bytes("value"))), next?.let(::bytes)))
+
+    private fun request(id: Long, start: Bytes) = ReplicaMessage.DataRequest(id, start, end = null)
 
     private fun bytes(text: String) = Bytes.ofUtf8(text)
 

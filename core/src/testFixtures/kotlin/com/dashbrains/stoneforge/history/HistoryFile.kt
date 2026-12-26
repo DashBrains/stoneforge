@@ -81,6 +81,7 @@ class HistoryFile(path: Path) {
                 val mutations = request.write.mutations.map { it.key to (it as? Mutation.Put)?.value }
                 "write\t${pairs(mutations)}\t${pairs(request.write.conditions.map { it.key to it.expectedValue })}"
             }
+            is Request.Split -> "split\t${word(request.key)}"
         }
 
         private fun decodeRequest(fields: List<String>): Request = when (fields[0]) {
@@ -90,6 +91,7 @@ class HistoryFile(path: Path) {
                 val mutations = pairs(fields[1]).map { (key, value) -> if (value == null) Mutation.Delete(key) else Mutation.Put(key, value) }
                 Request.Apply(Write(mutations, pairs(fields[2]).map { (key, value) -> Condition(key, value) }))
             }
+            "split" -> Request.Split(checkNotNull(bytes(fields[1])))
             else -> error("unknown request $fields")
         }
 
@@ -110,6 +112,7 @@ class HistoryFile(path: Path) {
                 CROSSED_RANGES -> CrossedRanges(checkNotNull(bytes(fields[1])))
                 else -> WriteResult.ConditionFailed(checkNotNull(bytes(fields[0])))
             }
+            is Request.Split -> WriteResult.Applied
         }
 
         /** Hexadecimal keeps every byte, so a corrupt answer stays corrupt in the file. */

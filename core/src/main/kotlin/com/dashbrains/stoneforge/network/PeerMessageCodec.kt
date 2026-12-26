@@ -7,11 +7,15 @@ import com.dashbrains.stoneforge.network.proto.DataEntry
 import com.dashbrains.stoneforge.network.proto.DataExpiredMessage
 import com.dashbrains.stoneforge.network.proto.DataMessage
 import com.dashbrains.stoneforge.network.proto.DataRequestMessage
+import com.dashbrains.stoneforge.network.proto.KeysMovedMessage
 import com.dashbrains.stoneforge.network.proto.PeerMessage
 import com.dashbrains.stoneforge.network.proto.ReadIndexMessage
 import com.dashbrains.stoneforge.network.proto.ReadIndexRequestMessage
+import com.dashbrains.stoneforge.network.proto.SplitRequestMessage
 import com.dashbrains.stoneforge.network.proto.WriteAnswerMessage
 import com.dashbrains.stoneforge.network.proto.WriteRequestMessage
+import com.dashbrains.stoneforge.raft.ChangeResult
+import com.dashbrains.stoneforge.raft.LogOperation
 import com.dashbrains.stoneforge.raft.LogRecordCodec
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.raft.toByteString
@@ -22,20 +26,16 @@ import com.dashbrains.stoneforge.storage.StatePart
 internal object PeerMessageCodec {
 
     /** The caller still has to add the sender, the receiver and the hash of the split keys. */
-    fun encode(rangeId: Int, message: ReplicaMessage): PeerMessage.Builder {
+    fun encode(rangeId: Long, message: ReplicaMessage): PeerMessage.Builder {
         val encoded = PeerMessage.newBuilder().setRangeId(rangeId)
 
         when (message) {
             is ReplicaMessage.Raft -> encoded.setRaft(RaftMessageCodec.encode(message.message))
-            is ReplicaMessage.DataRequest -> encoded.setDataRequest(
-                DataRequestMessage.newBuilder().setTransferId(message.transferId).setStart(message.start.toByteString()),
-            )
+            is ReplicaMessage.DataRequest -> encoded.setDataRequest(encode(message))
             is ReplicaMessage.Data -> encoded.setData(encode(message))
             is ReplicaMessage.DataExpired -> encoded.setDataExpired(DataExpiredMessage.newBuilder().setTransferId(message.transferId))
-            is ReplicaMessage.WriteRequest -> encoded.setWriteRequest(
-                WriteRequestMessage.newBuilder().setCallId(message.callId).setWrite(LogRecordCodec.toRecord(message.write)),
-            )
-            is ReplicaMessage.WriteAnswer -> encoded.setWriteAnswer(encode(message))
+            is ReplicaMessage.ChangeRequest -> encode(message, encoded)
+            is ReplicaMessage.ChangeAnswer -> encode(message, encoded)
             is ReplicaMessage.ReadIndexRequest -> encoded.setReadIndexRequest(ReadIndexRequestMessage.newBuilder().setCallId(message.callId))
             is ReplicaMessage.ReadIndex -> encoded.setReadIndex(
                 ReadIndexMessage.newBuilder().setCallId(message.callId).setIndex(message.index),
@@ -51,34 +51,60 @@ internal object PeerMessageCodec {
     /** Throws an [IllegalArgumentException] for a message this version does not know. */
     fun decode(message: PeerMessage): ReplicaMessage = when (message.contentCase) {
         PeerMessage.ContentCase.RAFT -> ReplicaMessage.Raft(RaftMessageCodec.decode(message.from, message.rangeId, message.raft))
-        PeerMessage.ContentCase.DATA_REQUEST -> message.dataRequest.run { ReplicaMessage.DataRequest(transferId, start.toBytes()) }
+        PeerMessage.ContentCase.DATA_REQUEST -> message.dataRequest.run {
+            ReplicaMessage.DataRequest(transferId, start.toBytes(), if (hasEnd()) end.toBytes() else null)
+        }
         PeerMessage.ContentCase.DATA -> decode(message.data)
         PeerMessage.ContentCase.DATA_EXPIRED -> ReplicaMessage.DataExpired(message.dataExpired.transferId)
-        PeerMessage.ContentCase.WRITE_REQUEST -> message.writeRequest.run { ReplicaMessage.WriteRequest(callId, LogRecordCodec.fromRecord(write)) }
+        PeerMessage.ContentCase.WRITE_REQUEST -> message.writeRequest.run {
+            ReplicaMessage.ChangeRequest(callId, LogOperation.ApplyWrite(LogRecordCodec.fromRecord(write)))
+        }
+        PeerMessage.ContentCase.SPLIT_REQUEST -> message.splitRequest.run { ReplicaMessage.ChangeRequest(callId, LogRecordCodec.fromRecord(split)) }
         PeerMessage.ContentCase.WRITE_ANSWER -> decode(message.writeAnswer)
+        PeerMessage.ContentCase.KEYS_MOVED -> ReplicaMessage.ChangeAnswer(message.keysMoved.callId, ChangeResult.KeysMoved)
         PeerMessage.ContentCase.READ_INDEX_REQUEST -> ReplicaMessage.ReadIndexRequest(message.readIndexRequest.callId)
         PeerMessage.ContentCase.READ_INDEX -> message.readIndex.run { ReplicaMessage.ReadIndex(callId, index) }
         PeerMessage.ContentCase.CALL_FAILED -> message.callFailed.run { ReplicaMessage.CallFailed(callId, hadNoEffect) }
         PeerMessage.ContentCase.CONTENT_NOT_SET, null -> throw IllegalArgumentException("unknown message from ${message.from}")
     }
 
-    private fun encode(answer: ReplicaMessage.WriteAnswer): WriteAnswerMessage {
-        val encoded = WriteAnswerMessage.newBuilder().setCallId(answer.callId)
-        (answer.result as? WriteResult.ConditionFailed)?.let { encoded.setFailedCondition(it.key.toByteString()) }
+    private fun encode(request: ReplicaMessage.DataRequest): DataRequestMessage {
+        val encoded = DataRequestMessage.newBuilder().setTransferId(request.transferId).setStart(request.start.toByteString())
+        request.end?.let { encoded.setEnd(it.toByteString()) }
 
         return encoded.build()
     }
 
-    private fun decode(answer: WriteAnswerMessage): ReplicaMessage.WriteAnswer {
+    private fun encode(request: ReplicaMessage.ChangeRequest, encoded: PeerMessage.Builder) = when (val change = request.change) {
+        is LogOperation.ApplyWrite -> encoded.setWriteRequest(
+            WriteRequestMessage.newBuilder().setCallId(request.callId).setWrite(LogRecordCodec.toRecord(change.write)),
+        )
+        is LogOperation.Split -> encoded.setSplitRequest(
+            SplitRequestMessage.newBuilder().setCallId(request.callId).setSplit(LogRecordCodec.toRecord(change)),
+        )
+    }
+
+    private fun encode(answer: ReplicaMessage.ChangeAnswer, encoded: PeerMessage.Builder) = when (val result = answer.result) {
+        ChangeResult.KeysMoved -> encoded.setKeysMoved(KeysMovedMessage.newBuilder().setCallId(answer.callId))
+        is ChangeResult.Done -> {
+            val done = WriteAnswerMessage.newBuilder().setCallId(answer.callId)
+            (result.result as? WriteResult.ConditionFailed)?.let { done.setFailedCondition(it.key.toByteString()) }
+            encoded.setWriteAnswer(done)
+        }
+    }
+
+    private fun decode(answer: WriteAnswerMessage): ReplicaMessage.ChangeAnswer {
         val result = if (answer.hasFailedCondition()) WriteResult.ConditionFailed(answer.failedCondition.toBytes()) else WriteResult.Applied
 
-        return ReplicaMessage.WriteAnswer(answer.callId, result)
+        return ReplicaMessage.ChangeAnswer(answer.callId, ChangeResult.Done(result))
     }
 
     private fun encode(data: ReplicaMessage.Data): DataMessage {
         val encoded = DataMessage.newBuilder()
             .setTransferId(data.transferId)
-            .setAppliedIndex(data.appliedIndex)
+            .setViewId(data.viewId)
+            .setRangeId(data.part.rangeId)
+            .setAppliedIndex(data.part.appliedIndex)
             .setStart(data.start.toByteString())
 
         for ((key, value) in data.part.entries) {
@@ -93,6 +119,6 @@ internal object PeerMessageCodec {
         val entries = data.entriesList.map { Entry(it.key.toBytes(), it.value.toBytes()) }
         val nextKey = if (data.hasNextKey()) data.nextKey.toBytes() else null
 
-        return ReplicaMessage.Data(data.transferId, data.appliedIndex, data.start.toBytes(), StatePart(entries, nextKey))
+        return ReplicaMessage.Data(data.transferId, data.viewId, data.start.toBytes(), StatePart(data.rangeId, data.appliedIndex, entries, nextKey))
     }
 }

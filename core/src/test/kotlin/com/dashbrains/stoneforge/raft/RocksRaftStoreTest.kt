@@ -12,6 +12,7 @@ import io.microraft.model.log.LogEntry
 import io.microraft.model.log.SnapshotChunk
 import io.microraft.persistence.RestoredRaftState
 import org.junit.jupiter.api.io.TempDir
+import org.rocksdb.WriteBatch
 import java.io.IOException
 import java.nio.file.Path
 import kotlin.test.AfterTest
@@ -57,7 +58,7 @@ class RocksRaftStoreTest {
     /** All of them use the same indexes and terms. */
     @Test
     fun `ranges keep their logs, terms and snapshots apart`() {
-        val stores = listOf(1, 2, 256).map { store(database, it) }
+        val stores = listOf(1L, 2L, Long.MIN_VALUE).map { store(database, it) }
         for ((number, store) in stores.withIndex()) {
             store.persistAndFlushTerm(models.createRaftTermPersistentStateBuilder().setTerm(number + 1).setVotedFor(nodes[number]).build())
             store.persistLogEntries((1L..9L).map { entry(it, term = number + 1, LogOperation.NewTerm) })
@@ -68,7 +69,7 @@ class RocksRaftStoreTest {
         stores[1].flush()
         stores[1].truncateLogEntriesUntil(6)
 
-        val restored = afterPowerLoss { copy -> listOf(1, 2, 256).map { store(copy, it).restore() } }
+        val restored = afterPowerLoss { copy -> listOf(1L, 2L, Long.MIN_VALUE).map { store(copy, it).restore() } }
         assertEquals(listOf(1, 2, 3), restored.map { it.termPersistentState.term })
         assertEquals(listOf(null, 6L, null), restored.map { it.snapshotEntry?.index })
         assertEquals(listOf(1L..4L, 7L..9L, 1L..9L).map { it.toList() }, restored.map { state -> state.logEntries.map { it.index } })
@@ -185,6 +186,27 @@ class RocksRaftStoreTest {
         }
     }
 
+    /** Every node has to start a new range the same way, or they would disagree about the first entries of its log. */
+    @Test
+    fun `a new range starts with a snapshot of the split and continues after it`() {
+        val upper = KeyRange(id = -5, key, end = null)
+        WriteBatch().use { batch ->
+            store.putFirstState(batch, upper)
+            database.write(batch)
+        }
+        val newStore = store(database, upper.id)
+        newStore.persistLogEntries(listOf(entry(2, term = 1, LogOperation.NewTerm)))
+        newStore.flush()
+
+        val restored = afterPowerLoss { store(it, upper.id).restore() }
+        assertEquals(1, restored.termPersistentState.term)
+        assertEquals(null, restored.termPersistentState.votedFor)
+        val snapshot = checkNotNull(restored.snapshotEntry)
+        assertEquals(1L to 1, snapshot.index to snapshot.term)
+        assertEquals(nodes.toSet(), snapshot.groupMembersView.votingMembers.toSet())
+        assertEquals(listOf(2L), restored.logEntries.map { it.index })
+    }
+
     private fun takeSnapshot(index: Long, term: Int, truncateUntil: Long = index) {
         store.persistSnapshotChunk(snapshotChunk(index, term))
         store.flush()
@@ -200,7 +222,7 @@ class RocksRaftStoreTest {
         return NodeDatabase.open(copy).use(read)
     }
 
-    private fun store(database: NodeDatabase, rangeId: Int = 1) =
+    private fun store(database: NodeDatabase, rangeId: Long = 1) =
         RocksRaftStore(database, KeyRange(rangeId, Bytes.EMPTY, end = null), "n1", setOf("n1", "n2", "n3"))
 
     private fun entry(index: Long, term: Int, operation: LogOperation): LogEntry =

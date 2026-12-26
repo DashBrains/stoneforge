@@ -32,6 +32,7 @@ class StoreProtocolTest {
         )
 
         assertEquals(write, StoreProtocol.write(StoreProtocol.writeRequest(write)))
+        assertEquals(key, StoreProtocol.splitKey(StoreProtocol.splitRequest(key)))
         val keys = listOf(key, Bytes.EMPTY, key)
         assertEquals(keys, StoreProtocol.keys(StoreProtocol.getManyRequest(keys, Consistency.STRONG)))
         for (scan in listOf(Scan(Bytes.EMPTY, null, 1), Scan(key, Bytes.EMPTY, 7), Scan(key, value, 7))) {
@@ -76,6 +77,7 @@ class StoreProtocolTest {
         assertFailsWith<IllegalArgumentException> { StoreProtocol.getManyRequest(emptyList(), Consistency.STRONG) }
         assertFailsWith<IllegalArgumentException> { StoreProtocol.keys(GetManyRequest.getDefaultInstance()) }
         assertFailsWith<IllegalArgumentException> { StoreProtocol.write(WriteRequest.getDefaultInstance()) }
+        assertFailsWith<IllegalArgumentException> { StoreProtocol.splitRequest(Bytes.EMPTY) }
         assertFailsWith<IllegalArgumentException> { StoreProtocol.scan(ScanRequest.getDefaultInstance()) }
     }
 }

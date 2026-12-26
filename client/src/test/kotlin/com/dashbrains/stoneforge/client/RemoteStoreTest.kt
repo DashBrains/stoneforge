@@ -6,6 +6,8 @@ import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.client.proto.GetManyRequest
 import com.dashbrains.stoneforge.client.proto.GetManyResponse
+import com.dashbrains.stoneforge.client.proto.SplitRequest
+import com.dashbrains.stoneforge.client.proto.SplitResponse
 import com.dashbrains.stoneforge.client.proto.StoreGrpc
 import com.dashbrains.stoneforge.client.proto.WriteRequest
 import com.dashbrains.stoneforge.client.proto.WriteResponse
@@ -157,6 +159,31 @@ class RemoteStoreTest {
     }
 
     @Test
+    fun `repeats a split until a server confirms it`() {
+        val lost = start("n1", ScriptedStore(lostAnswers = 1))
+        val unsure = start("n2", ScriptedStore(StoreException.OutcomeUnknown()))
+        val working = start("n3", ScriptedStore())
+        store.awaitConnections(servers.keys)
+
+        store.split(key).await()
+
+        assertEquals(listOf(listOf(key), listOf(key), listOf(key)), listOf(lost, unsure, working).map { it.splits })
+    }
+
+    @Test
+    fun `a split that no server confirms fails, and tells whether it can have taken effect`() {
+        listOf("n1", "n2", "n3").forEach { start(it, ScriptedStore(StoreException.Unavailable())) }
+        store.awaitConnections(servers.keys)
+        assertIs<StoreException.Unavailable>(failureOf(store.split(key)))
+
+        servers.values.forEach { it.shutdownNow().awaitTermination(5, TimeUnit.SECONDS) }
+        start("n1", ScriptedStore(StoreException.OutcomeUnknown()))
+        listOf("n2", "n3").forEach { start(it, ScriptedStore(StoreException.Unavailable())) }
+        store.awaitConnections(servers.keys)
+        assertIs<StoreException.OutcomeUnknown>(failureOf(store.split(key)))
+    }
+
+    @Test
     fun `refuses an empty list of servers`() {
         assertFailsWith<IllegalArgumentException> { RemoteStore(emptyMap()) }
     }
@@ -195,6 +222,7 @@ class RemoteStoreTest {
         val calls = AtomicInteger()
         val writes = AtomicInteger()
         val consistencies = CopyOnWriteArrayList<Consistency>()
+        val splits = CopyOnWriteArrayList<Bytes>()
 
         override fun getMany(request: GetManyRequest, responses: StreamObserver<GetManyResponse>) {
             consistencies += StoreProtocol.consistency(request)
@@ -208,6 +236,11 @@ class RemoteStoreTest {
             responses.answer(
                 if (failure == null) StoreProtocol.writeResponse(WriteResult.Applied) else WriteResponse.newBuilder().setFailure(StoreProtocol.failure(failure)).build(),
             )
+        }
+
+        override fun split(request: SplitRequest, responses: StreamObserver<SplitResponse>) {
+            splits += StoreProtocol.splitKey(request)
+            responses.answer(SplitResponse.newBuilder().apply { this@ScriptedStore.failure?.let { setFailure(StoreProtocol.failure(it)) } }.build())
         }
 
         private fun <T> StreamObserver<T>.answer(response: T) {

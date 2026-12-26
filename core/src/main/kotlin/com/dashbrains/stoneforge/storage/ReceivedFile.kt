@@ -1,5 +1,6 @@
 package com.dashbrains.stoneforge.storage
 
+import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Entry
 import org.rocksdb.EnvOptions
 import org.rocksdb.Options
@@ -56,14 +57,20 @@ internal class ReceivedFile(private val path: Path) : AutoCloseable {
     }
 
     companion object {
-        /** All ranges share one directory, so the name says whose file it is. */
-        fun nameOf(range: KeyRange, transferId: Long) = "${prefixOf(range)}${java.lang.Long.toHexString(transferId)}.sst"
+        /**
+         * All ranges share one directory, so the name says whose transfer it belongs to. A transfer for
+         * [range] has one file for each range that it brings, the [number]th of which this is.
+         */
+        fun nameOf(range: KeyRange, transferId: Long, number: Int) = "${prefixOf(range)}${java.lang.Long.toHexString(transferId)}-$number.sst"
 
-        /** Deletes what earlier transfers of [range] left in [directory], except the file named [keep]. */
-        fun deleteOthers(directory: Path, range: KeyRange, keep: String?) = directory.listDirectoryEntries()
-            .filter { it.name.startsWith(prefixOf(range)) && it.name != keep }
+        /** Deletes what earlier transfers for [range] left in [directory], except the files named in [keep]. */
+        fun deleteOthers(directory: Path, range: KeyRange, keep: Collection<String>) = directory.listDirectoryEntries()
+            .filter { it.name.startsWith(prefixOf(range)) && it.name !in keep }
             .forEach(Files::delete)
 
-        private fun prefixOf(range: KeyRange) = "${range.id}-"
+        private fun prefixOf(range: KeyRange) = "${range.label}-"
     }
 }
+
+/** A range that came with the data of the range it was cut from. A `null` [fileName] means that it holds no entry. */
+internal data class ReceivedRange(val id: Long, val start: Bytes, val appliedIndex: Long, val fileName: String?)

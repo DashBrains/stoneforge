@@ -6,8 +6,8 @@ sealed class StoreException(message: String, cause: Throwable?) : RuntimeExcepti
     /** The call had no effect. The node found no leader in time, or it stopped. Retry it later or on another node. */
     class Unavailable(cause: Throwable? = null) : StoreException("the store cannot serve this call now", cause)
 
-    /** The write may or may not take effect, so a blind retry can apply it twice. */
-    class OutcomeUnknown(cause: Throwable? = null) : StoreException("the outcome of the write is unknown", cause)
+    /** The write or split may or may not take effect. Repeating a write blindly can apply it twice. Repeating a split is harmless. */
+    class OutcomeUnknown(cause: Throwable? = null) : StoreException("the outcome of the call is unknown", cause)
 
     /**
      * The keys of the write, those of its conditions included, lie in more than one range. The write

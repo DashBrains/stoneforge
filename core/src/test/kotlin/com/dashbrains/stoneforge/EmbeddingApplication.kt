@@ -21,13 +21,13 @@ object EmbeddingApplication {
 
     /**
      * Takes the node ID, the data directory, the history file, the snapshot entry count, the file
-     * whose existence ends all writes, the split keys separated by commas, and one `id=host:port` for
-     * each member.
+     * whose existence ends all writes, the split keys separated by commas, the keys where the clients
+     * split later, how many requests there are to one split, and one `id=host:port` for each member.
      */
     @JvmStatic
     fun main(arguments: Array<String>) {
         val (nodeId, dataDirectory, historyPath, snapshotEntryCount, stopWritesPath) = arguments
-        val members = arguments.drop(6).associate { member ->
+        val members = arguments.drop(8).associate { member ->
             val (id, host, port) = member.split("=", ":")
             id to InetSocketAddress(host, port.toInt())
         }
@@ -47,7 +47,7 @@ object EmbeddingApplication {
 
         val history = HistoryFile(Path.of(historyPath))
         // Each value names its process, so a read shows which write it saw.
-        val requests = RandomRequests(Random(), valuePrefix = "${Path.of(historyPath).fileName}-", splitKeys)
+        val requests = RandomRequests(Random(), valuePrefix = "${Path.of(historyPath).fileName}-", arguments[6].split(",").map(Bytes::ofUtf8), arguments[7].toInt())
         repeat(CLIENT_COUNT) { number ->
             thread {
                 try {

@@ -39,8 +39,9 @@ data class NodeOptions(
     val snapshotEntryCount: Int = 50_000,
     val openTelemetry: OpenTelemetry = OpenTelemetry.noop(),
     /**
-     * Where a new range starts, in ascending order. Without any, one range holds all keys. The ranges
-     * cannot change once the cluster has been created. All keys of one write must lie in one range.
+     * Where a new range starts in a new cluster, in ascending order. Without any, one range holds all
+     * keys. This setting cannot change once the cluster has been created. Use [KeyValueStore.split] to
+     * cut ranges later. All keys of one write must lie in one range.
      */
     val splitKeys: List<Bytes> = emptyList(),
 ) {
@@ -107,13 +108,14 @@ class StoneforgeNode private constructor(
             try {
                 val raft = raftConfig(options)
                 val random = SecureRandom()
-                replicas = NodeReplicas.open(identity, database) { range ->
+                replicas = NodeReplicas.open(identity, database) { range, onRangesAdded ->
                     val transport = ReplicaTransport { target, message -> connections.send(target, range.id, message) }
 
                     Replica.open(
                         ReplicaConfig(options.nodeId, options.members.keys, range, raft),
                         database,
-                        ReplicaRuntime(executors.forRange(range.id), transport, Clock.systemUTC(), random, options.openTelemetry),
+                        ReplicaRuntime(executors.forRange(range), transport, Clock.systemUTC(), random, options.openTelemetry),
+                        onRangesAdded,
                     )
                 }
                 replicas.start().join()

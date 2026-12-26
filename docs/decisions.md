@@ -30,7 +30,7 @@ Stoneforge stores log entries and metadata as Protocol Buffers messages defined 
 
 ## 6. Atomic writes stop at one range
 
-All keys of a write must lie in one range, also those of its conditions. A write over a boundary fails and has no effect. The error names a split key at which the caller can cut the write. Stoneforge does not cut it, because the caller would no longer know which part took effect. Databases built on Stoneforge provide wider transactions.
+All keys of a write must lie in one range, also those of its conditions. A write over a boundary fails and has no effect. The error names the start of a range, at which the caller can cut the write. Stoneforge does not cut it, because the caller would no longer know which part took effect. Databases built on Stoneforge provide wider transactions.
 
 ## 7. Send live data instead of stored snapshots
 
@@ -94,10 +94,22 @@ Three things follow for the design.
 
 The experiment says nothing about ranges with much data, slow networks or several disks.
 
-## 13. Ranges are fixed when the cluster is created
+## 13. A split is an entry in the log of the range it cuts
 
-The split keys are a setting of the cluster, like the member list. Every node stores them and refuses to start with others. Splitting a range while the cluster runs has no design yet, and nothing in the code prepares for it.
+The split keys in the settings make the first ranges. After that, a caller splits a range at a key. The split goes through the log of that range, so every replica cuts it at the same point between two writes. The old range keeps its ID and the lower half, and the new one gets the rest without moving data.
 
-The ID of a range is its position, so it means the same on every node only if all have the same split keys. Every message between nodes therefore carries a hash of them. Without it, two nodes with different settings could both accept a write of the same key in different ranges, and no single node could notice.
+The node that proposes a split picks a random ID of 64 bits. Nothing checks that the ID is new. With a million ranges, the chance that any two of them share an ID is about 3 in 100 million. A counter would need one range or node that hands out IDs. Every node holds every range, so there is no central list of ranges either. This has to change once a node can hold only some of them.
 
-User keys have no range prefix. A range that is split later would then not have to rewrite its data. The log and the metadata of a range do start with its ID, because all ranges use the same log indexes.
+The settings keep the first split keys, and every message between nodes carries a hash of them. Without it, two nodes with different settings could give one ID to different ranges, and no single node could notice.
+
+User keys have no range prefix, so a split does not rewrite them. The log and the metadata of a range do start with its ID, because all ranges use the same log indexes.
+
+Splits happen only when a caller asks. Ranges cannot be merged.
+
+## 14. A node that missed a split gets all of its old range at once
+
+A node can fetch data from after a split that it never saw. The leader then sends the old range and every range that was cut off it, from one database snapshot. The node replaces everything in one step.
+
+The alternative was to install the lower half first, delete the rest and fetch each new range later. Each transfer would be smaller, but the cluster could lose acknowledged writes. The leader may be the only node that has applied the split, while a second node has it only in its log. If the third node now deletes its upper half before the new data arrives and the leader is lost, two of three nodes are left and neither can start the new range with all of its data.
+
+The cost is one larger transfer, which starts over as a whole if it fails.

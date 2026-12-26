@@ -83,11 +83,13 @@ internal abstract class FollowerTest {
         loop.runFor(10)
     }
 
-    /** Sends what a [leader] sends to keep its lead, with the first [writes] entries of its log. */
-    protected fun replicate(commitIndex: Long, writes: Int = 0, leader: String = "n2", term: Int = 1) {
-        val entries = (1L..writes).map { index ->
-            val operation = LogOperation.ApplyWrite(Write(listOf(Mutation.Put(key, value))))
-            models.createLogEntryBuilder().setIndex(index).setTerm(1).setOperation(operation).build()
+    /** Sends what a [leader] sends to keep its lead, with the first [writes] or [operations] of its log. */
+    protected fun replicate(commitIndex: Long, writes: Int = 0, leader: String = "n2", term: Int = 1) =
+        replicate(commitIndex, List(writes) { LogOperation.ApplyWrite(Write(listOf(Mutation.Put(key, value)))) }, leader, term)
+
+    protected fun replicate(commitIndex: Long, operations: List<LogOperation>, leader: String = "n2", term: Int = 1) {
+        val entries = operations.mapIndexed { position, operation ->
+            models.createLogEntryBuilder().setIndex(position + 1L).setTerm(1).setOperation(operation).build()
         }
         val message = models.createAppendEntriesRequestBuilder().setGroupId(raftGroupId(1)).setSender(NodeId(leader)).setTerm(term)
             .setPreviousLogTerm(if (commitIndex > 0) 1 else 0).setPreviousLogIndex(commitIndex).setCommitIndex(commitIndex).setLogEntries(entries)

@@ -72,7 +72,7 @@ internal object RaftMessageCodec {
         return encoded.build()
     }
 
-    fun decode(from: String, rangeId: Int, content: RaftContent): RaftMessage {
+    fun decode(from: String, rangeId: Long, content: RaftContent): RaftMessage {
         val groupId = raftGroupId(rangeId)
         val sender = NodeId(from)
         val term = content.term

@@ -42,7 +42,7 @@ internal class PeerConnections(
     private val connections = (addresses - nodeId).mapValues { (peerId, address) -> Connection(peerId, address) }
 
     /** Returns false if the message will certainly not arrive. */
-    fun send(target: String, rangeId: Int, message: ReplicaMessage): Boolean = connections.getValue(target).send(rangeId, message)
+    fun send(target: String, rangeId: Long, message: ReplicaMessage): Boolean = connections.getValue(target).send(rangeId, message)
 
     override fun close() = connections.values.forEach { it.channel.shutdownNow() }
 
@@ -57,7 +57,7 @@ internal class PeerConnections(
         private var lastReconnect = System.nanoTime()
 
         @Synchronized
-        fun send(rangeId: Int, message: ReplicaMessage): Boolean {
+        fun send(rangeId: Long, message: ReplicaMessage): Boolean {
             val open = stream
             val requests = (if (open == null) openStream() else open.requests?.takeIf { it.isReady }) ?: return false
 
@@ -77,7 +77,7 @@ internal class PeerConnections(
             // Stored before the call starts, because the call can fail at once.
             val opened = OpenStream()
             stream = opened
-            opened.requests = PeerGrpc.newStub(channel).withOnReadyThreshold(MAX_WAITING_BYTES).sendToRanges(opened)
+            opened.requests = PeerGrpc.newStub(channel).withOnReadyThreshold(MAX_WAITING_BYTES).deliver(opened)
                 as ClientCallStreamObserver<PeerMessage>
 
             return opened.requests.takeIf { stream === opened }

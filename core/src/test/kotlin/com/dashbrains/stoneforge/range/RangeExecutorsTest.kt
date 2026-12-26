@@ -1,5 +1,7 @@
 package com.dashbrains.stoneforge.range
 
+import com.dashbrains.stoneforge.Bytes
+import com.dashbrains.stoneforge.storage.KeyRange
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -10,9 +12,10 @@ import kotlin.test.assertEquals
 
 class RangeExecutorsTest {
 
+    private val ranges = KeyRange.cutAt(listOf(Bytes.ofUtf8("b")))
     private val executors = RangeExecutors("n1")
-    private val first = executors.forRange(1)
-    private val second = executors.forRange(2)
+    private val first = executors.forRange(ranges[0])
+    private val second = executors.forRange(ranges[1])
 
     @AfterTest
     fun close() {

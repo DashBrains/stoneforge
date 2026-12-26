@@ -19,6 +19,7 @@ import com.dashbrains.stoneforge.client.proto.KeyValue
 import com.dashbrains.stoneforge.client.proto.OutcomeUnknown
 import com.dashbrains.stoneforge.client.proto.ScanRequest
 import com.dashbrains.stoneforge.client.proto.ScanResponse
+import com.dashbrains.stoneforge.client.proto.SplitRequest
 import com.dashbrains.stoneforge.client.proto.Unavailable
 import com.dashbrains.stoneforge.client.proto.WriteRequest
 import com.dashbrains.stoneforge.client.proto.WriteResponse
@@ -130,6 +131,16 @@ object StoreProtocol {
 
     fun result(response: WriteResponse): WriteResult =
         if (response.hasFailedCondition()) WriteResult.ConditionFailed(response.failedCondition.toBytes()) else WriteResult.Applied
+
+    fun splitRequest(key: Bytes): SplitRequest {
+        require(key != Bytes.EMPTY) { "a split needs a key that is not empty, because the first range starts there" }
+        // The log keeps the key like that of a write, so the same limit applies.
+        Write(listOf(Mutation.Delete(key)))
+
+        return SplitRequest.newBuilder().setKey(key.toByteString()).build()
+    }
+
+    fun splitKey(request: SplitRequest): Bytes = request.key.toBytes()
 
     fun failure(exception: StoreException): Failure {
         val failure = Failure.newBuilder()
