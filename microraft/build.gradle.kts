@@ -40,7 +40,7 @@ tasks.test {
 }
 
 tasks.jar {
-    from("LICENSE", "NOTICE") {
-        into("META-INF")
+    into("META-INF") {
+        from("LICENSE", "NOTICE")
     }
 }
