@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/DashBrains/stoneforge/actions/workflows/ci.yml/badge.svg)](https://github.com/DashBrains/stoneforge/actions/workflows/ci.yml)
 
-Stoneforge is a distributed RocksDB. It keeps an ordered key-value store on three nodes and replicates every write with Raft. It aims to run as a server or as a library inside a JVM application.
+Stoneforge is a distributed RocksDB. It keeps an ordered key-value store on three nodes and replicates every write with Raft. It runs as a server or as a library inside a JVM application.
 
 > [!WARNING]
 > Stoneforge is not ready for use. Three servers work together and survive killed processes. They have no authentication or encryption. Run them only on a network you trust. See [current limits](#current-limits).
@@ -15,7 +15,7 @@ Stoneforge is a distributed RocksDB. It keeps an ordered key-value store on thre
 - A node that crashes or loses power recovers from its own disk and catches up with the others.
 - The log stays short. A node that was offline too long to catch up from the log fetches the data from the leader.
 
-The tests run three replicas in one process, cut their power, drop their messages and split their network. Another test runs three server processes and kills or freezes them while clients use them. Both tests check that all answers to the clients fit one correct order of operations.
+The tests run three replicas in one process, cut their power, drop their messages and split their network. Another test runs three nodes in separate processes and stops, kills or freezes them while clients use them. It runs once with servers and once with applications that have a node inside. All these tests check that all answers to the clients fit one correct order of operations.
 
 ## The API
 
@@ -36,7 +36,7 @@ The interface also has `put` and `delete`, which call `write` with one item. SQL
 | Limit | Reason |
 | --- | --- |
 | Anyone who can reach a node can read and change all data. | Authentication and encryption have no design yet. |
-| The tests cover library mode less fully than server mode. | Step 4 of the [roadmap](docs/roadmap.md) adds those tests. |
+| A node inside an application answers only while it leads. | It does not pass calls on to the leader. The error names the leader if the node knows it. |
 | One write can hold up to 4 MiB. | Nodes send each other every write in one message. |
 | A node can stay behind if the store is large and writes never slow down. | A node has to fetch all data between two snapshots. See the [design](docs/design.md#limits). |
 | The member list is fixed when the cluster is created. | Replacing a node has no design yet. |
@@ -87,6 +87,27 @@ RemoteStore(servers).use { store ->
     store.put(Bytes.ofUtf8("key"), Bytes.ofUtf8("value")).join()
 }
 ```
+
+## Run a node inside an application
+
+Each of the three applications starts one node. Give every node the same members.
+
+```kotlin
+val members = mapOf(
+    "n1" to InetSocketAddress("127.0.0.1", 7201),
+    "n2" to InetSocketAddress("127.0.0.1", 7202),
+    "n3" to InetSocketAddress("127.0.0.1", 7203),
+)
+val node = StoneforgeNode.start(NodeOptions("n1", members, Path.of("data/n1")))
+
+node.put(Bytes.ofUtf8("key"), Bytes.ofUtf8("value")).whenComplete { result, failure ->
+    // While another node leads, failure is StoreException.NotLeader.
+}
+```
+
+The nodes choose a leader within a few seconds after two of them have started. Until then, calls fail with `NotLeader` or `Unavailable`. Such a call had no effect, so the application can repeat it.
+
+Close the node before the application ends. A node that is killed instead recovers on its next start. If `node.stopped` completes and you did not close the node, its storage failed. Close it and start a new one. Do not call `close` in a callback of the node, because the node cannot wait for its own thread.
 
 ## Build and test
 
