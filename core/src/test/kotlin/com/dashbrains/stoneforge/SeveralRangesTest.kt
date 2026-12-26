@@ -56,7 +56,7 @@ class SeveralRangesTest {
         val unblock = CountDownLatch(1)
 
         try {
-            block(second, keys[0], unblock)
+            second.keepBusy(keys[0], unblock)
             val stuck = List(50) { first.put(keys[0], Bytes.EMPTY) }
             repeat(20) { for (key in keys.drop(1)) first.put(key, Bytes.EMPTY).get(5, TimeUnit.SECONDS) }
 
@@ -71,10 +71,7 @@ class SeveralRangesTest {
     fun `a callback of any range cannot close the node`() {
         val node = StoneforgeNode.start(NodeOptions("n1", localAddresses(listOf("n1")), directory, splitKeys = splitKeys)).also { running["n1"] = it }
 
-        for (key in keys) {
-            val closed = eventually { node.put(key, Bytes.EMPTY).thenApply { node.close() }.handle { _, failure -> failure } }
-            assertIs<IllegalStateException>(closed.cause)
-        }
+        for (key in keys) assertIs<IllegalStateException>(node.closeInCallback(key))
 
         assertEquals(List(3) { Bytes.EMPTY }, node.getMany(keys).get(10, TimeUnit.SECONDS))
     }
@@ -113,21 +110,6 @@ class SeveralRangesTest {
         }
 
         StoneforgeNode.start(options).close()
-    }
-
-    /** Keeps the thread of the range of [key] busy until [unblock]. A callback runs on the calling thread instead if its call is done already. */
-    private fun block(node: StoneforgeNode, key: Bytes, unblock: CountDownLatch) {
-        val isBlocked = CountDownLatch(1)
-        val testThread = Thread.currentThread()
-
-        while (!isBlocked.await(10, TimeUnit.MILLISECONDS)) {
-            node.get(key).thenRun {
-                if (Thread.currentThread() === testThread) return@thenRun
-
-                isBlocked.countDown()
-                unblock.await(30, TimeUnit.SECONDS)
-            }
-        }
     }
 
     private fun start(id: String) {

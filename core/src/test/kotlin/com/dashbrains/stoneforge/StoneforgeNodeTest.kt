@@ -169,9 +169,7 @@ class StoneforgeNodeTest {
     fun `closing a node in a callback fails at once and leaves it running`() {
         val node = StoneforgeNode.start(NodeOptions("a", localAddresses(listOf("a")), directory.resolve("a"))).also { running["a"] = it }
 
-        val closed = eventually { it.put(Bytes.ofUtf8("key"), Bytes.EMPTY).thenApply { node.close() }.handle { _, failure -> failure } }
-
-        assertIs<IllegalStateException>(closed.cause)
+        assertIs<IllegalStateException>(node.closeInCallback(Bytes.ofUtf8("key")))
         assertEquals(Bytes.EMPTY, node.get(Bytes.ofUtf8("key")).get(10, TimeUnit.SECONDS))
     }
 
@@ -198,19 +196,9 @@ class StoneforgeNodeTest {
     @Test
     fun `a node that was too busy to close can close later and ends its calls`() {
         val node = StoneforgeNode.start(NodeOptions("a", localAddresses(listOf("a")), directory.resolve("a"))).also { running["a"] = it }
-        val isBlocked = CountDownLatch(1)
         val unblock = CountDownLatch(1)
         eventually { it.put(Bytes.ofUtf8("key"), Bytes.EMPTY) }
-        // A callback runs on this thread instead if the call is done before it is attached.
-        val testThread = Thread.currentThread()
-        while (!isBlocked.await(10, TimeUnit.MILLISECONDS)) {
-            node.get(Bytes.EMPTY).thenRun {
-                if (Thread.currentThread() === testThread) return@thenRun
-
-                isBlocked.countDown()
-                unblock.await(20, TimeUnit.SECONDS)
-            }
-        }
+        node.keepBusy(Bytes.EMPTY, unblock)
         val waiting = node.put(Bytes.ofUtf8("key"), Bytes.EMPTY)
 
         assertFailsWith<IllegalStateException> { node.close(timeoutSeconds = 1) }
