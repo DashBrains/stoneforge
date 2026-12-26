@@ -10,7 +10,7 @@ import java.util.Random
 /** Random reads and writes that compete for a few keys, so that a wrong order soon shows in an answer. */
 class RandomRequests(private val random: Random, private val valuePrefix: String = "v") {
 
-    private val keys = listOf("a", "b", "c").map(Bytes::ofUtf8)
+    val keys = listOf("a", "b", "c").map(Bytes::ofUtf8)
     private var valueCount = 0
 
     /** Reads every key that [next] uses. */

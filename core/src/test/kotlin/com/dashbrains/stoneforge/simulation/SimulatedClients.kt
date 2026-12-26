@@ -67,78 +67,104 @@ internal class SimulatedClients(private val cluster: SimulatedCluster, clientCou
 
     private fun issueNext() {
         loop.after(random.nextLong(MAX_THINK_TIME_MILLIS)) {
-            if (!stopping) attempt(requests.next(lastSeenValue()), Consistency.entries.random())
+            if (!stopping) attempt(nextCall(), Consistency.entries.random())
         }
     }
 
-    private fun attempt(request: Request, consistency: Consistency) {
-        val node = cluster.node(cluster.nodeIds.random()) ?: return retry(request, consistency)
-        val isStrong = request is Request.Apply || consistency == Consistency.STRONG || (consistency == Consistency.BEST_EFFORT && isBestEffortStrong)
+    /** Some reads ask for many keys at once. Each of them must be explained like a read of its own. */
+    private fun nextCall(): List<Request> {
+        val request = requests.next(lastSeenValue())
+        if (request !is Request.Get || random.nextBoolean()) return listOf(request)
 
-        if (isStrong) attemptStrong(node, request, consistency) else attemptWeak(node, request, consistency)
+        return List(2 + random.nextInt(3)) { Request.Get(requests.keys.random()) }
+    }
+
+    private fun attempt(requests: List<Request>, consistency: Consistency) {
+        val node = cluster.node(cluster.nodeIds.random())?.takeIf { it.started.isDone } ?: return retry(requests, consistency)
+        val isStrong = requests.first() is Request.Apply || consistency == Consistency.STRONG || (consistency == Consistency.BEST_EFFORT && isBestEffortStrong)
+
+        if (isStrong) attemptStrong(node, requests, consistency) else attemptWeak(node, requests, consistency)
+    }
+
+    /** Sends [requests] as one call, and gives [onEnd] the answer to each of them or the failure of the call. */
+    private fun SimulatedCluster.Node.execute(requests: List<Request>, consistency: Consistency, onEnd: (List<Any?>?, Throwable?) -> Unit) {
+        if (requests.size == 1) {
+            replica.execute(requests.single(), consistency).whenComplete { answer, failure -> onEnd(if (failure == null) listOf(answer) else null, failure) }
+        } else {
+            replica.getMany(requests.map { (it as Request.Get).key }, consistency).whenComplete(onEnd)
+        }
     }
 
     /** A read that accepts outdated data never waits for the cluster, and still shows data that some node held. */
-    private fun attemptWeak(node: SimulatedCluster.Node, request: Request, consistency: Consistency) {
-        val answer = node.replica.execute(request, consistency)
+    private fun attemptWeak(node: SimulatedCluster.Node, requests: List<Request>, consistency: Consistency) {
+        var answers: List<Any?>? = null
+        node.execute(requests, consistency) { values, _ -> answers = values }
 
         loop.after(if (consistency == Consistency.EVENTUAL) 0 else BEST_EFFORT_TIMEOUT_MILLIS) {
             if (node.isServing) {
-                check(answer.isDone && !answer.isCompletedExceptionally) { "$consistency read on ${node.id} got no answer: $answer" }
-                check(cluster.agreement.explains(request, answer.join())) { "$consistency read on ${node.id}: no node held ${answer.join()}" }
+                val received = checkNotNull(answers) { "$consistency read on ${node.id} got no answer" }
+                check(received.size == requests.size) { "$consistency read on ${node.id} got ${received.size} answers to $requests" }
+                for ((request, answer) in requests.zip(received)) {
+                    check(cluster.agreement.explains(request, answer)) { "$consistency read on ${node.id}: no node held $answer" }
+                }
                 weakReadCount++
             }
             issueNext()
         }
     }
 
-    private fun attemptStrong(node: SimulatedCluster.Node, request: Request, consistency: Consistency) {
-        val call = Call(request, start = stepCount++)
-        history += call
+    private fun attemptStrong(node: SimulatedCluster.Node, requests: List<Request>, consistency: Consistency) {
+        val calls = requests.map { Call(it, start = stepCount++) }
+        history += calls
         var settled = false
 
-        node.replica.execute(request, consistency).whenComplete { response, failure ->
-            if (settled) return@whenComplete
+        node.execute(requests, consistency) { answers, failure ->
+            if (settled) return@execute
             settled = true
 
-            if (failure == null) {
-                call.response = response
-                call.end = stepCount++
-                issueNext()
+            if (answers == null) {
+                afterFailure(calls, consistency, checkNotNull(failure))
             } else {
-                afterFailure(call, consistency, failure)
+                calls.zip(answers) { call, answer ->
+                    call.response = answer
+                    call.end = stepCount++
+                }
+                // A call without an answer would look like one that still runs, and the checker would skip it.
+                if (answers.size == calls.size) issueNext() else fail("got ${answers.size} answers to $requests")
             }
         }
 
         loop.after(CALL_TIMEOUT_MILLIS) {
             if (!settled) {
-                check(!node.isServing) { "${node.id} did not answer $request in time" }
+                check(!node.isServing) { "${node.id} did not answer $requests in time" }
                 settled = true
-                giveUp(call)
+                giveUp(calls)
             }
         }
     }
 
     private val SimulatedCluster.Node.isServing: Boolean get() = alive && replica.isRunning
 
-    private fun afterFailure(call: Call, consistency: Consistency, failure: Throwable) = when (failure) {
+    private fun afterFailure(calls: List<Call>, consistency: Consistency, failure: Throwable) = when (failure) {
         is StoreException.Unavailable -> {
-            history -= call
-            retry(call.request, consistency)
+            history -= calls.toSet()
+            retry(calls.map { it.request }, consistency)
         }
-        is StoreException.OutcomeUnknown -> giveUp(call)
-        // Thrown from the event loop, because a future would swallow it here.
-        else -> loop.after(0) { throw AssertionError("a call failed with something other than a StoreException", failure) }
+        is StoreException.OutcomeUnknown -> giveUp(calls)
+        else -> fail("a call failed with something other than a StoreException", failure)
     }
 
+    /** Throws from the event loop, because a future would swallow a failure in its callback. */
+    private fun fail(message: String, cause: Throwable? = null) = loop.after(0) { throw AssertionError(message, cause) }
+
     /** Leaves a write open in the history, because it may still take effect. A lost read has no effect. */
-    private fun giveUp(call: Call) {
-        if (call.request !is Request.Apply) history -= call
+    private fun giveUp(calls: List<Call>) {
+        history -= calls.filter { it.request !is Request.Apply }.toSet()
         issueNext()
     }
 
-    private fun retry(request: Request, consistency: Consistency) {
-        loop.after(RETRY_DELAY_MILLIS) { if (!stopping) attempt(request, consistency) }
+    private fun retry(requests: List<Request>, consistency: Consistency) {
+        loop.after(RETRY_DELAY_MILLIS) { if (!stopping) attempt(requests, consistency) }
     }
 
     private fun lastSeenValue(): Bytes? = history.lastOrNull { it.request is Request.Get && it.end != null }?.response as Bytes?

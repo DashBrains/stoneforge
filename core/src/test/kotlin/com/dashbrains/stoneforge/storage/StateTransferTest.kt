@@ -122,6 +122,8 @@ class StateTransferTest {
         val file = checkNotNull(transfer())
 
         assertFailsWith<IOException> { target.replaceWith(file.resolveSibling("missing.sst"), index = 7) }
+        assertFailsWith<IllegalStateException>("the data is half replaced") { target.get(Bytes.ofUtf8("a")) }
+        assertFailsWith<IllegalStateException>("the data is half replaced") { target.contents() }
         val copy = directory.resolve("copy")
         targetDatabase.sync()
         targetDatabase.copyAfterPowerLoss(directory.resolve("target"), copy)

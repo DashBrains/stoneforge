@@ -6,9 +6,12 @@ import java.util.concurrent.CompletableFuture
  * An ordered, replicated key-value store.
  *
  * Every node of the cluster accepts every call. Reads are [Consistency.STRONG] unless the caller
- * asks for less. Failed calls complete with a [StoreException]. Futures complete on the replica's
- * own thread, so hand off long or blocking work instead of running it in a callback. Cancelling a
- * future does not stop its call.
+ * asks for less. Failed calls complete with a [StoreException]. Cancelling a future does not stop
+ * its call.
+ *
+ * On a node inside this process, an [Consistency.EVENTUAL] read runs on the calling thread and can
+ * block it for a disk read. Its future is complete when the call returns. All other futures complete
+ * on the replica's own thread, so hand off long or blocking work instead of running it in a callback.
  */
 interface KeyValueStore {
 

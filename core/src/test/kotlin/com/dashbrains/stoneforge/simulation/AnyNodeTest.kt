@@ -94,6 +94,24 @@ class AnyNodeTest {
         for (read in reads) assertIs<StoreException.Unavailable>(failureOf(read))
     }
 
+    /** The leader named an entry for the first read before it logged the write. That entry is too old for the second read. */
+    @Test
+    fun `a read does not use an answer that was already on its way`() = withCluster { cluster ->
+        cluster.await(cluster.awaitLeader().replica.put(key, old))
+        val leader = cluster.awaitLeader()
+        val follower = cluster.runningNodes.first { it != leader }
+        cluster.loop.runFor(2_000)
+        cluster.extraDelayMillis = { from, to -> if (from == leader.id && to == follower.id) 500 else 0 }
+
+        val early = follower.replica.get(key)
+        cluster.loop.runFor(100)
+        cluster.await(leader.replica.put(key, new))
+        val late = follower.replica.get(key)
+
+        assertEquals(false, early.isDone, "the first read ended before the second began")
+        assertEquals(new, cluster.await(late))
+    }
+
     private fun failureOf(call: CompletableFuture<*>): Throwable? = call.handle { _, failure -> failure }.getNow(null)
 
     private fun withCluster(nodeCount: Int = 3, test: (SimulatedCluster) -> Unit) = SimulatedCluster(seed = 1, directory, nodeCount).use(test)

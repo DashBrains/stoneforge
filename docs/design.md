@@ -21,7 +21,7 @@ KeyValueStore (get, scan, write)
 
 `Replica` starts no threads and reads no clock. Its host supplies the executor, transport, clock and randomness. The tests use this to run a whole cluster on one thread with simulated time.
 
-`StoneforgeNode` is the host for real use. It opens the database, gives the replica one thread and the system clock, and connects it to the other nodes. The server process runs one `StoneforgeNode` and offers it to clients. An application can also run one inside its own process.
+`StoneforgeNode` is the host for real use. It opens the database, gives the replica one thread and the system clock, and connects it to the other nodes. Raft, all writes and all strong and best-effort reads run on that thread. An eventual read runs on the thread of its caller. The server process runs one `StoneforgeNode` and offers it to clients. An application can also run one inside its own process.
 
 Every node accepts every call. `CallRouter` passes on what only the leader can do.
 
@@ -54,6 +54,10 @@ The node that the caller asked answers from its own data. The caller chooses how
 - `BEST_EFFORT` tries the same for one second. If the node knows no leader, or the leader does not confirm in time, the node reads what it has. The answer does not say so.
 - `EVENTUAL` reads what the node has and sends no message. etcd names this level serializable, and [Consul names it stale](https://developer.hashicorp.com/consul/api-docs/features/consistency).
 
+All strong and best-effort reads that wait on a node share one question to the leader. A read uses only an answer to a question that the node asked after the read started, because an earlier answer can miss a write acknowledged in between. The node asks the next question when the last one is answered and more reads wait. It asks again if no answer comes within a second, if another node leads, or after a refusal. One lost message can therefore delay every read that waits at that moment by up to a second, and best-effort reads among them can fall back to older data.
+
+Reads do not pass through Raft's log or its state machine. They go straight to RocksDB, which serves many threads at once. A node refuses reads with `Unavailable` until its start has finished, once it begins to stop, and after it failed to apply an entry. A read that RocksDB cannot serve also fails with `Unavailable`. Closing the database waits for the reads that still run.
+
 A node holds only data that a majority has on disk, so even an outdated answer never shows a write that the cluster can still lose. Two `EVENTUAL` reads on two nodes can go back in time.
 
 Every read that a later write depends on must be `STRONG`, such as a read in a transaction of a database on top of Stoneforge. The conditions of a write need no such care. Every node checks them when it applies the write.
@@ -83,7 +87,7 @@ A node that was offline for too long may need log entries that the leader has de
 1. The leader offers its snapshot. The node holds the offer back and asks the leader for data.
 2. The leader pins its current data with a RocksDB snapshot. It sends that data in key order, about 1 MiB at a time. The node asks for each part. It asks again if no answer arrives.
 3. The node writes the parts to a file in RocksDB's own format, syncs it and records durably that it has to install it.
-4. The node deletes its old data, loads the file and moves its applied index forward. If it crashes during this step, it repeats the step when it restarts.
+4. The node deletes its old data, loads the file and moves its applied index forward. No read runs during this step. If it crashes during this step, it repeats the step when it restarts, before it answers any read.
 
 The leader's data is usually newer than the snapshot it offered. The node then skips the log entries that the data already holds.
 
@@ -135,7 +139,7 @@ The server ends an answer early at about 1 MiB. The client then sends the remain
 
 `ClusterSimulationTest` runs three or five replicas on real RocksDB files with simulated time and network. Each seed produces one repeatable run. Clients read and write a few keys on random nodes while nodes lose power and the network splits, and drops, repeats or delays messages. To simulate power loss, the test copies the database files without unsynced bytes.
 
-The test checks that the recorded writes and strong reads are linearizable. One order of operations must explain every answer. Best-effort reads must pass the same check once the faults are over. Before that, they and eventual reads must be answered in time and show data that some node held. The test also checks that replicas hold the same data whenever they reach the same log entry.
+The test checks that the recorded writes and strong reads are linearizable. One order of operations must explain every answer. A read of several keys counts as one read for each key, because its values can come from different moments. Best-effort reads must pass the same check once the faults are over. Before that, they and eventual reads must be answered in time and show data that some node held. The test also checks that replicas hold the same data whenever they reach the same log entry.
 
 The simulated cluster takes a snapshot every 20 entries and sends one key per message. Nodes therefore fetch data often. Other writes land while they do.
 
@@ -147,4 +151,6 @@ Only `EmbeddedClusterTest` calls a leader directly after it was frozen. The clie
 
 The simulation does not reliably catch every storage bug. It never cuts the power between two syncs of one Raft task. Separate tests cover an unsynced vote, an entry applied twice, a sync that never reaches the disk and a power loss while received data is installed.
 
-It also rarely reaches the moment when a replaced leader still believes that it leads. `AnyNodeTest` creates that moment and checks that neither the old leader nor its last follower answers a strong read.
+It also rarely reaches the moment when a replaced leader still believes that it leads. `AnyNodeTest` creates that moment and checks that neither the old leader nor its last follower answers a strong read. The same test covers a read that starts while an older answer from the leader is on its way, which 20 seeds of the simulation did not catch.
+
+The simulation runs on one thread. `ConcurrentReadsTest` therefore uses real threads to read while entries are applied, while all data is replaced and while the database closes.

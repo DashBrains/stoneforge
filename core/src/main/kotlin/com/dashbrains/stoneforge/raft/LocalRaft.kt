@@ -34,24 +34,11 @@ internal class LocalRaft(private val node: RaftNode) {
         return result
     }
 
-    /** Works only if a majority confirms that this node still leads. */
-    fun <T> readAsLeader(operation: ReadOperation): CompletableFuture<Ordered<T>> =
-        node.query(operation, QueryPolicy.LINEARIZABLE, Optional.empty(), Optional.empty())
+    /** Works only if a majority confirms that this node still leads. A node that has applied the log up to the returned index is current. */
+    fun confirmLead(): CompletableFuture<Ordered<Any?>> =
+        node.query(AppliedIndexQuery, QueryPolicy.LINEARIZABLE, Optional.empty(), Optional.empty())
 
-    /**
-     * Reads once this node has applied the log up to [index], and fails if that takes longer than [wait].
-     * MicroRaft keeps the answer in memory until [wait] is over, even if it came long before, so keep that short.
-     */
-    fun <T> readOnceApplied(operation: ReadOperation, index: Long, wait: Duration): CompletableFuture<Ordered<T>> =
-        node.query(operation, QueryPolicy.EVENTUAL_CONSISTENCY, Optional.of(index), Optional.of(wait))
-
-    fun <T> readOwnData(operation: ReadOperation): CompletableFuture<T> {
-        val result = CompletableFuture<T>()
-
-        node.query<T>(operation, QueryPolicy.EVENTUAL_CONSISTENCY, Optional.empty(), Optional.empty()).whenComplete { ordered, cause ->
-            if (cause == null) result.complete(ordered.result) else result.completeExceptionally(StoreException.Unavailable(cause))
-        }
-
-        return result
-    }
+    /** Completes once this node has applied the log up to [index], and fails if that takes longer than [wait]. */
+    fun awaitApplied(index: Long, wait: Duration): CompletableFuture<Ordered<Any?>> =
+        node.query(AppliedIndexQuery, QueryPolicy.EVENTUAL_CONSISTENCY, Optional.of(index), Optional.of(wait))
 }

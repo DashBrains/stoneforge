@@ -35,7 +35,7 @@ class ReplicatedStateMachineTest {
             val machine = stateMachine(database)
             machine.runOperation(1, put("old"))
 
-            assertEquals(Bytes.ofUtf8("new"), machine.runOperation(1, ReadOperation.Get(key)))
+            assertEquals(Bytes.ofUtf8("new"), AppliedState(database).get(key))
         }
     }
 
@@ -48,7 +48,7 @@ class ReplicatedStateMachineTest {
 
             assertFailsWith<RocksDBException> { machine.runOperation(1, put("value")) }
             assertFailsWith<IllegalStateException> { machine.runOperation(2, put("value")) }
-            assertFailsWith<IllegalStateException> { machine.runOperation(2, ReadOperation.Get(key)) }
+            assertFailsWith<IllegalStateException> { machine.runOperation(2, AppliedIndexQuery) }
             assertFailsWith<IllegalStateException> { machine.takeSnapshot(2) { } }
             assertFailsWith<IllegalStateException> { machine.installSnapshot(5, listOf(SnapshotContent.ReceivedData(7, fileName = null))) }
 
@@ -67,9 +67,9 @@ class ReplicatedStateMachineTest {
             machine.runOperation(6, put("from entry 6"))
             machine.runOperation(7, put("from entry 7"))
 
-            assertEquals(Bytes.ofUtf8("from entry 7"), machine.runOperation(7, ReadOperation.Get(key)))
+            assertEquals(Bytes.ofUtf8("from entry 7"), AppliedState(database).get(key))
             machine.runOperation(8, put("from entry 8"))
-            assertEquals(Bytes.ofUtf8("from entry 8"), machine.runOperation(8, ReadOperation.Get(key)))
+            assertEquals(Bytes.ofUtf8("from entry 8"), AppliedState(database).get(key))
             assertEquals(emptyList(), database.receivedDirectory.listDirectoryEntries())
         }
     }
@@ -89,7 +89,7 @@ class ReplicatedStateMachineTest {
             val machine = stateMachine(database)
             machine.installSnapshot(5, received)
 
-            assertEquals(Bytes.ofUtf8("from entry 7"), machine.runOperation(7, ReadOperation.Get(key)))
+            assertEquals(Bytes.ofUtf8("from entry 7"), AppliedState(database).get(key))
         }
     }
 
@@ -102,7 +102,7 @@ class ReplicatedStateMachineTest {
 
             stateMachine(database).installSnapshot(5, listOf(received))
 
-            assertEquals(Bytes.ofUtf8("new"), stateMachine(database).runOperation(8, ReadOperation.Get(key)))
+            assertEquals(Bytes.ofUtf8("new"), AppliedState(database).get(key))
         }
     }
 

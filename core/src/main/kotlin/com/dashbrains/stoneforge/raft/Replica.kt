@@ -106,7 +106,7 @@ internal class Replica private constructor(
         }
         .build()
 
-    private val router = CallRouter(config.nodeId, LocalRaft(node), runtime.executor, runtime.random, runtime.transport::send)
+    private val router = CallRouter(config.nodeId, LocalRaft(node), OwnData(state, ::isServing), runtime.executor, runtime.random, runtime.transport::send)
 
     private val dataSender = DataSender(state, config.maxDataPartBytes, ::send, ::runAfterSeconds)
 
@@ -124,11 +124,21 @@ internal class Replica private constructor(
     @Volatile
     private var isStopping = false
 
+    /**
+     * Whether the start has finished. Before that, a crash may have left the data half replaced.
+     * MicroRaft starts its components first and installs the received data after that.
+     */
+    @Volatile
+    private var hasStarted = false
+
+    /** Whether this node's data may be used. */
+    private val isServing: Boolean get() = hasStarted && !isStopping && isRunning
+
     val appliedIndex: Long get() = state.appliedIndex
 
     val isRunning: Boolean get() = !RaftNodeStatus.isTerminal(node.status)
 
-    fun start(): CompletableFuture<Unit> = node.start().thenApply { }
+    fun start(): CompletableFuture<Unit> = node.start().thenApply { hasStarted = true }
 
     /** Stops taking part in the cluster. The caller still owns the database and closes it afterwards. */
     fun stop(): CompletableFuture<Unit> = termination
@@ -171,12 +181,9 @@ internal class Replica private constructor(
     private fun runAfterSeconds(seconds: Long, task: () -> Unit) =
         runtime.executor.schedule({ ifActive(task) }, seconds, TimeUnit.SECONDS)
 
-    /**
-     * Before the start finishes, a crash may have left the data half replaced. Once the replica has
-     * stopped, its host may have closed the database.
-     */
+    /** Once the replica has stopped, its host may have closed the database. */
     private fun ifActive(task: () -> Unit) {
-        if (isStopping || !isRunning || node.status == RaftNodeStatus.INITIAL) return
+        if (!isServing) return
 
         try {
             task()
@@ -186,17 +193,17 @@ internal class Replica private constructor(
     }
 
     override fun get(key: Bytes, consistency: Consistency): CompletableFuture<Bytes?> =
-        traced("get", consistency) { router.read(ReadOperation.Get(key), consistency) }
+        traced("get", consistency) { router.read(consistency) { it.get(key) } }
 
     override fun getMany(keys: List<Bytes>, consistency: Consistency): CompletableFuture<List<Bytes?>> {
         require(keys.isNotEmpty()) { "a read needs at least one key" }
         val owned = keys.toList()
 
-        return traced("getMany", consistency) { router.read(ReadOperation.GetMany(owned), consistency) }
+        return traced("getMany", consistency) { router.read(consistency) { it.getMany(owned) } }
     }
 
     override fun scan(scan: Scan, consistency: Consistency): CompletableFuture<ScanPage> =
-        traced("scan", consistency) { router.read(ReadOperation.ReadPage(scan), consistency) }
+        traced("scan", consistency) { router.read(consistency) { it.scan(scan) } }
 
     override fun write(write: Write): CompletableFuture<WriteResult> {
         // The log keeps this write after the call returns, so it must not share the caller's lists.

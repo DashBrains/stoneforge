@@ -11,7 +11,7 @@ import java.util.function.Consumer
 private val logger = LoggerFactory.getLogger(ReplicatedStateMachine::class.java)
 
 /**
- * Applies committed log entries to [state] and answers reads from it.
+ * Applies committed log entries to [state]. Reads of user data do not pass through here.
  *
  * MicroRaft logs an exception from [runOperation] and moves on to the next entry, which would
  * leave this replica missing a write that the others have. After a failed apply this class
@@ -30,10 +30,7 @@ internal class ReplicatedStateMachine(
 
         return when (operation) {
             is LogOperation -> applyOnce(commitIndex, operation)
-            is ReadOperation.Get -> state.get(operation.key)
-            is ReadOperation.GetMany -> state.getMany(operation.keys)
-            is ReadOperation.ReadPage -> state.scan(operation.scan)
-            ReadOperation.Nothing -> null
+            AppliedIndexQuery -> null
             else -> error("unknown operation ${operation.javaClass.name}")
         }
     }
