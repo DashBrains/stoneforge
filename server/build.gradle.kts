@@ -10,7 +10,6 @@ dependencies {
     implementation(project(":core"))
     implementation(libs.slf4j.api)
     runtimeOnly(libs.logback)
-    runtimeOnly(libs.logstash.encoder)
 
     testImplementation(kotlin("test"))
     testImplementation(libs.junit.api)

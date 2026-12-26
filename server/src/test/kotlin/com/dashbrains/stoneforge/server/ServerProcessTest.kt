@@ -32,6 +32,7 @@ class ServerProcessTest {
         val server = launch("a")
         val readyLine = server.awaitLine("server ready")
         assertContains(readyLine, "\"nodeId\":\"a\"")
+        assertContains(readyLine, "\"formattedMessage\":\"server ready, dataDir=")
 
         server.process.destroy()
 
