@@ -11,6 +11,7 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 
 class PeerConnectionsTest {
 
@@ -90,7 +91,8 @@ class PeerConnectionsTest {
         val arrived = List(10) { sendAndWait(5_000) }
 
         assertEquals(10, arrived.filterNotNull().size)
-        assertEquals(11, waiting.size)
+        // The connection can need more than one message until the first arrives.
+        assertTrue(waiting.size >= 11, "only ${waiting.size} messages were unhandled")
     }
 
     @Test
@@ -172,8 +174,9 @@ class PeerConnectionsTest {
         server = NettyServerBuilder.forAddress(addresses.getValue("n2"))
             .addService(
                 PeerService(nodeId, members = setOf("n1", nodeId), splitKeysHash, maxUnhandledBytes) { sender, rangeId, message, onHandled ->
-                    received += Received(sender, rangeId, message)
+                    // First, so that a message which the test has seen already counts as unhandled.
                     if (isBusy) waiting += onHandled else onHandled()
+                    received += Received(sender, rangeId, message)
                 },
             )
             .build()
