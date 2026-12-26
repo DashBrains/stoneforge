@@ -13,6 +13,7 @@ import java.time.Duration
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -54,9 +55,29 @@ class LoadTest {
     }
 
     @Test
+    fun `shows calls that end after the measurement`() {
+        val slow = load(MemoryStore(delayMillis = 900)).run(Workload.WRITE, clients = 2)
+        val failing = load(MemoryStore(delayMillis = 900, isFailing = true)).run(Workload.WRITE, clients = 2)
+
+        assertEquals(0.0, slow.callsPerSecond)
+        assertTrue(slow.latencyMillis(1.0) >= 900)
+        assertEquals(2, failing.failed)
+    }
+
+    @Test
+    fun `fills large values in writes that a store accepts`() {
+        val store = MemoryStore()
+
+        Load(listOf(store), data.copy(keyCount = 1_000, valueBytes = 8 * 1024), Duration.ZERO, Duration.ZERO).fill()
+
+        assertEquals(1_000, store.values.size)
+        assertTrue(store.largestWrite.get() <= 1024 * 1024, "${store.largestWrite} bytes")
+    }
+
+    @Test
     fun `takes latencies from the sorted calls`() {
         val samples = List(2) { client ->
-            Samples().apply { for (millis in 1L..5_000L) add(TimeUnit.MILLISECONDS.toNanos(if (client == 0) millis else 10_001 - millis), true) }
+            Samples().apply { for (millis in 1L..5_000L) add(TimeUnit.MILLISECONDS.toNanos(if (client == 0) millis else 10_001 - millis), succeeded = true, isInTime = true) }
         }
         val result = LoadResult(samples, Duration.ofSeconds(10))
 
@@ -75,6 +96,7 @@ class LoadTest {
 
     private class MemoryStore(private val delayMillis: Long = 0, private val isFailing: Boolean = false) : KeyValueStore {
         val values = ConcurrentHashMap<Bytes, Bytes>()
+        val largestWrite = AtomicInteger()
         val consistencies: MutableSet<Consistency> = ConcurrentHashMap.newKeySet()
 
         override fun get(key: Bytes, consistency: Consistency): CompletableFuture<Bytes?> {
@@ -87,6 +109,7 @@ class LoadTest {
         override fun scan(scan: Scan, consistency: Consistency): CompletableFuture<ScanPage> = answer { ScanPage(emptyList(), null) }
 
         override fun write(write: Write): CompletableFuture<WriteResult> = answer {
+            largestWrite.accumulateAndGet(write.mutations.sumOf { (it as Mutation.Put).value.size }, ::maxOf)
             for (mutation in write.mutations) values[mutation.key] = (mutation as Mutation.Put).value
             WriteResult.Applied
         }

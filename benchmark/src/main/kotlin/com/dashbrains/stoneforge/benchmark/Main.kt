@@ -1,6 +1,7 @@
 package com.dashbrains.stoneforge.benchmark
 
 import com.dashbrains.stoneforge.client.RemoteStore
+import java.util.Locale
 import kotlin.system.exitProcess
 
 /** Measures a running cluster and prints one table row for each workload and number of clients. */
@@ -33,7 +34,7 @@ private fun run(options: BenchmarkOptions, stores: List<RemoteStore>) {
 }
 
 private fun row(workload: Workload, clients: Int, result: LoadResult): String {
-    val latencies = listOf(0.5, 0.99, 0.999, 1.0).joinToString(" | ") { "%.2f".format(result.latencyMillis(it)) }
+    val latencies = listOf(0.5, 0.99, 0.999, 1.0).joinToString(" | ") { "%.2f".format(Locale.ROOT, result.latencyMillis(it)) }
 
-    return "| ${workload.label} | $clients | ${"%,.0f".format(result.callsPerSecond)} | $latencies | ${result.failed} |"
+    return "| ${workload.label} | $clients | ${"%,.0f".format(Locale.ROOT, result.callsPerSecond)} | $latencies | ${result.failed} |"
 }

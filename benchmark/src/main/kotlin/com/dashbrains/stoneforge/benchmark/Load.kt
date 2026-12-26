@@ -10,6 +10,9 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Future
 
 private const val FILL_BATCH = 1_000
+
+/** Well below the largest write that a store accepts. */
+private const val FILL_BATCH_BYTES = 1024 * 1024
 private const val FILL_CLIENTS = 4
 
 /**
@@ -25,7 +28,8 @@ internal class Load(
 
     /** Writes every key once, so that reads find something. */
     fun fill() {
-        val batches = (0 until data.keyCount).chunked(FILL_BATCH)
+        val batchSize = (FILL_BATCH_BYTES / data.valueBytes).coerceIn(1, FILL_BATCH)
+        val batches = (0 until data.keyCount).chunked(batchSize)
 
         onClients(FILL_CLIENTS) { client ->
             val random = SplittableRandom(client.toLong())
@@ -44,7 +48,10 @@ internal class Load(
         return LoadResult(samples, duration)
     }
 
-    /** Counts the calls that end between [from] and [until]. */
+    /**
+     * Only calls that end between [from] and [until] count for the speed. The call that still runs at
+     * [until] counts for the latencies and failures. A store that stops answering would hide otherwise.
+     */
     private fun measure(workload: Workload, store: KeyValueStore, random: SplittableRandom, from: Long, until: Long): Samples {
         val samples = Samples()
 
@@ -59,8 +66,8 @@ internal class Load(
             }
             val end = System.nanoTime()
 
+            if (end - from >= 0) samples.add(end - start, succeeded, isInTime = end - until < 0)
             if (end - until >= 0) return samples
-            if (end - from >= 0) samples.add(end - start, succeeded)
         }
     }
 
