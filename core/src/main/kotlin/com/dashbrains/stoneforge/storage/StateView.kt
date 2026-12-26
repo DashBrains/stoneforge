@@ -5,22 +5,23 @@ import com.dashbrains.stoneforge.Entry
 import com.dashbrains.stoneforge.entrySize
 import org.rocksdb.ReadOptions
 
-/** The user data as it was after the entry at [appliedIndex]. Later writes do not change it. */
-internal class StateView(private val database: NodeDatabase, val appliedIndex: Long) : AutoCloseable {
+/** The user data of [range] as it was after the entry at [appliedIndex]. Later writes do not change it. */
+internal class StateView(private val database: NodeDatabase, private val range: KeyRange, val appliedIndex: Long) : AutoCloseable {
 
     private val snapshot = database.openSnapshot()
 
-    /** Reads entries from [start] on, at least one if there is any, and stops once they reach [maxBytes]. */
+    /** Reads the entries of the range from [start] on, at least one if there is any, and stops once they reach [maxBytes]. */
     fun read(start: Bytes, maxBytes: Int): StatePart {
         val entries = mutableListOf<Entry>()
         var size = 0L
 
         ReadOptions().setSnapshot(snapshot).use { options ->
             database.rocks.newIterator(database.userData, options).use { iterator ->
-                iterator.seek(start.toByteArray())
+                iterator.seek(maxOf(start, range.start).toByteArray())
 
                 while (iterator.isValid) {
                     val key = Bytes.of(iterator.key())
+                    if (key !in range) break
                     if (size >= maxBytes) return StatePart(entries, nextKey = key)
 
                     val value = Bytes.of(iterator.value())

@@ -21,8 +21,9 @@ import com.dashbrains.stoneforge.storage.StatePart
 /** Converts what replicas send each other to and from the messages on the network. */
 internal object PeerMessageCodec {
 
-    fun encode(from: String, to: String, message: ReplicaMessage): PeerMessage {
-        val encoded = PeerMessage.newBuilder().setFrom(from).setTo(to)
+    /** The caller still has to add the sender and the receiver. */
+    fun encode(rangeId: Int, message: ReplicaMessage): PeerMessage.Builder {
+        val encoded = PeerMessage.newBuilder().setRangeId(rangeId)
 
         when (message) {
             is ReplicaMessage.Raft -> encoded.setRaft(RaftMessageCodec.encode(message.message))
@@ -44,12 +45,12 @@ internal object PeerMessageCodec {
             )
         }
 
-        return encoded.build()
+        return encoded
     }
 
     /** Throws an [IllegalArgumentException] for a message this version does not know. */
     fun decode(message: PeerMessage): ReplicaMessage = when (message.contentCase) {
-        PeerMessage.ContentCase.RAFT -> ReplicaMessage.Raft(RaftMessageCodec.decode(message.from, message.raft))
+        PeerMessage.ContentCase.RAFT -> ReplicaMessage.Raft(RaftMessageCodec.decode(message.from, message.rangeId, message.raft))
         PeerMessage.ContentCase.DATA_REQUEST -> message.dataRequest.run { ReplicaMessage.DataRequest(transferId, start.toBytes()) }
         PeerMessage.ContentCase.DATA -> decode(message.data)
         PeerMessage.ContentCase.DATA_EXPIRED -> ReplicaMessage.DataExpired(message.dataExpired.transferId)

@@ -4,6 +4,7 @@ import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Condition
 import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Write
+import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.copyAfterPowerLoss
 import io.microraft.model.impl.DefaultRaftModelFactory
@@ -11,12 +12,12 @@ import io.microraft.model.log.LogEntry
 import io.microraft.model.log.SnapshotChunk
 import io.microraft.persistence.RestoredRaftState
 import org.junit.jupiter.api.io.TempDir
+import java.io.IOException
 import java.nio.file.Path
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertNull
 
 class RocksRaftStoreTest {
 
@@ -28,25 +29,54 @@ class RocksRaftStoreTest {
     private val key = Bytes.ofUtf8("key")
     private val value = Bytes.ofUtf8("value")
     private val database by lazy { NodeDatabase.open(directory.resolve("original")) }
-    private val store by lazy { RocksRaftStore(database) }
+    private val store by lazy { store(database) }
 
     @AfterTest
     fun close() = database.close()
 
     @Test
-    fun `has nothing to restore before the first start finishes`() {
-        assertNull(store.restore())
+    fun `knows only its members before the first start`() {
+        val restored = store.restore()
 
-        store.persistAndFlushLocalEndpoint(
-            models.createRaftEndpointPersistentStateBuilder().setLocalEndpoint(nodes[0]).setVoting(true).build(),
-        )
-        assertNull(store.restore())
+        assertEquals(nodes[0], restored.localEndpointPersistentState.localEndpoint)
+        assertEquals(nodes.toSet(), restored.initialGroupMembers.votingMembers.toSet())
+        assertEquals(0, restored.termPersistentState.term)
+        assertEquals(null, restored.snapshotEntry)
+        assertEquals(emptyList(), restored.logEntries)
+    }
+
+    @Test
+    fun `refuses to change the node or its members`() {
+        val other = models.createRaftEndpointPersistentStateBuilder().setLocalEndpoint(nodes[1]).setVoting(true).build()
+        val members = models.createRaftGroupMembersViewBuilder().setLogIndex(0).setMembers(nodes.take(2)).setVotingMembers(nodes.take(2)).build()
+
+        assertFailsWith<IOException> { store.persistAndFlushLocalEndpoint(other) }
+        assertFailsWith<IOException> { store.persistAndFlushInitialGroupMembers(members) }
+    }
+
+    /** All of them use the same indexes and terms. */
+    @Test
+    fun `ranges keep their logs, terms and snapshots apart`() {
+        val stores = listOf(1, 2, 256).map { store(database, it) }
+        for ((number, store) in stores.withIndex()) {
+            store.persistAndFlushTerm(models.createRaftTermPersistentStateBuilder().setTerm(number + 1).setVotedFor(nodes[number]).build())
+            store.persistLogEntries((1L..9L).map { entry(it, term = number + 1, LogOperation.NewTerm) })
+        }
+
+        stores[0].truncateLogEntriesFrom(5)
+        stores[1].persistSnapshotChunk(snapshotChunk(index = 6, term = 2))
+        stores[1].flush()
+        stores[1].truncateLogEntriesUntil(6)
+
+        val restored = afterPowerLoss { copy -> listOf(1, 2, 256).map { store(copy, it).restore() } }
+        assertEquals(listOf(1, 2, 3), restored.map { it.termPersistentState.term })
+        assertEquals(listOf(null, 6L, null), restored.map { it.snapshotEntry?.index })
+        assertEquals(listOf(1L..4L, 7L..9L, 1L..9L).map { it.toList() }, restored.map { state -> state.logEntries.map { it.index } })
+        assertEquals(listOf(setOf(1), setOf(2), setOf(3)), restored.map { state -> state.logEntries.map { it.term }.toSet() })
     }
 
     @Test
     fun `a term and vote survive a power loss as soon as the call returns`() {
-        persistIdentity()
-
         store.persistAndFlushTerm(models.createRaftTermPersistentStateBuilder().setTerm(4).setVotedFor(nodes[1]).build())
 
         val term = restoreAfterPowerLoss().termPersistentState
@@ -55,18 +85,7 @@ class RocksRaftStoreTest {
     }
 
     @Test
-    fun `identity and members survive a power loss as soon as the call returns`() {
-        persistIdentity()
-
-        val restored = restoreAfterPowerLoss()
-        assertEquals(nodes[0], restored.localEndpointPersistentState.localEndpoint)
-        assertEquals(nodes.toSet(), restored.initialGroupMembers.votingMembers.toSet())
-        assertEquals(0, restored.termPersistentState.term)
-    }
-
-    @Test
     fun `restores flushed entries exactly and drops unflushed ones`() {
-        persistIdentity()
         val operations = listOf(
             LogOperation.NewTerm,
             LogOperation.ApplyWrite(Write(listOf(Mutation.Put(key, value), Mutation.Delete(value)))),
@@ -86,7 +105,6 @@ class RocksRaftStoreTest {
 
     @Test
     fun `replaces entries that a new leader overwrites`() {
-        persistIdentity()
         store.persistLogEntries((1L..5L).map { entry(it, term = 1, LogOperation.NewTerm) })
 
         store.truncateLogEntriesFrom(3)
@@ -98,7 +116,6 @@ class RocksRaftStoreTest {
 
     @Test
     fun `refuses to restore a log with a gap`() {
-        persistIdentity()
         store.persistLogEntries(listOf(entry(1, term = 1, LogOperation.NewTerm), entry(3, term = 1, LogOperation.NewTerm)))
 
         assertFailsWith<IllegalStateException> { store.restore() }
@@ -106,7 +123,6 @@ class RocksRaftStoreTest {
 
     @Test
     fun `restores the newest snapshot and the entries after it`() {
-        persistIdentity()
         store.persistLogEntries((1L..9L).map { entry(it, term = 1, LogOperation.NewTerm) })
         takeSnapshot(index = 4, term = 1)
         takeSnapshot(index = 8, term = 1, truncateUntil = 6)
@@ -121,7 +137,6 @@ class RocksRaftStoreTest {
 
     @Test
     fun `keeps the older snapshot until the newer one is flushed`() {
-        persistIdentity()
         store.persistLogEntries((1L..4L).map { entry(it, term = 1, LogOperation.NewTerm) })
         takeSnapshot(index = 4, term = 1)
         store.flush()
@@ -133,12 +148,11 @@ class RocksRaftStoreTest {
 
     @Test
     fun `drops entries that a snapshot from a newer leader contradicts`() {
-        persistIdentity()
         store.persistLogEntries((1L..9L).map { entry(it, term = 1, LogOperation.NewTerm) })
         store.persistSnapshotChunk(snapshotChunk(index = 5, term = 3))
         store.flush()
 
-        assertEquals(emptyList(), checkNotNull(store.restore()).logEntries)
+        assertEquals(emptyList(), store.restore().logEntries)
 
         // The dropped entries must not come back once the log grows past them again.
         store.persistLogEntries(listOf(entry(6, term = 3, LogOperation.NewTerm)))
@@ -148,12 +162,11 @@ class RocksRaftStoreTest {
 
     @Test
     fun `continues after a snapshot that the log never reached`() {
-        persistIdentity()
         store.persistLogEntries((1L..4L).map { entry(it, term = 1, LogOperation.NewTerm) })
         store.persistSnapshotChunk(snapshotChunk(index = 8, term = 3))
         store.flush()
 
-        assertEquals(emptyList(), checkNotNull(store.restore()).logEntries)
+        assertEquals(emptyList(), store.restore().logEntries)
         store.persistLogEntries(listOf(entry(9, term = 3, LogOperation.NewTerm)))
         store.flush()
 
@@ -162,13 +175,12 @@ class RocksRaftStoreTest {
 
     @Test
     fun `restores where received data waits`() {
-        persistIdentity()
         val received = listOf(SnapshotContent.ReceivedData(9, "data.sst"), SnapshotContent.ReceivedData(12, fileName = null))
         received.forEachIndexed { position, content ->
             store.persistSnapshotChunk(snapshotChunk(index = 8L + position, term = 1, content))
             store.flush()
 
-            val chunks = checkNotNull(checkNotNull(store.restore()).snapshotEntry).operation as List<*>
+            val chunks = checkNotNull(store.restore().snapshotEntry).operation as List<*>
             assertEquals(content, (chunks.single() as SnapshotChunk).operation)
         }
     }
@@ -179,19 +191,17 @@ class RocksRaftStoreTest {
         store.truncateLogEntriesUntil(truncateUntil)
     }
 
-    private fun persistIdentity() {
-        store.persistAndFlushLocalEndpoint(
-            models.createRaftEndpointPersistentStateBuilder().setLocalEndpoint(nodes[0]).setVoting(true).build(),
-        )
-        store.persistAndFlushInitialGroupMembers(testMembers)
-    }
+    private fun restoreAfterPowerLoss(): RestoredRaftState = afterPowerLoss { store(it).restore() }
 
-    private fun restoreAfterPowerLoss(): RestoredRaftState {
+    private fun <T> afterPowerLoss(read: (NodeDatabase) -> T): T {
         val copy = directory.resolve("copy")
         database.copyAfterPowerLoss(directory.resolve("original"), copy)
 
-        return NodeDatabase.open(copy).use { checkNotNull(RocksRaftStore(it).restore()) }
+        return NodeDatabase.open(copy).use(read)
     }
+
+    private fun store(database: NodeDatabase, rangeId: Int = 1) =
+        RocksRaftStore(database, KeyRange(rangeId, Bytes.EMPTY, end = null), "n1", setOf("n1", "n2", "n3"))
 
     private fun entry(index: Long, term: Int, operation: LogOperation): LogEntry =
         models.createLogEntryBuilder().setIndex(index).setTerm(term).setOperation(operation).build()

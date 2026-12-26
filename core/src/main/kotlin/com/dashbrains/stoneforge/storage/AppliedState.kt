@@ -16,18 +16,21 @@ import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.name
 
-private const val MAX_ANSWER_BYTES = 1024 * 1024
-private val APPLIED_INDEX_KEY = "applied_index".encodeToByteArray()
+/** An answer with values ends with the one that brings it to this size. */
+internal const val MAX_ANSWER_BYTES = 1024 * 1024
 
 /**
- * The user data produced by applying the replicated log in order.
+ * The user data of one range, produced by applying the replicated log of that range in order. It
+ * never touches a key outside the range.
  *
  * The index of the last applied entry is written in the same batch as its changes. After a
  * crash the data and the index therefore agree, and replay can skip what is already there.
  *
  * One thread applies entries and replaces the data. Any thread may call [get], [getMany] and [scan].
  */
-internal class AppliedState(private val database: NodeDatabase) {
+internal class AppliedState(private val database: NodeDatabase, val range: KeyRange) {
+
+    private val appliedIndexKey = range.storageKey("applied_index".encodeToByteArray())
 
     /** Set by the first step of a replacement and cleared by the last. It changes only while no read runs. */
     private var isHalfReplaced = false
@@ -39,6 +42,7 @@ internal class AppliedState(private val database: NodeDatabase) {
 
     /** Applies the entry at [index]. The caller must skip entries up to [appliedIndex]. */
     fun apply(index: Long, write: Write): WriteResult {
+        write.mutations.forEach { requireOwn(it.key) }
         val failed = write.conditions.firstOrNull { !holds(it) }
 
         advanceTo(index) { batch ->
@@ -73,6 +77,9 @@ internal class AppliedState(private val database: NodeDatabase) {
 
     /** The iterator shows the data as it was when it opened, so the page is one consistent view. */
     private fun readPage(scan: Scan, maxBytes: Int): ScanPage {
+        requireOwn(scan.start)
+        val nextRange = range.end?.takeIf { scan.end == null || it < scan.end }
+        val end = nextRange ?: scan.end
         val entries = mutableListOf<Entry>()
         var size = 0L
 
@@ -82,7 +89,7 @@ internal class AppliedState(private val database: NodeDatabase) {
             while (iterator.isValid) {
                 val key = Bytes.of(iterator.key())
 
-                if (scan.end != null && key >= scan.end) return ScanPage(entries, nextKey = null)
+                if (end != null && key >= end) break
                 if (entries.size == scan.limit || size >= maxBytes) return ScanPage(entries, nextKey = key)
 
                 val value = Bytes.of(iterator.value())
@@ -95,20 +102,21 @@ internal class AppliedState(private val database: NodeDatabase) {
             iterator.status()
         }
 
-        return ScanPage(entries, nextKey = null)
+        return ScanPage(entries, nextKey = nextRange)
     }
 
-    /** Pins the current data so that it can be sent to another node while new writes are applied. */
-    fun openView(): StateView = StateView(database, appliedIndex)
+    /** Pins the current data of the range so that it can be sent to another node while new writes are applied. */
+    fun openView(): StateView = StateView(database, range, appliedIndex)
 
     /**
-     * Replaces all data with [file], or with nothing if that is `null`, and moves to [index].
+     * Replaces all data of the range with [file], or with nothing if that is `null`, and moves to
+     * [index]. Reads of other ranges continue meanwhile.
      *
      * A crash part way leaves a mixture behind, with the old index. The caller must have stored
      * durably that this has to run, and must run it again before it uses the data. If this fails,
-     * all reads fail until it has succeeded.
+     * all reads of the range fail until it has succeeded.
      */
-    fun replaceWith(file: Path?, index: Long) = database.exclusively {
+    fun replaceWith(file: Path?, index: Long) = database.exclusively(range) {
         replaceEntries(file)
 
         advanceTo(index) {}
@@ -117,7 +125,7 @@ internal class AppliedState(private val database: NodeDatabase) {
     }
 
     /** The part of [replaceWith] that a crash can interrupt or leave without its new index. */
-    fun replaceEntries(file: Path?) = database.exclusively {
+    fun replaceEntries(file: Path?) = database.exclusively(range) {
         isHalfReplaced = true
 
         deleteAll()
@@ -125,16 +133,27 @@ internal class AppliedState(private val database: NodeDatabase) {
     }
 
     private fun deleteAll() {
-        val lastKey = database.rocks.newIterator(database.userData).use { iterator ->
-            iterator.seekToLast()
-            if (iterator.isValid) iterator.key() else null.also { iterator.status() }
-        } ?: return
+        val start = range.start.toByteArray()
 
         WriteBatch().use { batch ->
-            batch.deleteRange(database.userData, ByteArray(0), lastKey)
-            batch.delete(database.userData, lastKey)
+            if (range.end != null) {
+                batch.deleteRange(database.userData, start, range.end.toByteArray())
+            } else {
+                val lastKey = lastKey() ?: return
+                batch.deleteRange(database.userData, start, lastKey)
+                batch.delete(database.userData, lastKey)
+            }
+
             database.write(batch)
         }
+    }
+
+    /** The last key of the store, or `null` if it lies before this range. */
+    private fun lastKey(): ByteArray? = database.rocks.newIterator(database.userData).use { iterator ->
+        iterator.seekToLast()
+        iterator.status()
+
+        if (iterator.isValid) iterator.key().takeIf { Bytes.of(it) in range } else null
     }
 
     /** Hands RocksDB a second link to [file], because it takes the file away and a crash may need it again. */
@@ -151,9 +170,15 @@ internal class AppliedState(private val database: NodeDatabase) {
 
     private fun holds(condition: Condition): Boolean = find(condition.key) == condition.expectedValue
 
-    private fun find(key: Bytes): Bytes? = database.rocks.get(database.userData, key.toByteArray())?.let(Bytes::of)
+    private fun find(key: Bytes): Bytes? {
+        requireOwn(key)
 
-    private fun <T> read(operation: () -> T): T = database.read {
+        return database.rocks.get(database.userData, key.toByteArray())?.let(Bytes::of)
+    }
+
+    private fun requireOwn(key: Bytes) = check(key in range) { "a key lies outside range ${range.id}" }
+
+    private fun <T> read(operation: () -> T): T = database.read(range) {
         check(!isHalfReplaced) { "the data is half replaced" }
         operation()
     }
@@ -163,7 +188,7 @@ internal class AppliedState(private val database: NodeDatabase) {
 
         WriteBatch().use { batch ->
             addChanges(batch)
-            batch.put(database.metadata, APPLIED_INDEX_KEY, ByteBuffer.allocate(Long.SIZE_BYTES).putLong(index).array())
+            batch.put(database.metadata, appliedIndexKey, ByteBuffer.allocate(Long.SIZE_BYTES).putLong(index).array())
             database.write(batch)
         }
 
@@ -176,5 +201,5 @@ internal class AppliedState(private val database: NodeDatabase) {
     }
 
     private fun readAppliedIndex(): Long =
-        database.rocks.get(database.metadata, APPLIED_INDEX_KEY)?.let { ByteBuffer.wrap(it).getLong() } ?: 0
+        database.rocks.get(database.metadata, appliedIndexKey)?.let { ByteBuffer.wrap(it).getLong() } ?: 0
 }

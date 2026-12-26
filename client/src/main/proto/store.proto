@@ -21,6 +21,7 @@ message Failure {
   oneof reason {
     Unavailable unavailable = 2;
     OutcomeUnknown outcome_unknown = 3;
+    CrossesRanges crosses_ranges = 4;
   }
 }
 
@@ -29,6 +30,12 @@ message Unavailable {}
 
 // The write may or may not take effect.
 message OutcomeUnknown {}
+
+// The write has keys in more than one range. It had no effect, and repeating it is useless.
+message CrossesRanges {
+  // A range starts here. The write has keys before it and others from it on.
+  bytes split_key = 1;
+}
 
 enum Consistency {
   // The read sees every write acknowledged before it started.
@@ -64,8 +71,9 @@ message ScanRequest {
 }
 
 message ScanResponse {
+  // Can be empty although more entries follow.
   repeated KeyValue entries = 1;
-  // Absent if no more entries follow.
+  // Where to continue. Absent if no more entries follow.
   optional bytes next_key = 2;
   optional Failure failure = 3;
 }

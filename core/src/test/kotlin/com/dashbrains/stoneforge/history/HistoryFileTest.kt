@@ -38,6 +38,7 @@ class HistoryFileTest {
             Request.ReadPage(Scan(a, b, limit = 1)) to ScanPage(emptyList(), nextKey = b),
             Request.Apply(write) to WriteResult.Applied,
             Request.Apply(write) to WriteResult.ConditionFailed(b),
+            Request.Apply(write) to CrossedRanges(b),
         )
 
         val history = HistoryFile(path)

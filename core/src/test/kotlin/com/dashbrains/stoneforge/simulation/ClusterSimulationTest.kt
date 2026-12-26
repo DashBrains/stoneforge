@@ -9,6 +9,7 @@ import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.history.Call
 import com.dashbrains.stoneforge.history.LinearizabilityChecker
 import com.dashbrains.stoneforge.storage.AppliedState
+import com.dashbrains.stoneforge.storage.KeyRange
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Files
 import java.nio.file.Path
@@ -32,7 +33,7 @@ class ClusterSimulationTest {
         // Each seed is a separate single-threaded simulation, so seeds can share the machine's cores.
         val runs = (firstSeed until firstSeed + seedCount).toList().parallelStream().map { seed ->
             try {
-                runWithFaults(seed).also { it.isLinearizable = LinearizabilityChecker.isLinearizable(it.history) }
+                runWithFaults(seed).also { it.isLinearizable = LinearizabilityChecker(it.splitKeys).isLinearizable(it.history) }
             } catch (failure: Throwable) {
                 throw AssertionError("seed $seed failed: ${failure.message}", failure)
             }
@@ -108,7 +109,7 @@ class ClusterSimulationTest {
             val mutations = mutableListOf<Mutation>(Mutation.Put(key, written))
 
             cluster.isolate(setOf(follower.id))
-            assertEquals(WriteResult.Applied, cluster.await(leader.replica.write(Write(mutations))))
+            assertEquals(WriteResult.Applied, cluster.await(leader.store.write(Write(mutations))))
             mutations[0] = Mutation.Put(key, Bytes.ofUtf8("changed later"))
             cluster.heal()
 
@@ -171,8 +172,9 @@ class ClusterSimulationTest {
     private class Run(
         val seed: Long,
         val nodeCount: Int,
+        val splitKeys: List<Bytes>,
         val history: List<Call>,
-        val finalIndexes: List<Long>,
+        val finalIndexes: List<List<Long>>,
         val finalStates: List<List<Entry>>,
         val crashCount: Int,
         val dataTransferCount: Int,
@@ -181,8 +183,22 @@ class ClusterSimulationTest {
         var isLinearizable = false
     }
 
-    /** Every fourth seed runs five nodes, where a minority of two can agree on writes that are later overwritten. */
-    private fun runWithFaults(seed: Long): Run = newCluster(seed, nodeCount = if (seed % 4 == 0L) 5 else 3).use { cluster ->
+    /**
+     * Every fourth seed runs five nodes, where a minority of two can agree on writes that are later
+     * overwritten. Every third seed has a single range. The others have a split key between the keys of
+     * the clients, and some also have a range that starts between the filler entries and an empty one.
+     */
+    private fun runWithFaults(seed: Long): Run {
+        val splitKeys = when (seed % 3) {
+            0L -> emptyList()
+            1L -> listOf("b")
+            else -> listOf("110", "b", "bb", "c")
+        }.map(Bytes::ofUtf8)
+
+        return newCluster(seed, nodeCount = if (seed % 4 == 0L) 5 else 3, splitKeys).use { cluster -> runWithFaults(seed, splitKeys, cluster) }
+    }
+
+    private fun runWithFaults(seed: Long, splitKeys: List<Bytes>, cluster: SimulatedCluster): Run {
         val clients = SimulatedClients(cluster, clientCount = 4)
         val faults = SimulatedFaults(cluster)
         cluster.messageFaultRate = 0.02
@@ -197,11 +213,12 @@ class ClusterSimulationTest {
         cluster.loop.runFor(10_000)
         clients.readEverything()
 
-        Run(
+        return Run(
             seed = seed,
+            splitKeys = splitKeys,
             nodeCount = cluster.nodeIds.size,
             history = clients.history.toList(),
-            finalIndexes = cluster.runningNodes.filter { it.replica.isRunning }.map { it.replica.appliedIndex },
+            finalIndexes = cluster.runningNodes.filter { it.isRunning }.map { it.appliedIndexes },
             finalStates = cluster.runningNodes.map(::contents),
             crashCount = faults.crashCount,
             dataTransferCount = cluster.dataTransferCount,
@@ -209,9 +226,10 @@ class ClusterSimulationTest {
         )
     }
 
+    /** Everything on the disk of the node, whichever range it belongs to. */
     private fun contents(node: SimulatedCluster.Node): List<Entry> =
-        AppliedState(node.database).scan(Scan(Bytes.EMPTY, end = null, limit = 1_000)).entries
+        AppliedState(node.database, KeyRange.ALL).scan(Scan(Bytes.EMPTY, end = null, limit = 1_000)).entries
 
-    private fun newCluster(seed: Long, nodeCount: Int = 3) =
-        SimulatedCluster(seed, Files.createTempDirectory(directory, "seed$seed-"), nodeCount)
+    private fun newCluster(seed: Long, nodeCount: Int = 3, splitKeys: List<Bytes> = emptyList()) =
+        SimulatedCluster(seed, Files.createTempDirectory(directory, "seed$seed-"), nodeCount, splitKeys)
 }

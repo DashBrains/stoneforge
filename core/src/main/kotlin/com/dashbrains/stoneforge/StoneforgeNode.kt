@@ -5,9 +5,13 @@ import com.dashbrains.stoneforge.network.PeerConnections
 import com.dashbrains.stoneforge.network.PeerService
 import com.dashbrains.stoneforge.raft.Replica
 import com.dashbrains.stoneforge.raft.ReplicaConfig
-import com.dashbrains.stoneforge.raft.ReplicaExecutor
 import com.dashbrains.stoneforge.raft.ReplicaRuntime
+import com.dashbrains.stoneforge.raft.ReplicaTransport
+import com.dashbrains.stoneforge.range.NodeReplicas
+import com.dashbrains.stoneforge.range.RangeExecutors
+import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
+import com.dashbrains.stoneforge.storage.NodeIdentity
 import io.grpc.Server
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder
 import io.microraft.RaftConfig
@@ -25,19 +29,25 @@ private val logger = LoggerFactory.getLogger(StoneforgeNode::class.java)
 
 private const val STOP_TIMEOUT_SECONDS = 30L
 
-/** The settings of one node. Every node of a cluster needs the same [members]. */
+/** The settings of one node. Every node of a cluster needs the same [members] and [splitKeys]. */
 data class NodeOptions(
     val nodeId: String,
     /** The address of every node, this one included. Only the nodes themselves connect to it. */
     val members: Map<String, InetSocketAddress>,
     val dataDirectory: Path,
-    /** How many log entries a node collects before it shortens its log. It also keeps that many in memory. */
+    /** How many log entries a range collects before it shortens its log. The node also keeps that many in memory. */
     val snapshotEntryCount: Int = 50_000,
     val openTelemetry: OpenTelemetry = OpenTelemetry.noop(),
+    /**
+     * Where a new range starts, in ascending order. Without any, one range holds all keys. The ranges
+     * cannot change once the cluster has been created. All keys of one write must lie in one range.
+     */
+    val splitKeys: List<Bytes> = emptyList(),
 ) {
     init {
         require(nodeId in members) { "node $nodeId is not one of the members ${members.keys}" }
         require(snapshotEntryCount > 0) { "a snapshot needs at least one entry, got $snapshotEntryCount" }
+        KeyRange.requireValid(splitKeys)
     }
 }
 
@@ -47,11 +57,11 @@ data class NodeOptions(
  */
 class StoneforgeNode private constructor(
     private val database: NodeDatabase,
-    private val executor: ReplicaExecutor,
+    private val executors: RangeExecutors,
     private val connections: PeerConnections,
-    private val replica: Replica,
+    private val replicas: NodeReplicas,
     private val server: Server,
-) : KeyValueStore by replica, AutoCloseable {
+) : KeyValueStore by replicas.store, AutoCloseable {
 
     private var isClosed = false
 
@@ -59,11 +69,11 @@ class StoneforgeNode private constructor(
      * Completes when the node no longer takes part in the cluster, because of [close] or because
      * its storage failed. Close a failed node and start a new one, which recovers from the disk.
      */
-    val stopped: CompletableFuture<Unit> get() = replica.stopped.copy()
+    val stopped: CompletableFuture<Unit> get() = replicas.stopped.copy()
 
     /**
      * Stops the node and waits until its data is safe to open again. A callback of a call or of
-     * [stopped] can run on the node's own thread, which cannot wait for itself. Close the node on
+     * [stopped] can run on a thread of the node, which cannot wait for itself. Close the node on
      * another thread. If this fails because the node is still busy, try again later.
      */
     override fun close() = close(STOP_TIMEOUT_SECONDS)
@@ -71,30 +81,38 @@ class StoneforgeNode private constructor(
     @Synchronized
     internal fun close(timeoutSeconds: Long) {
         if (isClosed) return
-        check(!executor.isCurrentThread) { "a callback cannot close the node it runs on, use another thread" }
+        check(!executors.isCurrentThread) { "a callback cannot close the node it runs on, use another thread" }
 
         server.shutdownNow().awaitTermination(timeoutSeconds, TimeUnit.SECONDS)
-        release(replica, executor, connections, database, timeoutSeconds)
+        release(replicas, executors, connections, database, timeoutSeconds)
         isClosed = true
     }
 
     companion object {
         /** Opens the node's data and joins the cluster. The other nodes may start later. */
         fun start(options: NodeOptions): StoneforgeNode {
+            val identity = NodeIdentity(options.nodeId, options.members.keys, options.splitKeys.toList())
+            val splitKeysHash = KeyRange.fingerprint(identity.splitKeys)
             val database = NodeDatabase.open(options.dataDirectory)
-            val executor = ReplicaExecutor(options.nodeId)
-            val connections = PeerConnections(options.nodeId, options.members)
-            var replica: Replica? = null
+            val executors = RangeExecutors(options.nodeId)
+            val connections = PeerConnections(options.nodeId, options.members, splitKeysHash)
+            var replicas: NodeReplicas? = null
 
             try {
-                replica = Replica.open(
-                    ReplicaConfig(options.nodeId, options.members.keys, raftConfig(options)),
-                    database,
-                    ReplicaRuntime(executor, connections, Clock.systemUTC(), SecureRandom(), options.openTelemetry),
-                )
-                replica.start().join()
+                val raft = raftConfig(options)
+                val random = SecureRandom()
+                replicas = NodeReplicas.open(identity, database) { range ->
+                    val transport = ReplicaTransport { target, message -> connections.send(target, range.id, message) }
 
-                val peerService = PeerService(options.nodeId, options.members.keys, replica::receive) { task -> executor.execute(task) }
+                    Replica.open(
+                        ReplicaConfig(options.nodeId, options.members.keys, range, raft),
+                        database,
+                        ReplicaRuntime(executors.forRange(range.id), transport, Clock.systemUTC(), random, options.openTelemetry),
+                    )
+                }
+                replicas.start().join()
+
+                val peerService = PeerService(options.nodeId, options.members.keys, splitKeysHash, receiver = replicas::receive)
                 val address = options.members.getValue(options.nodeId)
                 val server = NettyServerBuilder.forAddress(InetSocketAddress(address.hostString, address.port))
                     .addService(peerService)
@@ -104,10 +122,10 @@ class StoneforgeNode private constructor(
                     .start()
                 logger.info("node {} listens for other nodes on {}", options.nodeId, address)
 
-                return StoneforgeNode(database, executor, connections, replica, server)
+                return StoneforgeNode(database, executors, connections, replicas, server)
             } catch (failure: Throwable) {
                 try {
-                    release(replica, executor, connections, database, STOP_TIMEOUT_SECONDS)
+                    release(replicas, executors, connections, database, STOP_TIMEOUT_SECONDS)
                 } catch (cleanupFailure: Exception) {
                     failure.addSuppressed(cleanupFailure)
                 }
@@ -116,19 +134,19 @@ class StoneforgeNode private constructor(
         }
 
         private fun release(
-            replica: Replica?,
-            executor: ReplicaExecutor,
+            replicas: NodeReplicas?,
+            executors: RangeExecutors,
             connections: PeerConnections,
             database: NodeDatabase,
             timeoutSeconds: Long,
         ) {
             try {
-                replica?.stop()?.get(timeoutSeconds, TimeUnit.SECONDS)
+                replicas?.stop()?.get(timeoutSeconds, TimeUnit.SECONDS)
             } catch (busy: TimeoutException) {
-                // The executor has to stay, because the replica still needs it to stop and to fail the calls that wait.
+                // The executors have to stay, because the replicas still need them to stop and to fail the calls that wait.
                 throw IllegalStateException("the node is still busy after $timeoutSeconds seconds", busy)
             }
-            val isIdle = executor.shutdown(timeoutSeconds)
+            val isIdle = executors.shutdown(timeoutSeconds)
             connections.close()
 
             // Closing the database under a running task would crash the JVM.

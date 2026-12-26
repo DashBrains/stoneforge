@@ -7,10 +7,10 @@ import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.network.proto.PeerMessage
-import com.dashbrains.stoneforge.raft.GROUP_ID
 import com.dashbrains.stoneforge.raft.LogOperation
 import com.dashbrains.stoneforge.raft.NodeId
 import com.dashbrains.stoneforge.raft.ReplicaMessage
+import com.dashbrains.stoneforge.raft.raftGroupId
 import com.dashbrains.stoneforge.raft.snapshotOffer
 import com.dashbrains.stoneforge.raft.testMembers
 import com.dashbrains.stoneforge.storage.StatePart
@@ -33,19 +33,19 @@ class PeerMessageCodecTest {
     @Test
     fun `keeps every field of a Raft message`() {
         val messages = listOf<RaftMessage>(
-            models.createAppendEntriesSuccessResponseBuilder().setGroupId(GROUP_ID).setSender(sender).setTerm(3)
+            models.createAppendEntriesSuccessResponseBuilder().setGroupId(raftGroupId(1)).setSender(sender).setTerm(3)
                 .setLastLogIndex(5).setQuerySequenceNumber(6).setFlowControlSequenceNumber(7).build(),
-            models.createAppendEntriesFailureResponseBuilder().setGroupId(GROUP_ID).setSender(sender).setTerm(3)
+            models.createAppendEntriesFailureResponseBuilder().setGroupId(raftGroupId(1)).setSender(sender).setTerm(3)
                 .setExpectedNextIndex(5).setQuerySequenceNumber(6).setFlowControlSequenceNumber(7).build(),
-            models.createInstallSnapshotResponseBuilder().setGroupId(GROUP_ID).setSender(sender).setTerm(3)
+            models.createInstallSnapshotResponseBuilder().setGroupId(raftGroupId(1)).setSender(sender).setTerm(3)
                 .setSnapshotIndex(5).setRequestedSnapshotChunkIndex(1).setQuerySequenceNumber(6).setFlowControlSequenceNumber(7).build(),
-            models.createPreVoteRequestBuilder().setGroupId(GROUP_ID).setSender(sender).setTerm(3)
+            models.createPreVoteRequestBuilder().setGroupId(raftGroupId(1)).setSender(sender).setTerm(3)
                 .setLastLogTerm(2).setLastLogIndex(5).build(),
-            models.createPreVoteResponseBuilder().setGroupId(GROUP_ID).setSender(sender).setTerm(3).setGranted(true).build(),
-            models.createVoteRequestBuilder().setGroupId(GROUP_ID).setSender(sender).setTerm(3)
+            models.createPreVoteResponseBuilder().setGroupId(raftGroupId(1)).setSender(sender).setTerm(3).setGranted(true).build(),
+            models.createVoteRequestBuilder().setGroupId(raftGroupId(1)).setSender(sender).setTerm(3)
                 .setLastLogTerm(2).setLastLogIndex(5).setSticky(true).build(),
-            models.createVoteResponseBuilder().setGroupId(GROUP_ID).setSender(sender).setTerm(3).setGranted(true).build(),
-            models.createTriggerLeaderElectionRequestBuilder().setGroupId(GROUP_ID).setSender(sender).setTerm(3)
+            models.createVoteResponseBuilder().setGroupId(raftGroupId(1)).setSender(sender).setTerm(3).setGranted(true).build(),
+            models.createTriggerLeaderElectionRequestBuilder().setGroupId(raftGroupId(1)).setSender(sender).setTerm(3)
                 .setLastLogTerm(2).setLastLogIndex(5).build(),
             snapshotOffer("n1", snapshotIndex = 5, term = 3),
         )
@@ -64,7 +64,7 @@ class PeerMessageCodecTest {
             LogOperation.ApplyWrite(Write(listOf(Mutation.Delete(key)), listOf(Condition(key, Bytes.EMPTY)))),
         )
         val request = models.createAppendEntriesRequestBuilder()
-            .setGroupId(GROUP_ID)
+            .setGroupId(raftGroupId(1))
             .setSender(sender)
             .setTerm(4)
             .setPreviousLogTerm(2)
@@ -88,7 +88,7 @@ class PeerMessageCodecTest {
 
     @Test
     fun `tells the notice of a snapshot from the offer of its data`() {
-        val notice = models.createInstallSnapshotRequestBuilder().setGroupId(GROUP_ID).setSender(sender).setTerm(3)
+        val notice = models.createInstallSnapshotRequestBuilder().setGroupId(raftGroupId(1)).setSender(sender).setTerm(3)
             .setSenderLeader(true).setSnapshotTerm(2).setSnapshotIndex(5).setTotalSnapshotChunkCount(1).setSnapshotChunk(null)
             .setSnapshottedMembers(listOf(NodeId("n2"))).setGroupMembersView(testMembers)
             .setQuerySequenceNumber(6).setFlowControlSequenceNumber(7).build()
@@ -133,9 +133,18 @@ class PeerMessageCodecTest {
         val almostFull = List(1024) { Entry(key, Bytes.of(ByteArray(1024 - 40))) }
         val part = StatePart(almostFull + Entry(largest, Bytes.EMPTY), nextKey = largest)
 
-        val encoded = PeerMessageCodec.encode("n1", "n2", ReplicaMessage.Data(-1, Long.MAX_VALUE, largest, part))
+        val encoded = PeerMessageCodec.encode(1, ReplicaMessage.Data(-1, Long.MAX_VALUE, largest, part)).build()
 
         assertTrue(encoded.serializedSize < MAX_MESSAGE_BYTES, "${encoded.serializedSize} bytes")
+    }
+
+    @Test
+    fun `a Raft message belongs to the group of its range`() {
+        val vote = models.createVoteResponseBuilder().setGroupId(raftGroupId(7)).setSender(sender).setTerm(3).setGranted(true).build()
+        val encoded = PeerMessageCodec.encode(7, ReplicaMessage.Raft(vote)).setFrom("n1").setTo("n2").build()
+
+        assertEquals(7, encoded.rangeId)
+        assertEquals(raftGroupId(7), (PeerMessageCodec.decode(encoded) as ReplicaMessage.Raft).message.groupId)
     }
 
     @Test
@@ -146,5 +155,5 @@ class PeerMessageCodecTest {
     }
 
     private fun overTheNetwork(message: ReplicaMessage): ReplicaMessage =
-        PeerMessageCodec.decode(PeerMessage.parseFrom(PeerMessageCodec.encode("n1", "n2", message).toByteArray()))
+        PeerMessageCodec.decode(PeerMessage.parseFrom(PeerMessageCodec.encode(1, message).setFrom("n1").setTo("n2").build().toByteArray()))
 }

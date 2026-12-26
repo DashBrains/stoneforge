@@ -1,4 +1,4 @@
-// Records that one node writes to its own Raft log and metadata.
+// Records that one node writes to its own Raft logs and metadata.
 // Field numbers are part of the on-disk format, so never reuse or renumber them.
 syntax = "proto3";
 
@@ -40,9 +40,14 @@ message TermRecord {
   optional string voted_for = 2;
 }
 
-message EndpointRecord {
-  string id = 1;
-  bool voting = 2;
+// Says whose data this is. A node writes it once, before anything else.
+message NodeIdentityRecord {
+  // The layout of the whole database. The first one had no such record.
+  uint32 format_version = 1;
+  string node_id = 2;
+  repeated string members = 3;
+  // Each of these keys starts a range. The first range starts before them.
+  repeated bytes split_keys = 4;
 }
 
 message MembersRecord {

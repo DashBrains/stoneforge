@@ -26,7 +26,7 @@ class ConcurrentReadsTest {
     lateinit var directory: Path
 
     private val database by lazy { NodeDatabase.open(directory) }
-    private val state by lazy { AppliedState(database) }
+    private val state by lazy { AppliedState(database, KeyRange.ALL) }
     private val threads = Executors.newCachedThreadPool()
     private val keys = (100 until 600).map { Bytes.ofUtf8("key$it") }
     private val everything = Scan(Bytes.EMPTY, end = null, limit = 1_000)
@@ -119,7 +119,7 @@ class ConcurrentReadsTest {
         val isReading = CountDownLatch(1)
         val endRead = CountDownLatch(1)
         val reader = threads.submit {
-            database.read {
+            database.read(KeyRange.ALL) {
                 isReading.countDown()
                 endRead.await(10, TimeUnit.SECONDS)
             }

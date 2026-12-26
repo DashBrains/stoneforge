@@ -8,12 +8,12 @@ import com.dashbrains.stoneforge.network.proto.ElectionResponse
 import com.dashbrains.stoneforge.network.proto.RaftContent
 import com.dashbrains.stoneforge.network.proto.SnapshotRequest
 import com.dashbrains.stoneforge.network.proto.SnapshotResponse
-import com.dashbrains.stoneforge.raft.GROUP_ID
 import com.dashbrains.stoneforge.raft.LogOperation
 import com.dashbrains.stoneforge.raft.LogRecordCodec
 import com.dashbrains.stoneforge.raft.NodeId
 import com.dashbrains.stoneforge.raft.SnapshotContent
 import com.dashbrains.stoneforge.raft.nodeId
+import com.dashbrains.stoneforge.raft.raftGroupId
 import com.dashbrains.stoneforge.raft.toRecord
 import com.dashbrains.stoneforge.raft.toView
 import io.microraft.model.impl.DefaultRaftModelFactory
@@ -72,14 +72,15 @@ internal object RaftMessageCodec {
         return encoded.build()
     }
 
-    fun decode(from: String, content: RaftContent): RaftMessage {
+    fun decode(from: String, rangeId: Int, content: RaftContent): RaftMessage {
+        val groupId = raftGroupId(rangeId)
         val sender = NodeId(from)
         val term = content.term
 
         return when (content.messageCase) {
-            RaftContent.MessageCase.APPEND_REQUEST -> decodeAppend(sender, term, content.appendRequest)
+            RaftContent.MessageCase.APPEND_REQUEST -> decodeAppend(groupId, sender, term, content.appendRequest)
             RaftContent.MessageCase.APPEND_SUCCESS -> models.createAppendEntriesSuccessResponseBuilder()
-                .setGroupId(GROUP_ID)
+                .setGroupId(groupId)
                 .setSender(sender)
                 .setTerm(term)
                 .setLastLogIndex(content.appendSuccess.lastLogIndex)
@@ -87,16 +88,16 @@ internal object RaftMessageCodec {
                 .setFlowControlSequenceNumber(content.appendSuccess.flowControlSequenceNumber)
                 .build()
             RaftContent.MessageCase.APPEND_FAILURE -> models.createAppendEntriesFailureResponseBuilder()
-                .setGroupId(GROUP_ID)
+                .setGroupId(groupId)
                 .setSender(sender)
                 .setTerm(term)
                 .setExpectedNextIndex(content.appendFailure.expectedNextIndex)
                 .setQuerySequenceNumber(content.appendFailure.querySequenceNumber)
                 .setFlowControlSequenceNumber(content.appendFailure.flowControlSequenceNumber)
                 .build()
-            RaftContent.MessageCase.SNAPSHOT_REQUEST -> decodeSnapshot(sender, term, content.snapshotRequest)
+            RaftContent.MessageCase.SNAPSHOT_REQUEST -> decodeSnapshot(groupId, sender, term, content.snapshotRequest)
             RaftContent.MessageCase.SNAPSHOT_RESPONSE -> models.createInstallSnapshotResponseBuilder()
-                .setGroupId(GROUP_ID)
+                .setGroupId(groupId)
                 .setSender(sender)
                 .setTerm(term)
                 .setSnapshotIndex(content.snapshotResponse.snapshotIndex)
@@ -105,20 +106,20 @@ internal object RaftMessageCodec {
                 .setFlowControlSequenceNumber(content.snapshotResponse.flowControlSequenceNumber)
                 .build()
             RaftContent.MessageCase.PRE_VOTE_REQUEST -> models.createPreVoteRequestBuilder()
-                .setGroupId(GROUP_ID)
+                .setGroupId(groupId)
                 .setSender(sender)
                 .setTerm(term)
                 .setLastLogTerm(content.preVoteRequest.lastLogTerm)
                 .setLastLogIndex(content.preVoteRequest.lastLogIndex)
                 .build()
             RaftContent.MessageCase.PRE_VOTE_RESPONSE -> models.createPreVoteResponseBuilder()
-                .setGroupId(GROUP_ID)
+                .setGroupId(groupId)
                 .setSender(sender)
                 .setTerm(term)
                 .setGranted(content.preVoteResponse.granted)
                 .build()
             RaftContent.MessageCase.VOTE_REQUEST -> models.createVoteRequestBuilder()
-                .setGroupId(GROUP_ID)
+                .setGroupId(groupId)
                 .setSender(sender)
                 .setTerm(term)
                 .setLastLogTerm(content.voteRequest.lastLogTerm)
@@ -126,13 +127,13 @@ internal object RaftMessageCodec {
                 .setSticky(content.voteRequest.sticky)
                 .build()
             RaftContent.MessageCase.VOTE_RESPONSE -> models.createVoteResponseBuilder()
-                .setGroupId(GROUP_ID)
+                .setGroupId(groupId)
                 .setSender(sender)
                 .setTerm(term)
                 .setGranted(content.voteResponse.granted)
                 .build()
             RaftContent.MessageCase.TRIGGER_ELECTION -> models.createTriggerLeaderElectionRequestBuilder()
-                .setGroupId(GROUP_ID)
+                .setGroupId(groupId)
                 .setSender(sender)
                 .setTerm(term)
                 .setLastLogTerm(content.triggerElection.lastLogTerm)
@@ -153,7 +154,7 @@ internal object RaftMessageCodec {
         .setQuerySequenceNumber(request.querySequenceNumber)
         .setFlowControlSequenceNumber(request.flowControlSequenceNumber)
 
-    private fun decodeAppend(sender: NodeId, term: Int, request: AppendRequest): AppendEntriesRequest {
+    private fun decodeAppend(groupId: String, sender: NodeId, term: Int, request: AppendRequest): AppendEntriesRequest {
         val entries = request.entriesList.mapIndexed { position, record ->
             val entry = LogRecordCodec.fromRecord(record)
 
@@ -165,7 +166,7 @@ internal object RaftMessageCodec {
         }
 
         return models.createAppendEntriesRequestBuilder()
-            .setGroupId(GROUP_ID)
+            .setGroupId(groupId)
             .setSender(sender)
             .setTerm(term)
             .setPreviousLogTerm(request.previousLogTerm)
@@ -189,7 +190,7 @@ internal object RaftMessageCodec {
         .setQuerySequenceNumber(request.querySequenceNumber)
         .setFlowControlSequenceNumber(request.flowControlSequenceNumber)
 
-    private fun decodeSnapshot(sender: NodeId, term: Int, request: SnapshotRequest): InstallSnapshotRequest {
+    private fun decodeSnapshot(groupId: String, sender: NodeId, term: Int, request: SnapshotRequest): InstallSnapshotRequest {
         val members = request.members.toView(request.membersIndex)
         val chunk = if (request.hasChunk) {
             models.createSnapshotChunkBuilder()
@@ -205,7 +206,7 @@ internal object RaftMessageCodec {
         }
 
         return models.createInstallSnapshotRequestBuilder()
-            .setGroupId(GROUP_ID)
+            .setGroupId(groupId)
             .setSender(sender)
             .setTerm(term)
             .setSenderLeader(request.senderIsLeader)

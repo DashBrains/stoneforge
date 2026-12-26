@@ -10,6 +10,7 @@ import com.dashbrains.stoneforge.ScanPage
 import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
+import com.dashbrains.stoneforge.client.proto.CrossesRanges
 import com.dashbrains.stoneforge.client.proto.Failure
 import com.dashbrains.stoneforge.client.proto.GetManyRequest
 import com.dashbrains.stoneforge.client.proto.GetManyResponse
@@ -136,6 +137,7 @@ object StoreProtocol {
         when (exception) {
             is StoreException.Unavailable -> failure.setUnavailable(Unavailable.getDefaultInstance())
             is StoreException.OutcomeUnknown -> failure.setOutcomeUnknown(OutcomeUnknown.getDefaultInstance())
+            is StoreException.CrossesRanges -> failure.setCrossesRanges(CrossesRanges.newBuilder().setSplitKey(exception.splitKey.toByteString()))
         }
 
         return failure.build()
@@ -144,6 +146,7 @@ object StoreProtocol {
     /** A reason this version does not know counts as unknown, which is always a safe answer. */
     fun exception(failure: Failure): StoreException = when (failure.reasonCase) {
         Failure.ReasonCase.UNAVAILABLE -> StoreException.Unavailable()
+        Failure.ReasonCase.CROSSES_RANGES -> StoreException.CrossesRanges(failure.crossesRanges.splitKey.toBytes())
         Failure.ReasonCase.OUTCOME_UNKNOWN, Failure.ReasonCase.REASON_NOT_SET, null -> StoreException.OutcomeUnknown()
     }
 

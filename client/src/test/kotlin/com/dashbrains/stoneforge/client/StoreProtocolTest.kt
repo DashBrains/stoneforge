@@ -67,6 +67,8 @@ class StoreProtocolTest {
         assertIs<StoreException.Unavailable>(StoreProtocol.exception(StoreProtocol.failure(StoreException.Unavailable())))
         assertIs<StoreException.OutcomeUnknown>(StoreProtocol.exception(StoreProtocol.failure(StoreException.OutcomeUnknown())))
         assertIs<StoreException.OutcomeUnknown>(StoreProtocol.exception(Failure.getDefaultInstance()))
+        val crossed = assertIs<StoreException.CrossesRanges>(StoreProtocol.exception(StoreProtocol.failure(StoreException.CrossesRanges(key))))
+        assertEquals(key, crossed.splitKey)
     }
 
     @Test

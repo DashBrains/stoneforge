@@ -79,10 +79,10 @@ internal class DataReceiver(
             }
         } catch (failure: RocksDBException) {
             // For example a full disk. The node keeps its old data and stays behind until a later attempt works.
-            logger.warn("could not store the data received from {}", sender, failure)
+            logger.warn("could not store the data of range {} received from {}", state.range.id, sender, failure)
             abandon(current)
         } catch (failure: IOException) {
-            logger.warn("could not store the data received from {}", sender, failure)
+            logger.warn("could not store the data of range {} received from {}", state.range.id, sender, failure)
             abandon(current)
         }
     }
@@ -97,12 +97,13 @@ internal class DataReceiver(
 
     private fun start(offer: InstallSnapshotRequest) {
         // MicroRaft may still be about to install the data handed over last.
-        ReceivedFile.deleteOthers(directory, keep = handedOver?.fileName)
+        ReceivedFile.deleteOthers(directory, state.range, keep = handedOver?.fileName)
 
         // Random, because a restarted node must not reuse the number of a transfer that is still running.
-        val started = Transfer(random.nextLong(), offer.sender.nodeId, offer)
+        val id = random.nextLong()
+        val started = Transfer(id, ReceivedFile.nameOf(state.range, id), offer.sender.nodeId, offer)
         transfer = started
-        logger.info("fetching data from {} for the snapshot at {}", started.source, offer.snapshotIndex)
+        logger.info("fetching data of range {} from {} for the snapshot at {}", state.range.id, started.source, offer.snapshotIndex)
         request(started)
         retryUntilDone(started)
     }
@@ -114,7 +115,7 @@ internal class DataReceiver(
         if (transfer !== current) return@runAfterSeconds
 
         if (current.retries++ == MAX_RETRIES) {
-            logger.warn("{} stopped sending data", current.source)
+            logger.warn("{} stopped sending data of range {}", current.source, state.range.id)
             abandon(current)
         } else {
             if (current.retries > 1) request(current)
@@ -125,7 +126,7 @@ internal class DataReceiver(
     private fun finish(current: Transfer, received: SnapshotContent.ReceivedData) {
         transfer = null
         handedOver = received
-        logger.info("received data as of entry {} from {}", received.appliedIndex, current.source)
+        logger.info("received data of range {} as of entry {} from {}", state.range.id, received.appliedIndex, current.source)
 
         onOffer(current.offer)
     }
@@ -162,8 +163,7 @@ internal class DataReceiver(
             .build()
     }
 
-    private class Transfer(val id: Long, val source: String, var offer: InstallSnapshotRequest) {
-        val fileName = "${java.lang.Long.toHexString(id)}.sst"
+    private class Transfer(val id: Long, val fileName: String, val source: String, var offer: InstallSnapshotRequest) {
         var nextKey = Bytes.EMPTY
         var file: ReceivedFile? = null
         var appliedIndex = 0L

@@ -15,7 +15,7 @@ class EmbeddedClusterTest : ProcessClusterTest() {
     override val stoppedLine = "node closed"
 
     private val members = localAddresses(ids)
-    private val everything = RandomRequests(Random()).readEverything
+    private val everything = RandomRequests(Random(), splitKeys = splitKeys).readEverything
     private val processes = mutableMapOf<String, NodeProcess>()
 
     override fun launchProcess(id: String): NodeProcess = NodeProcess.launch(
@@ -23,8 +23,14 @@ class EmbeddedClusterTest : ProcessClusterTest() {
         javaHome = System.getProperty("java.home"),
         classpath = System.getProperty("java.class.path"),
         mainClass = EmbeddingApplication::class.java.name,
-        arguments = listOf(id, "${directory.resolve("$id-data")}", "${newHistoryPath(id)}", "$snapshotEntryCount", "${directory.resolve(STOP_WRITES_FILE)}") +
-            members.map { (member, address) -> "$member=${address.hostString}:${address.port}" },
+        arguments = listOf(
+            id,
+            "${directory.resolve("$id-data")}",
+            "${newHistoryPath(id)}",
+            "$snapshotEntryCount",
+            "${directory.resolve(STOP_WRITES_FILE)}",
+            splitKeys.joinToString(",") { it.toByteArray().decodeToString() },
+        ) + members.map { (member, address) -> "$member=${address.hostString}:${address.port}" },
         directory = directory,
     ).also { processes[id] = it }
 
@@ -40,6 +46,9 @@ class EmbeddedClusterTest : ProcessClusterTest() {
     }
 
     /** Every client reads all keys now and then. */
-    override fun hasReadEverything(time: Long): Boolean =
-        recordedCalls().any { it.start > time && it.end != null && it.request == everything }
+    override fun hasReadEverything(time: Long): Boolean {
+        val answered = recordedCalls().filter { it.start > time && it.end != null }.map { it.request }.toSet()
+
+        return answered.containsAll(everything)
+    }
 }

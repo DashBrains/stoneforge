@@ -1,6 +1,6 @@
 package com.dashbrains.stoneforge
 
-/** Why a [KeyValueStore] call failed. The type says whether the call can be retried safely. */
+/** Why a [KeyValueStore] call failed. The type says whether the call can be repeated. */
 sealed class StoreException(message: String, cause: Throwable?) : RuntimeException(message, cause) {
 
     /** The call had no effect. The node found no leader in time, or it stopped. Retry it later or on another node. */
@@ -8,4 +8,11 @@ sealed class StoreException(message: String, cause: Throwable?) : RuntimeExcepti
 
     /** The write may or may not take effect, so a blind retry can apply it twice. */
     class OutcomeUnknown(cause: Throwable? = null) : StoreException("the outcome of the write is unknown", cause)
+
+    /**
+     * The keys of the write, those of its conditions included, lie in more than one range. The write
+     * had no effect, and repeating it is useless. A range starts at [splitKey], and the write has keys
+     * on both sides of it. Two writes, one for each side, can work, but they are not atomic together.
+     */
+    class CrossesRanges(val splitKey: Bytes) : StoreException("the keys of the write lie in more than one range", null)
 }

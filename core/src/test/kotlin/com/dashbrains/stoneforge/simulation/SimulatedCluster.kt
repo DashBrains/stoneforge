@@ -1,11 +1,16 @@
 package com.dashbrains.stoneforge.simulation
 
+import com.dashbrains.stoneforge.Bytes
+import com.dashbrains.stoneforge.KeyValueStore
 import com.dashbrains.stoneforge.raft.Replica
 import com.dashbrains.stoneforge.raft.ReplicaConfig
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.raft.ReplicaRuntime
 import com.dashbrains.stoneforge.raft.ReplicaTransport
+import com.dashbrains.stoneforge.range.NodeReplicas
+import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
+import com.dashbrains.stoneforge.storage.NodeIdentity
 import com.dashbrains.stoneforge.storage.copyAfterPowerLoss
 import io.microraft.RaftConfig
 import io.microraft.executor.RaftNodeExecutor
@@ -16,21 +21,28 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 
 /**
- * Replicas with real RocksDB databases, a virtual clock and an unreliable network.
+ * Nodes with real RocksDB databases, a virtual clock and an unreliable network.
  *
  * [crash] models a power loss, which loses every write the node had not synced.
  * Crashes fall between Raft tasks. A task can sync more than once, and a crash between two of
  * those syncs leaves a state on disk that this simulation never creates.
  */
-internal class SimulatedCluster(seed: Long, private val directory: Path, nodeCount: Int = 3) : AutoCloseable {
+internal class SimulatedCluster(
+    seed: Long,
+    private val directory: Path,
+    nodeCount: Int = 3,
+    private val splitKeys: List<Bytes> = emptyList(),
+) : AutoCloseable {
 
     val loop = EventLoop()
     val random = Random(seed)
     val nodeIds = (1..nodeCount).map { "n$it" }
 
-    /** How often a node that was too far behind received the last part of another node's data. */
-    var dataTransferCount = 0
-        private set
+    val ranges = KeyRange.cutAt(splitKeys)
+
+    /** By range, how often a node that was too far behind received the last part of another node's data. */
+    val dataTransfers = mutableMapOf<Int, Int>()
+    val dataTransferCount: Int get() = dataTransfers.values.sum()
 
     /** The chance of losing a message, and separately of delivering it twice or late. */
     var messageFaultRate = 0.0
@@ -48,15 +60,16 @@ internal class SimulatedCluster(seed: Long, private val directory: Path, nodeCou
     private val running = mutableMapOf<String, Node>()
     private val restarts = mutableMapOf<String, Int>()
     private var isolated = emptySet<String>()
-    private var lastLeaderId: String? = null
-    private var lastTerm = 0
 
-    val agreement = ReplicaAgreement()
+    /** By range, the node that sent log entries in the highest term so far, which only a leader does. */
+    private val lastLeaders = mutableMapOf<Int, Leader>()
+
+    val agreement = ReplicaAgreement(splitKeys)
 
     val runningNodes: List<Node> get() = nodeIds.mapNotNull(running::get)
 
-    /** The node that led in the highest term so far, or `null` if it is down. Only a leader sends log entries. */
-    val lastLeader: Node? get() = running[lastLeaderId]
+    /** The node that led the only range in the highest term so far, or `null` if it is down. */
+    val lastLeader: Node? get() = lastLeaderOf(ranges.single())
 
     init {
         nodeIds.forEach(::start)
@@ -64,10 +77,16 @@ internal class SimulatedCluster(seed: Long, private val directory: Path, nodeCou
 
     inner class Node(val id: String, val database: NodeDatabase, val databaseDirectory: Path) {
         var alive = true
-        var lastCheckedIndex = 0L
-        lateinit var replica: Replica
+        val lastCheckedIndexes = mutableMapOf<KeyRange, Long>()
+        lateinit var replicas: NodeReplicas
+        val store: KeyValueStore get() = replicas.store
 
-        /** Completes once the replica has recovered from what is on its disk. It refuses reads until then. */
+        /** The replica of the only range. */
+        val replica: Replica get() = replicas[ranges.single().id]
+        val isRunning: Boolean get() = ranges.all { replicas[it.id].isRunning }
+        val appliedIndexes: List<Long> get() = ranges.map { replicas[it.id].appliedIndex }
+
+        /** Completes once the replicas have recovered from what is on their disk. They refuse reads until then. */
         lateinit var started: CompletableFuture<Unit>
 
         val executor = object : RaftNodeExecutor {
@@ -77,8 +96,6 @@ internal class SimulatedCluster(seed: Long, private val directory: Path, nodeCou
             override fun submit(task: Runnable) = runLater(random.nextLong(60), task)
             override fun schedule(task: Runnable, delay: Long, timeUnit: TimeUnit) = runLater(timeUnit.toMillis(delay), task)
         }
-
-        val transport = ReplicaTransport { target, message -> deliver(id, target, message) }
 
         private fun runLater(delayMillis: Long, task: Runnable) = loop.after(delayMillis) {
             if (alive) {
@@ -90,18 +107,25 @@ internal class SimulatedCluster(seed: Long, private val directory: Path, nodeCou
 
     fun node(id: String): Node? = running[id]
 
+    /** The node that led [range] in the highest term so far, or `null` if it is down. */
+    fun lastLeaderOf(range: KeyRange): Node? = running[lastLeaders[range.id]?.nodeId]
+
     fun start(id: String) {
         check(id !in running) { "$id is already running" }
 
         val databaseDirectory = directory.resolve("$id-${restarts[id] ?: 0}")
         val node = Node(id, NodeDatabase.open(databaseDirectory), databaseDirectory)
-        node.replica = Replica.open(
-            ReplicaConfig(id, nodeIds.toSet(), raftConfig, maxDataPartBytes = 1, maxLogBatchBytes = 100),
-            node.database,
-            ReplicaRuntime(node.executor, node.transport, loop.clock, Random(random.nextLong())),
-        )
+        node.replicas = NodeReplicas.open(NodeIdentity(id, nodeIds.toSet(), splitKeys), node.database) { range ->
+            val transport = ReplicaTransport { target, message -> deliver(id, target, range.id, message) }
+
+            Replica.open(
+                ReplicaConfig(id, nodeIds.toSet(), range, raftConfig, maxDataPartBytes = 1, maxLogBatchBytes = 100),
+                node.database,
+                ReplicaRuntime(node.executor, transport, loop.clock, Random(random.nextLong())),
+            )
+        }
         running[id] = node
-        node.started = node.replica.start()
+        node.started = node.replicas.start()
     }
 
     fun crash(id: String) {
@@ -134,11 +158,10 @@ internal class SimulatedCluster(seed: Long, private val directory: Path, nodeCou
     }
 
     /** Like a real connection, it notices at once that a node is down, but not that a message was lost on the way. */
-    private fun deliver(from: String, to: String, message: ReplicaMessage): Boolean {
+    private fun deliver(from: String, to: String, rangeId: Int, message: ReplicaMessage): Boolean {
         val raftMessage = (message as? ReplicaMessage.Raft)?.message
-        if (raftMessage is AppendEntriesRequest && raftMessage.term > lastTerm) {
-            lastLeaderId = from
-            lastTerm = raftMessage.term
+        if (raftMessage is AppendEntriesRequest && raftMessage.term > (lastLeaders[rangeId]?.term ?: 0)) {
+            lastLeaders[rangeId] = Leader(from, raftMessage.term)
         }
 
         if (to !in running) return false
@@ -150,8 +173,8 @@ internal class SimulatedCluster(seed: Long, private val directory: Path, nodeCou
             loop.after(extraDelay + messageDelayMillis()) {
                 val connected = (from in isolated) == (to in isolated)
                 if (connected && to in running) {
-                    running.getValue(to).replica.receive(from, message)
-                    if (message is ReplicaMessage.Data && message.part.nextKey == null) dataTransferCount++
+                    running.getValue(to).replicas.receive(from, rangeId, message, onHandled = {})
+                    if (message is ReplicaMessage.Data && message.part.nextKey == null) dataTransfers.merge(rangeId, 1, Int::plus)
                 }
             }
         }
@@ -163,4 +186,6 @@ internal class SimulatedCluster(seed: Long, private val directory: Path, nodeCou
     private fun messageDelayMillis(): Long = if (isUnlucky()) random.nextLong(3_000) else 1 + random.nextLong(20)
 
     private fun isUnlucky(): Boolean = random.nextDouble() < messageFaultRate
+
+    private class Leader(val nodeId: String, val term: Int)
 }

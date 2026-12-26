@@ -101,6 +101,16 @@ class RemoteStoreTest {
     }
 
     @Test
+    fun `passes on that a write crosses ranges without another attempt`() {
+        val nodes = listOf("n1", "n2", "n3").map { start(it, ScriptedStore(StoreException.CrossesRanges(key))) }
+        store.awaitConnections(servers.keys)
+
+        repeat(2) { assertEquals(key, assertIs<StoreException.CrossesRanges>(failureOf(store.put(key, value))).splitKey) }
+
+        assertEquals(listOf(2, 0, 0), nodes.map { it.writes.get() })
+    }
+
+    @Test
     fun `a write that a server gave up on late is not left in doubt by another attempt`() {
         val nodes = listOf("n1", "n2", "n3").map { start(it, ScriptedStore(StoreException.Unavailable(), delayMillis = 2_000)) }
 

@@ -1,9 +1,11 @@
 package com.dashbrains.stoneforge.cluster
 
+import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.history.Call
 import com.dashbrains.stoneforge.history.HistoryFile
 import com.dashbrains.stoneforge.history.LinearizabilityChecker
+import com.dashbrains.stoneforge.history.Request
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -29,6 +31,10 @@ abstract class ProcessClusterTest {
     /** A low snapshot count makes a restarted node fetch data instead of log entries now and then. */
     protected val snapshotEntryCount = 200
     protected val ids = listOf("n1", "n2", "n3")
+
+    /** The clients use the first two ranges. A write can lie in one of them or cross both. */
+    protected val splitKeys = listOf("b", "x").map(Bytes::ofUtf8)
+    private val usedRanges = listOf(1, 2)
 
     @TempDir
     protected lateinit var directory: Path
@@ -87,14 +93,14 @@ abstract class ProcessClusterTest {
         println("$acknowledged acknowledged calls, $applied applied writes, ${history.size - acknowledged} unknown outcomes, $FAULT_COUNT faults")
         assertTrue(applied > 250, "too few writes succeeded to prove anything: $applied")
         assertTrue(history.all { it.start in start..System.nanoTime() }, "the processes do not share a clock")
-        assertTrue(LinearizabilityChecker.isLinearizable(history), "not linearizable:\n${history.sortedBy { it.start }.joinToString("\n")}")
+        assertTrue(LinearizabilityChecker(splitKeys).isLinearizable(history), "not linearizable:\n${history.sortedBy { it.start }.joinToString("\n")}")
     }
 
     /** Leaves enough time after each fault for the next leader to serve some calls. */
     private fun causeFault(number: Int) {
         when (number % 5) {
             0, 1 -> restart(ids.random(), NodeProcess::kill)
-            2 -> restart(awaitLeader()) { it.stop(stoppedLine) }
+            2 -> restart(awaitLeader(usedRanges.random())) { it.stop(stoppedLine) }
             3 -> freezeLeader()
             4 -> {
                 ids.forEach { end(it, NodeProcess::kill) }
@@ -111,19 +117,20 @@ abstract class ProcessClusterTest {
     }
 
     private fun freezeLeader() {
-        val leaderId = awaitLeader()
+        val rangeId = usedRanges.random()
+        val leaderId = awaitLeader(rangeId)
         val leader = running.getValue(leaderId)
         leader.freeze()
         val freezeTime = System.nanoTime()
         // The clients stop waiting for the frozen leader within nine seconds.
         Thread.sleep(12_000)
-        val writes = recordedCalls().count { it.start > freezeTime && isAppliedWrite(it) }
+        val writes = recordedCalls().count { it.start > freezeTime && isAppliedWrite(it) && rangeOf(it) == rangeId }
         val resumeTime = System.nanoTime()
         leader.resume()
 
-        assertNotEquals(leaderId, findLeader(), "no other node took over")
+        assertNotEquals(leaderId, findLeader(rangeId), "no other node took over")
         // Without other writes, the old leader could not give an outdated answer.
-        assertTrue(writes > 0, "no write succeeded while the leader was frozen")
+        assertTrue(writes > 0, "no write to range $rangeId succeeded while its leader was frozen")
         await("a call of the old leader never ended") {
             val calls = recordedCalls(leaderId).filter { it.start in leader.launchTime..resumeTime }
             if (calls.all { it.end != null || it.isOutcomeUnknown }) Unit else null
@@ -132,17 +139,20 @@ abstract class ProcessClusterTest {
 
     private fun isAppliedWrite(call: Call): Boolean = call.response == WriteResult.Applied
 
-    private fun awaitLeader(): String = await("no node leads", ::findLeader)
+    /** Only for a write that was applied, because its keys lie in one range. */
+    private fun rangeOf(call: Call): Int = 1 + (call.request as Request.Apply).write.mutations.first().key.let { key -> splitKeys.count { key >= it } }
 
-    /** Returns the node that leads now, or `null` if none does. Every leader has a higher term than the one before. */
-    private fun findLeader(): String? {
-        val lastTerm = launched.mapNotNull(::lastTermLed).maxOrNull() ?: return null
+    private fun awaitLeader(rangeId: Int): String = await("no node leads range $rangeId") { findLeader(rangeId) }
 
-        return running.entries.firstOrNull { (_, process) -> lastTermLed(process) == lastTerm }?.key
+    /** Returns the node that leads the range now, or `null` if none does. Every leader has a higher term than the one before. */
+    private fun findLeader(rangeId: Int): String? {
+        val lastTerm = launched.mapNotNull { lastTermLed(it, rangeId) }.maxOrNull() ?: return null
+
+        return running.entries.firstOrNull { (_, process) -> lastTermLed(process, rangeId) == lastTerm }?.key
     }
 
-    private fun lastTermLed(process: NodeProcess): Int? =
-        Regex("leads in term (\\d+)").findAll(process.text()).lastOrNull()?.groupValues?.get(1)?.toInt()
+    private fun lastTermLed(process: NodeProcess, rangeId: Int): Int? =
+        Regex("leads range $rangeId in term (\\d+)").findAll(process.text()).lastOrNull()?.groupValues?.get(1)?.toInt()
 
     private fun awaitReadOfEverything() {
         val time = System.nanoTime()

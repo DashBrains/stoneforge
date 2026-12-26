@@ -21,17 +21,20 @@ object EmbeddingApplication {
 
     /**
      * Takes the node ID, the data directory, the history file, the snapshot entry count, the file
-     * whose existence ends all writes, and one `id=host:port` for each member.
+     * whose existence ends all writes, the split keys separated by commas, and one `id=host:port` for
+     * each member.
      */
     @JvmStatic
     fun main(arguments: Array<String>) {
         val (nodeId, dataDirectory, historyPath, snapshotEntryCount, stopWritesPath) = arguments
-        val members = arguments.drop(5).associate { member ->
+        val members = arguments.drop(6).associate { member ->
             val (id, host, port) = member.split("=", ":")
             id to InetSocketAddress(host, port.toInt())
         }
 
-        val node = StoneforgeNode.start(NodeOptions(nodeId, members, Path.of(dataDirectory), snapshotEntryCount.toInt()))
+        val splitKeys = arguments[5].split(",").map(Bytes::ofUtf8)
+
+        val node = StoneforgeNode.start(NodeOptions(nodeId, members, Path.of(dataDirectory), snapshotEntryCount.toInt(), splitKeys = splitKeys))
         val isClosing = AtomicBoolean()
         node.stopped.thenRun { if (!isClosing.get()) fail(IllegalStateException("the node stopped by itself")) }
         Runtime.getRuntime().addShutdownHook(
@@ -44,7 +47,7 @@ object EmbeddingApplication {
 
         val history = HistoryFile(Path.of(historyPath))
         // Each value names its process, so a read shows which write it saw.
-        val requests = RandomRequests(Random(), valuePrefix = "${Path.of(historyPath).fileName}-")
+        val requests = RandomRequests(Random(), valuePrefix = "${Path.of(historyPath).fileName}-", splitKeys)
         repeat(CLIENT_COUNT) { number ->
             thread {
                 try {

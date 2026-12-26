@@ -20,8 +20,8 @@ class StateTransferTest {
 
     private val sourceDatabase by lazy { NodeDatabase.open(directory.resolve("source")) }
     private val targetDatabase by lazy { NodeDatabase.open(directory.resolve("target")) }
-    private val source by lazy { AppliedState(sourceDatabase) }
-    private val target by lazy { AppliedState(targetDatabase) }
+    private val source by lazy { AppliedState(sourceDatabase, KeyRange.ALL) }
+    private val target by lazy { AppliedState(targetDatabase, KeyRange.ALL) }
 
     @AfterTest
     fun close() {
@@ -105,7 +105,7 @@ class StateTransferTest {
         targetDatabase.copyAfterPowerLoss(directory.resolve("target"), copy)
 
         NodeDatabase.open(copy).use { recovered ->
-            val state = AppliedState(recovered)
+            val state = AppliedState(recovered, KeyRange.ALL)
             assertEquals(2, state.appliedIndex)
 
             state.replaceWith(copy.resolve("received").resolve(file.fileName), index = 7)
@@ -128,7 +128,7 @@ class StateTransferTest {
         targetDatabase.sync()
         targetDatabase.copyAfterPowerLoss(directory.resolve("target"), copy)
 
-        NodeDatabase.open(copy).use { assertEquals(2, AppliedState(it).appliedIndex) }
+        NodeDatabase.open(copy).use { assertEquals(2, AppliedState(it, KeyRange.ALL).appliedIndex) }
         target.replaceWith(file, index = 7)
         assertEquals(entries("a" to "1", "c" to "3"), target.contents())
     }

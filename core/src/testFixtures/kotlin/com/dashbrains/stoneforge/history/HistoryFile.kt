@@ -18,6 +18,7 @@ private const val ANSWERED = "answered"
 private const val OUTCOME_UNKNOWN = "outcome-unknown"
 private const val HAD_NO_EFFECT = "had-no-effect"
 private const val ABSENT = "~"
+private const val CROSSED_RANGES = "crossed-ranges"
 
 /**
  * Records the calls of one process, one line for each start and each end. Every line goes to the
@@ -97,13 +98,18 @@ class HistoryFile(path: Path) {
             is ScanPage -> "${pairs(response.entries.map { it.key to it.value })}\t${word(response.nextKey)}"
             is WriteResult.Applied -> ABSENT
             is WriteResult.ConditionFailed -> word(response.key)
+            is CrossedRanges -> "$CROSSED_RANGES\t${word(response.splitKey)}"
             else -> error("unknown response $response")
         }
 
         private fun decodeResponse(request: Request, fields: List<String>): Any? = when (request) {
             is Request.Get -> bytes(fields[0])
             is Request.ReadPage -> ScanPage(pairs(fields[0]).map { (key, value) -> Entry(key, checkNotNull(value)) }, bytes(fields[1]))
-            is Request.Apply -> bytes(fields[0])?.let { WriteResult.ConditionFailed(it) } ?: WriteResult.Applied
+            is Request.Apply -> when (fields[0]) {
+                ABSENT -> WriteResult.Applied
+                CROSSED_RANGES -> CrossedRanges(checkNotNull(bytes(fields[1])))
+                else -> WriteResult.ConditionFailed(checkNotNull(bytes(fields[0])))
+            }
         }
 
         /** Hexadecimal keeps every byte, so a corrupt answer stays corrupt in the file. */

@@ -77,6 +77,11 @@ class ServerProcessTest {
             "client.address=localhost" to "client.address",
             "member.a=localhost:99999" to "member.a",
             "snapshot.entries=many" to "snapshot.entries",
+            "split.keys=0x0g" to "split.keys",
+            "split.keys=a,,b" to "split.keys",
+            "split.keys=\\u00e9" to "split.keys",
+            "split.keys=b,a" to "split keys",
+            "split.keys=a,0x61" to "split keys",
             "node.id=b" to "node b is not one of the members",
         )
         for ((line, expected) in mistakes) {
@@ -84,6 +89,15 @@ class ServerProcessTest {
             val failure = assertFailsWith<IllegalArgumentException> { ServerConfig.load(config) }
             assertContains(checkNotNull(failure.message), expected)
         }
+    }
+
+    @Test
+    fun `reads split keys as text and as hexadecimal`() {
+        val config = directory.resolve("node.properties")
+        config.writeText("node.id=a\ndata.dir=x\nclient.address=localhost:7000\nmember.a=localhost:7001\nsplit.keys=0x00ff, b,c d\n")
+
+        val expected = listOf(Bytes.of(byteArrayOf(0, -1)), Bytes.ofUtf8("b"), Bytes.ofUtf8("c d"))
+        assertEquals(expected, ServerConfig.load(config).node.splitKeys)
     }
 
     private fun assertRefused(server: NodeProcess) {

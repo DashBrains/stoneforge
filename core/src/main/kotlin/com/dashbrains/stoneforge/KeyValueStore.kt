@@ -9,9 +9,13 @@ import java.util.concurrent.CompletableFuture
  * asks for less. Failed calls complete with a [StoreException]. Cancelling a future does not stop
  * its call.
  *
+ * The keys are divided into ranges, whose limits are set when the cluster is created. By default,
+ * one range holds all keys.
+ *
  * On a node inside this process, an [Consistency.EVENTUAL] read runs on the calling thread and can
  * block it for a disk read. Its future is complete when the call returns. All other futures complete
- * on the replica's own thread, so hand off long or blocking work instead of running it in a callback.
+ * on the thread of a range. A callback that blocks holds up everything in that range, so hand off
+ * long or blocking work.
  */
 interface KeyValueStore {
 
@@ -20,20 +24,25 @@ interface KeyValueStore {
 
     /**
      * Returns the values of the first of these [keys], in the same order, with `null` for a key that
-     * does not exist. An answer that gets large, or that has many keys, ends early. It can hold fewer
-     * values than there are keys, but always at least one. Ask again for the rest. The values can come
-     * from different moments. [keys] must not be empty.
+     * does not exist. An answer ends early if it gets large, has many keys or gets no value from one of
+     * the ranges. It can hold fewer values than there are keys, but always at least one. Ask again for
+     * the rest. The call fails if the range of the first key does not answer. The values can come from
+     * different moments. [keys] must not be empty.
      */
     fun getMany(keys: List<Bytes>, consistency: Consistency = Consistency.STRONG): CompletableFuture<List<Bytes?>>
 
     /**
-     * Reads up to [Scan.limit] entries in key order. One page is a consistent view of the store.
-     * A page of about 1 MiB ends early, so only [ScanPage.nextKey] says whether more entries follow.
+     * Reads up to [Scan.limit] entries in key order. One page is a consistent view of its range.
+     * A page ends early at about 1 MiB and at the end of a range. It can be empty although more entries
+     * follow, so only [ScanPage.nextKey] says whether to continue.
      */
     fun scan(scan: Scan, consistency: Consistency = Consistency.STRONG): CompletableFuture<ScanPage>
 
     /**
      * Applies every mutation in [write], or none of them if a condition does not hold.
+     *
+     * All its keys, those of the conditions included, must lie in one range. Otherwise the call fails
+     * with [StoreException.CrossesRanges] and has no effect.
      *
      * Writes that run at the same time take effect in any order, even if one caller started them all.
      * An acknowledged write is on disk on a majority of nodes. If the call fails with
@@ -102,6 +111,6 @@ data class Entry(val key: Bytes, val value: Bytes)
 
 /**
  * One page of a scan. Continue with a new [Scan] that starts at [nextKey], or stop when it is
- * `null`. Later pages can see writes made after this one.
+ * `null`. No entry may exist at [nextKey]. Later pages can see writes made after this one.
  */
 data class ScanPage(val entries: List<Entry>, val nextKey: Bytes?)

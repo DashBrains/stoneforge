@@ -11,7 +11,9 @@ option java_multiple_files = true;
 
 service Peer {
   // Carries messages in one direction. The receiver answers on its own stream.
-  rpc Send(stream PeerMessage) returns (SendResponse);
+  // Replaces Send, whose messages named no range. An older node would take the messages of all
+  // ranges for those of its only one.
+  rpc SendToRanges(stream PeerMessage) returns (SendResponse);
 }
 
 message SendResponse {}
@@ -31,6 +33,11 @@ message PeerMessage {
     ReadIndexMessage read_index = 10;
     CallFailedMessage call_failed = 11;
   }
+  // The range whose replica gets the message. The first range has the number 1.
+  uint32 range_id = 12;
+  // Depends on all split keys in the settings of the sender. If they differ from those of the
+  // receiver, the two nodes disagree about which range holds a key.
+  fixed64 split_keys_hash = 13;
 }
 
 message RaftContent {

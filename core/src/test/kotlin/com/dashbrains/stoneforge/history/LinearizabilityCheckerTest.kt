@@ -2,7 +2,10 @@ package com.dashbrains.stoneforge.history
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Condition
+import com.dashbrains.stoneforge.Entry
 import com.dashbrains.stoneforge.Mutation
+import com.dashbrains.stoneforge.Scan
+import com.dashbrains.stoneforge.ScanPage
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
 import kotlin.test.Test
@@ -65,7 +68,25 @@ class LinearizabilityCheckerTest {
         assertFalse(isLinearizable(*unanswered.toTypedArray(), put(one, 1, 2), get(null, 3, 4)))
     }
 
-    private fun isLinearizable(vararg calls: Call) = LinearizabilityChecker.isLinearizable(calls.toList())
+    @Test
+    fun `knows that a page ends with its range and that no write crosses two`() {
+        val checker = LinearizabilityChecker(splitKeys = listOf(Bytes.ofUtf8("m")))
+        val last = Bytes.ofUtf8("z")
+        val both = Request.Apply(Write(listOf(Mutation.Put(key, one), Mutation.Put(last, one))))
+        val page = Request.ReadPage(Scan(Bytes.EMPTY, end = null, limit = 5))
+        val crossed = CrossedRanges(Bytes.ofUtf8("m"))
+
+        fun accepts(vararg calls: Call) = checker.isLinearizable(calls.toList())
+        assertTrue(accepts(call(both, 0, 1, crossed), get(null, 2, 3)))
+        assertFalse(accepts(call(both, 0, 1, crossed), get(one, 2, 3)), "half of the write was applied")
+        assertFalse(accepts(call(both, 0, 1, WriteResult.Applied)))
+
+        assertTrue(accepts(put(one, 0, 1), call(page, 2, 3, ScanPage(listOf(Entry(key, one)), nextKey = Bytes.ofUtf8("m")))))
+        assertFalse(accepts(put(one, 0, 1), call(page, 2, 3, ScanPage(listOf(Entry(key, one)), nextKey = null))), "the scan ended early")
+        assertFalse(accepts(put(one, 0, 1), call(page, 2, 3, ScanPage(listOf(Entry(key, one), Entry(last, one)), nextKey = null))))
+    }
+
+    private fun isLinearizable(vararg calls: Call) = LinearizabilityChecker().isLinearizable(calls.toList())
 
     private fun put(value: Bytes, start: Long, end: Long?) =
         call(Request.Apply(Write(listOf(Mutation.Put(key, value)))), start, end, WriteResult.Applied)

@@ -24,7 +24,7 @@ internal fun snapshotChunk(index: Long, term: Int, content: SnapshotContent = Sn
 /** The message with which the leader [sender] offers its snapshot. */
 internal fun snapshotOffer(sender: String, snapshotIndex: Long, term: Int): InstallSnapshotRequest =
     models.createInstallSnapshotRequestBuilder()
-        .setGroupId("stoneforge")
+        .setGroupId(raftGroupId(1))
         .setSender(NodeId(sender))
         .setTerm(term)
         .setSenderLeader(true)

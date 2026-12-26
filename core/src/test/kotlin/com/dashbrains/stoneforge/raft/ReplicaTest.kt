@@ -10,11 +10,11 @@ import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.simulation.EventLoop
 import com.dashbrains.stoneforge.storage.AppliedState
+import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.ReceivedFile
 import io.microraft.RaftConfig
 import io.microraft.executor.RaftNodeExecutor
-import io.microraft.model.impl.DefaultRaftModelFactory
 import io.opentelemetry.api.trace.StatusCode
 import io.opentelemetry.sdk.OpenTelemetrySdk
 import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter
@@ -29,12 +29,12 @@ import java.util.Random
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import kotlin.io.path.listDirectoryEntries
+import kotlin.io.path.name
 import kotlin.io.path.readBytes
 import kotlin.io.path.writeBytes
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 
 class ReplicaTest {
@@ -52,7 +52,7 @@ class ReplicaTest {
 
     @Test
     fun `runs alone as a single-node store`() {
-        val replica = open(ReplicaConfig("n1", setOf("n1")))
+        val replica = open(ReplicaConfig("n1", setOf("n1"), KeyRange.ALL))
         replica.start()
         loop.runFor(5_000)
 
@@ -69,7 +69,7 @@ class ReplicaTest {
 
     @Test
     fun `fails callbacks with a StoreException and marks the span`() {
-        val replica = open(ReplicaConfig("n1", setOf("n1", "n2", "n3")))
+        val replica = open(ReplicaConfig("n1", setOf("n1", "n2", "n3"), KeyRange.ALL))
         replica.start()
 
         var failure: Throwable? = null
@@ -83,18 +83,9 @@ class ReplicaTest {
     }
 
     @Test
-    fun `refuses data that belongs to another node or cluster`() {
-        open(ReplicaConfig("n1", setOf("n1", "n2", "n3"))).start()
-        loop.runFor(1_000)
-
-        assertFailsWith<IllegalStateException> { open(ReplicaConfig("n2", setOf("n1", "n2", "n3"))) }
-        assertFailsWith<IllegalStateException> { open(ReplicaConfig("n1", setOf("n1"))) }
-    }
-
-    @Test
     fun `keeps working and restarts after it has shortened its log`() {
         val raft = RaftConfig.newBuilder().setCommitCountToTakeSnapshot(3).setTransferSnapshotsFromFollowersEnabled(false).build()
-        val config = ReplicaConfig("n1", setOf("n1"), raft)
+        val config = ReplicaConfig("n1", setOf("n1"), KeyRange.ALL, raft)
         val replica = open(config)
         replica.start()
         loop.runFor(1_000)
@@ -120,7 +111,7 @@ class ReplicaTest {
     @Test
     fun `leaves its data alone until it has recovered`() {
         prepareUninstalledData()
-        val replica = open(ReplicaConfig("n1", setOf("n1", "n2", "n3")))
+        val replica = open(ReplicaConfig("n1", setOf("n1", "n2", "n3"), KeyRange.ALL))
 
         // Until the start finishes, the data on disk may be half replaced.
         replica.receive("n2", ReplicaMessage.DataRequest(transferId = 1, Bytes.EMPTY))
@@ -141,17 +132,17 @@ class ReplicaTest {
     @Test
     fun `answers no read until it has installed the data that a crash interrupted`() {
         val key = Bytes.ofUtf8("a")
-        AppliedState(database).apply(1, Write(listOf(Mutation.Put(key, Bytes.ofUtf8("old")))))
+        AppliedState(database, KeyRange.ALL).apply(1, Write(listOf(Mutation.Put(key, Bytes.ofUtf8("old")))))
         prepareUninstalledData()
-        AppliedState(database).replaceEntries(file = null)
-        val replica = open(ReplicaConfig("n1", setOf("n1", "n2", "n3")))
+        AppliedState(database, KeyRange.ALL).replaceEntries(file = null)
+        val replica = open(ReplicaConfig("n1", setOf("n1", "n2", "n3"), KeyRange.ALL))
         val early = listOf(Consistency.EVENTUAL, Consistency.BEST_EFFORT).map { replica.get(key, it) }.toMutableList()
         loop.runFor(10)
 
         replica.start()
         // A read that still runs stops the replica in the middle of its start, just before it replaces the data.
         val starting = Thread { loop.runFor(10) }
-        database.read {
+        database.read(KeyRange.ALL) {
             starting.start()
             while (starting.state != Thread.State.WAITING) check(starting.isAlive) { "the start did not wait for the read" }
             early += replica.get(key, Consistency.EVENTUAL)
@@ -164,7 +155,7 @@ class ReplicaTest {
 
     @Test
     fun `refuses reads as soon as it starts to stop`() {
-        val replica = open(ReplicaConfig("n1", setOf("n1")))
+        val replica = open(ReplicaConfig("n1", setOf("n1"), KeyRange.ALL))
         replica.start()
         loop.runFor(1_000)
         assertEquals(true, replica.get(Bytes.EMPTY, Consistency.EVENTUAL).isDone, "an eventual read does not wait for the replica's thread")
@@ -177,20 +168,21 @@ class ReplicaTest {
     }
 
     @Test
-    fun `deletes received files that it no longer needs when it opens`() {
+    fun `deletes received files of its range that it no longer needs when it opens`() {
         prepareUninstalledData()
-        Files.createFile(database.receivedDirectory.resolve("abandoned.sst"))
-        AppliedState(database).replaceWith(database.receivedDirectory.resolve("data.sst"), index = 7)
+        Files.createFile(database.receivedDirectory.resolve("1-abandoned.sst"))
+        Files.createFile(database.receivedDirectory.resolve("11-other-range.sst"))
+        AppliedState(database, KeyRange.ALL).replaceWith(database.receivedDirectory.resolve("1-data.sst"), index = 7)
 
-        open(ReplicaConfig("n1", setOf("n1", "n2", "n3")))
+        open(ReplicaConfig("n1", setOf("n1", "n2", "n3"), KeyRange.ALL))
 
-        assertEquals(emptyList(), database.receivedDirectory.listDirectoryEntries())
+        assertEquals(listOf("11-other-range.sst"), database.receivedDirectory.listDirectoryEntries().map { it.name })
     }
 
     @Test
     fun `a replica that failed to apply an entry can start again after a repair`() {
         val raft = RaftConfig.newBuilder().setCommitCountToTakeSnapshot(20).setTransferSnapshotsFromFollowersEnabled(false).build()
-        val config = ReplicaConfig("n1", setOf("n1"), raft)
+        val config = ReplicaConfig("n1", setOf("n1"), KeyRange.ALL, raft)
         val file = NodeDatabase.open(directory.resolve("damaged")).use { damaged ->
             val replica = open(config, damaged)
             replica.start()
@@ -236,7 +228,7 @@ class ReplicaTest {
 
     @Test
     fun `stopping again gives the same answer`() {
-        val replica = open(ReplicaConfig("n1", setOf("n1")))
+        val replica = open(ReplicaConfig("n1", setOf("n1"), KeyRange.ALL))
         replica.start()
         val first = replica.stop()
         loop.runFor(1_000)
@@ -247,7 +239,7 @@ class ReplicaTest {
 
     @Test
     fun `sends no data once it has started to stop`() {
-        val replica = open(ReplicaConfig("n1", setOf("n1", "n2", "n3")))
+        val replica = open(ReplicaConfig("n1", setOf("n1", "n2", "n3"), KeyRange.ALL))
         replica.start()
         loop.runFor(100)
 
@@ -261,16 +253,11 @@ class ReplicaTest {
 
     /** Leaves the database as a crash would, after it recorded received data but before it installed it. */
     private fun prepareUninstalledData() {
-        val models = DefaultRaftModelFactory()
-        val store = RocksRaftStore(database)
-        store.persistAndFlushLocalEndpoint(
-            models.createRaftEndpointPersistentStateBuilder().setLocalEndpoint(NodeId("n1")).setVoting(true).build(),
-        )
-        store.persistAndFlushInitialGroupMembers(testMembers)
-        store.persistSnapshotChunk(snapshotChunk(index = 5, term = 1, SnapshotContent.ReceivedData(7, "data.sst")))
+        val store = RocksRaftStore(database, KeyRange.ALL, "n1", setOf("n1", "n2", "n3"))
+        store.persistSnapshotChunk(snapshotChunk(index = 5, term = 1, SnapshotContent.ReceivedData(7, "1-data.sst")))
         store.flush()
 
-        ReceivedFile(database.receivedDirectory.resolve("data.sst")).run {
+        ReceivedFile(database.receivedDirectory.resolve("1-data.sst")).run {
             append(listOf(Entry(Bytes.ofUtf8("a"), Bytes.ofUtf8("1"))))
             finish()
         }
