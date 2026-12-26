@@ -1,0 +1,14 @@
+<configuration>
+    <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>%level %logger{0} %msg%n%ex{short}</pattern>
+        </encoder>
+    </appender>
+
+    <!-- MicroRaft reports every simulated fault, so its log is off unless you are debugging a seed. -->
+    <logger name="io.microraft" level="OFF" />
+
+    <root level="WARN">
+        <appender-ref ref="STDOUT" />
+    </root>
+</configuration>

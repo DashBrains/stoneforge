@@ -1,0 +1,51 @@
+// Records that one node writes to its own Raft log and metadata.
+// Field numbers are part of the on-disk format, so never reuse or renumber them.
+syntax = "proto3";
+
+package com.dashbrains.stoneforge.raft;
+
+option java_package = "com.dashbrains.stoneforge.raft.proto";
+option java_multiple_files = true;
+
+message LogRecord {
+  uint32 term = 1;
+  oneof operation {
+    WriteRecord write = 2;
+    NewTermRecord new_term = 3;
+  }
+}
+
+// The entry a new leader commits so that it can serve linearizable reads.
+message NewTermRecord {}
+
+message WriteRecord {
+  repeated ConditionRecord conditions = 1;
+  repeated MutationRecord mutations = 2;
+}
+
+message ConditionRecord {
+  bytes key = 1;
+  // Absent means the key must not exist.
+  optional bytes expected_value = 2;
+}
+
+message MutationRecord {
+  bytes key = 1;
+  // Absent means delete the key.
+  optional bytes value = 2;
+}
+
+message TermRecord {
+  uint32 term = 1;
+  optional string voted_for = 2;
+}
+
+message EndpointRecord {
+  string id = 1;
+  bool voting = 2;
+}
+
+message MembersRecord {
+  repeated string members = 1;
+  repeated string voting_members = 2;
+}

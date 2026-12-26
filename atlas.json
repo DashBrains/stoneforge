@@ -1,0 +1,13 @@
+{
+  "schema": 2,
+  "packs": {
+    "core": "1.2.0",
+    "git-hygiene": "1.0.0",
+    "docs-writing": "1.0.0"
+  },
+  "disabled": {
+    "core": [
+      "Copy and design work"
+    ]
+  }
+}
