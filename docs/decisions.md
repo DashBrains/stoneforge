@@ -72,4 +72,4 @@ All strong reads that wait on a node share one question to the leader. etcd [doe
 
 A node reads RocksDB on many threads through one open database. A pool of read-only instances was the alternative. RocksDB is safe to read from many threads, and a read-only instance does not see later writes.
 
-A client sends one request with reads to each server at a time. Reads that arrive meanwhile leave together in the next one. gRPC spends far more time on a message than RocksDB spends on a read. The cost is that one lost message delays every read in it.
+A client sends one request with reads of the same consistency to each server at a time. Reads that arrive meanwhile leave together in the next one. gRPC spends far more time on a message than RocksDB spends on a read. The cost is that one lost message delays every read in it.

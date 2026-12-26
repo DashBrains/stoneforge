@@ -22,8 +22,11 @@ import java.util.concurrent.TimeUnit
 
 private const val RETRY_DELAY_MILLIS = 50L
 
-/** A server needs about a second before it answers a best-effort read from its own data. */
-private const val MIN_READ_ATTEMPT_MILLIS = 1_500L
+/**
+ * A server needs about a second before it answers a best-effort read from its own data. The read can
+ * wait as long before that, until the request before it is answered.
+ */
+private const val MIN_READ_ATTEMPT_MILLIS = 2_500L
 
 /**
  * A store on a cluster of servers. Every server accepts every call, so it stays with one server and
@@ -57,14 +60,19 @@ class RemoteStore(
 
     override fun get(key: Bytes, consistency: Consistency): CompletableFuture<Bytes?> =
         Call(isWrite = false, send = { connection, deadline, isShort ->
-            connection.reads.getValue(consistency).read(listOf(key), deadline, alone = isShort)
+            // In a shared request, a read with little time left would also cut the time of the others.
+            if (isShort) {
+                connection.readNow(listOf(key), consistency, deadline)
+            } else {
+                Futures.transform(connection.readTogether(key, consistency, deadline), { listOf(it) }, MoreExecutors.directExecutor())
+            }
         }) { it.single() }.start()
 
     override fun getMany(keys: List<Bytes>, consistency: Consistency): CompletableFuture<List<Bytes?>> {
         val prefix = readKeyPrefix(keys)
 
         return Call(isWrite = false, send = { connection, deadline, _ ->
-            connection.reads.getValue(consistency).read(prefix, deadline, alone = true)
+            connection.readNow(prefix, consistency, deadline)
         }) { it }.start()
     }
 

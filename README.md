@@ -31,7 +31,7 @@ interface KeyValueStore {
 
 `StoneforgeNode` implements it inside a JVM process that is itself a node of the cluster. `RemoteStore` in the `client` module implements it for clients of a server. It moves on to another server when one cannot answer, and it repeats calls that had no effect.
 
-`getMany` returns the values of the first keys, always at least one, and can end early at about 1 MiB. Those values can come from different moments. `RemoteStore` already sends single `get` calls that wait for the same server together, so most applications need no change.
+`getMany` returns the values of the first keys and always at least one. An answer ends early at about 1 MiB of values, and one from a `RemoteStore` also at 1,024 keys or 4 MiB of keys. The values can come from different moments. `RemoteStore` already sends single `get` calls that wait for the same server together, so most applications need no change.
 
 The interface also has `put` and `delete`, which call `write` with one item. SQL, tables and schemas are out of scope. They belong in databases built on top of Stoneforge.
 
@@ -55,6 +55,7 @@ The conditions of a write are always checked against the latest data, whatever t
 | One write can hold up to 4 MiB. | Nodes send each other every write in one message. |
 | A node can stay behind if the store is large and writes never slow down. | A node has to fetch all data between two snapshots. See the [design](docs/design.md#limits). |
 | The member list is fixed when the cluster is created. | Replacing a node has no design yet. |
+| Nodes and clients must all run the same version. | Rolling upgrades have no design yet. |
 | All keys live in one range. | Splitting comes after the first three-node milestone. |
 
 ## Run three servers

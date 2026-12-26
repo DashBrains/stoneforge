@@ -56,7 +56,7 @@ The node that the caller asked answers from its own data. The caller chooses how
 
 All strong and best-effort reads that wait on a node share one question to the leader. A read uses only an answer to a question that the node asked after the read started, because an earlier answer can miss a write acknowledged in between. The node asks the next question when the last one is answered and more reads wait. It asks again if no answer comes within a second, if another node leads, or after a refusal. One lost message can therefore delay every read that waits at that moment by up to a second, and best-effort reads among them can fall back to older data.
 
-Reads do not pass through Raft's log or its state machine. They go straight to RocksDB, which serves many threads at once. A node refuses reads with `Unavailable` until its start has finished, once it begins to stop, and after it failed to apply an entry. A read that RocksDB cannot serve also fails with `Unavailable`. Closing the database waits for the reads that still run.
+Reads do not pass through Raft's log or its state machine. They go straight to RocksDB, which serves many threads at once. A node serves no read until its start has finished. It refuses reads with `Unavailable` once it begins to stop and after it failed to apply an entry. A read that RocksDB cannot serve also fails with `Unavailable`. Closing the database waits for the reads that still run.
 
 A node holds only data that a majority has on disk, so even an outdated answer never shows a write that the cluster can still lose. Two `EVENTUAL` reads on two nodes can go back in time.
 
@@ -115,9 +115,13 @@ A message can have up to 16 MiB. Three limits keep every message below that.
 
 The client repeats a call only if it had no effect. It sends a request only over an open connection, so a server that is down does not leave a write in doubt. If the connection breaks before the answer arrives, the client repeats a read. A write fails with `OutcomeUnknown` instead. The client stops after 10 seconds, unless the application sets another timeout. A call that had no effect then fails with `Unavailable`. A timeout below eight seconds can leave a write in doubt during an outage, because the server is still looking for a leader when the client stops waiting.
 
-Reads of single keys share requests. If a connection has no read on its way, the client sends the next one at once. Reads that arrive before the answer wait and then leave together, up to 1,024 keys and 4 MiB of keys. Each kind of read has its own queue. Writes and scans never wait.
+Reads of single keys share requests. If a connection has no read on its way, the client sends the next one at once. Reads that arrive before the answer wait and then leave together, up to 1,024 keys and 4 MiB of keys. Each kind of read has its own queue. `getMany`, writes and scans never wait. A read with less time left than one full attempt also leaves at once and alone.
 
-The server ends an answer early at about 1 MiB. The client then sends the remaining reads again, before the newer ones. One attempt of a read, including its time in the queue, gets a third of the timeout or 1.5 seconds, whichever is longer. A server that does not answer therefore holds up no read longer than that.
+The server ends an answer early at about 1 MiB. The client then asks for the other values in several requests at once. Each has as many keys as the answer had values.
+
+One attempt of a read, including its time in the queue, gets a third of the timeout or 2.5 seconds, whichever is longer. A server that does not answer therefore holds up no read longer than that. The 2.5 seconds are enough for a best-effort read that waits for another one, when each takes a second because no leader answers. With a timeout below 2.5 seconds, reads do not share requests, and many clients get fewer reads per second.
+
+Servers and clients must run the same version.
 
 ## Failures
 

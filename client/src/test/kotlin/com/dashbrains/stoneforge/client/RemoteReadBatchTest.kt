@@ -44,7 +44,7 @@ class RemoteReadBatchTest {
         val requests = start("n1")
         store.awaitConnections(servers.keys)
 
-        val active = fillSlots(requests)
+        val active = occupy(requests)
         val strong = store.get(key)
         val bestEffort = store.get(key, Consistency.BEST_EFFORT)
         val eventual = store.get(key, Consistency.EVENTUAL)
@@ -55,7 +55,7 @@ class RemoteReadBatchTest {
             assertEquals(listOf(key), request.keys)
             request.answers(listOf(key))
         }
-        active.first().answers(listOf(null))
+        active.answers(listOf(null))
 
         val strongRequest = requests.takeRequest()
         assertEquals(Consistency.STRONG, strongRequest.consistency)
@@ -71,10 +71,10 @@ class RemoteReadBatchTest {
         val working = start("n2") { request -> request.answers(request.keys.map { valueFor(it) }) }
         store.awaitConnections()
 
-        val active = fillSlots(failing)
+        val active = occupy(failing)
         val keys = (0..3).map { Bytes.ofUtf8("failed $it") }
         val reads = keys.map { store.get(it) }
-        active.first().answers(listOf(null))
+        active.answers(listOf(null))
 
         val batch = failing.takeRequest()
         assertEquals(keys, batch.keys)
@@ -84,6 +84,38 @@ class RemoteReadBatchTest {
         val retried = mutableListOf<Bytes>()
         while (retried.size < keys.size) retried += working.takeRequest().keys
         assertEquals(keys.toSet(), retried.toSet())
+    }
+
+    @Test
+    fun `getMany and reads with little time do not wait for each other`() {
+        val requests = start("n1")
+
+        RemoteStore(addresses.filterKeys { it == "n1" }, timeout = Duration.ofSeconds(2)).use { impatient ->
+            impatient.awaitConnections()
+            val reads = List(3) { impatient.get(key).thenApply(::listOf) } + List(3) { impatient.getMany(listOf(key)) }
+
+            val sent = List(reads.size) { requests.takeRequest() }
+            for (request in sent) request.answers(listOf(key))
+
+            for (read in reads) assertEquals(listOf(key), read.await())
+        }
+    }
+
+    /** A server without a leader needs a second for every best-effort read. */
+    @Test
+    fun `a best-effort read has time to wait for the one before it`() {
+        val later = CompletableFuture.delayedExecutor(1, TimeUnit.SECONDS)
+        start("n1") { request -> later.execute { request.answers(request.keys.map(::valueFor)) } }
+
+        RemoteStore(addresses.filterKeys { it == "n1" }, timeout = Duration.ofSeconds(3)).use { store ->
+            store.awaitConnections()
+            val reads = List(10) {
+                Thread.sleep(20)
+                store.get(key, Consistency.BEST_EFFORT)
+            }
+
+            for (read in reads) assertEquals(valueFor(key), read.await())
+        }
     }
 
     @Test
@@ -109,12 +141,12 @@ class RemoteReadBatchTest {
         val requests = start("n1")
         store.awaitConnections(servers.keys)
 
-        val active = fillSlots(requests)
+        val active = occupy(requests)
         val secondKey = Bytes.ofUtf8("second")
         val first = store.get(key)
         val second = store.get(secondKey)
         val waiting = first.thenApply { listOf(it, second.await()) }
-        active.first().answers(listOf(null))
+        active.answers(listOf(null))
 
         val request = requests.takeRequest()
         assertEquals(listOf(key, secondKey), request.keys)
@@ -151,12 +183,12 @@ class RemoteReadBatchTest {
         val requests = start("n1")
         store.awaitConnections(servers.keys)
 
-        val active = List(MAX_READ_BATCH_IN_FLIGHT) { store.get(key).also { requests.takeRequest() } }
+        val active = store.get(key).also { requests.takeRequest() }
         val queued = listOf(store.get(key), store.getMany(listOf(key, Bytes.EMPTY)))
 
         store.close()
 
-        for (read in active + queued) {
+        for (read in queued + active) {
             assertIs<StoreException.Unavailable>(assertFailsWith<ExecutionException> { read.await() }.cause)
         }
     }
@@ -208,11 +240,12 @@ class RemoteReadBatchTest {
         return requests
     }
 
-    private fun fillSlots(requests: LinkedBlockingQueue<Request>): List<Request> =
-        List(MAX_READ_BATCH_IN_FLIGHT) {
-            store.get(key)
-            requests.takeRequest()
-        }
+    /** The request that later strong reads wait for. */
+    private fun occupy(requests: LinkedBlockingQueue<Request>): Request {
+        store.get(key)
+
+        return requests.takeRequest()
+    }
 
     private fun LinkedBlockingQueue<Request>.takeRequest(): Request =
         assertNotNull(poll(10, TimeUnit.SECONDS), "no request reached the server")

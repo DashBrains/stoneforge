@@ -20,8 +20,9 @@ interface KeyValueStore {
 
     /**
      * Returns the values of the first of these [keys], in the same order, with `null` for a key that
-     * does not exist. An answer of about 1 MiB ends early, so it can hold fewer values than there are
-     * keys, but always at least one. Ask again for the rest. The values can come from different moments.
+     * does not exist. An answer that gets large, or that has many keys, ends early. It can hold fewer
+     * values than there are keys, but always at least one. Ask again for the rest. The values can come
+     * from different moments. [keys] must not be empty.
      */
     fun getMany(keys: List<Bytes>, consistency: Consistency = Consistency.STRONG): CompletableFuture<List<Bytes?>>
 

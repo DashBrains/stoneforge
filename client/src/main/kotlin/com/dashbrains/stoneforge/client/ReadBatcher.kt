@@ -1,10 +1,7 @@
 package com.dashbrains.stoneforge.client
 
 import com.dashbrains.stoneforge.Bytes
-import com.dashbrains.stoneforge.Consistency
 import com.dashbrains.stoneforge.StoreException
-import com.dashbrains.stoneforge.client.proto.GetManyRequest
-import com.dashbrains.stoneforge.client.proto.GetManyResponse
 import com.google.common.util.concurrent.FutureCallback
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -16,12 +13,10 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
-// In both three-connection benchmark runs, one slot gave the highest eventual read throughput at
-// 100 and 1,000 clients. The median for one client stayed near 0.10 ms.
-internal const val MAX_READ_BATCH_IN_FLIGHT = 1
 internal const val MAX_READ_BATCH_KEYS = 1_024
 internal const val MAX_READ_BATCH_KEY_BYTES = 4 * 1024 * 1024
 
+/** The first of these [keys] that fit in one request, and at least one. */
 internal fun readKeyPrefix(keys: List<Bytes>): List<Bytes> {
     require(keys.isNotEmpty()) { "a read needs at least one key" }
 
@@ -40,15 +35,23 @@ internal fun readKeyPrefix(keys: List<Bytes>): List<Bytes> {
     return keys.subList(0, count).toList()
 }
 
-/** Groups waiting reads on one connection with one consistency. */
+/**
+ * Groups reads of single keys on one connection with one consistency.
+ *
+ * A read leaves at once if no other one is on its way. Reads that arrive before the answer leave
+ * together after it. More requests at a time gave fewer reads per second in benchmarks.
+ *
+ * [send] returns the values of a prefix of the keys, or `null` while there is no connection.
+ */
 internal class ReadBatcher(
-    private val consistency: Consistency,
     private val timer: ScheduledExecutorService,
-    private val send: (GetManyRequest, Deadline) -> ListenableFuture<GetManyResponse>?,
+    private val send: (keys: List<Bytes>, deadline: Deadline) -> ListenableFuture<List<Bytes?>>?,
 ) : AutoCloseable {
 
     private val lock = Any()
     private val waiting = ArrayDeque<Read>()
+
+    /** One batch, or the parts of a batch whose answer ended early. */
     private val running = mutableSetOf<Batch>()
     private var closed = false
     private var watchedDeadline: Deadline? = null
@@ -57,8 +60,8 @@ internal class ReadBatcher(
     // A future can already be done when its callback is attached.
     private val replies = MoreExecutors.newSequentialExecutor(MoreExecutors.directExecutor())
 
-    fun read(keys: List<Bytes>, deadline: Deadline, alone: Boolean): ListenableFuture<List<Bytes?>> {
-        val read = Read(keys, deadline, alone)
+    fun read(key: Bytes, deadline: Deadline): ListenableFuture<Bytes?> {
+        val read = Read(key, deadline)
         val batch = synchronized(lock) {
             if (closed) return Futures.immediateFailedFuture(StoreException.Unavailable())
 
@@ -87,97 +90,68 @@ internal class ReadBatcher(
     }
 
     private fun takeBatch(): Batch? {
-        if (waiting.isEmpty() || running.size >= MAX_READ_BATCH_IN_FLIGHT) return null
+        if (waiting.isEmpty() || running.isNotEmpty()) return null
 
         val first = waiting.removeFirst()
         val reads = mutableListOf(first)
-        var deadline = first.deadline
 
-        if (!first.alone && !deadline.isExpired) {
-            var bytes = first.keys.single().size
+        if (!first.deadline.isExpired) {
+            var bytes = first.key.size
 
             while (reads.size < MAX_READ_BATCH_KEYS && waiting.isNotEmpty()) {
                 val next = waiting.first()
-                if (next.alone || next.deadline.isExpired) break
-
-                val size = next.keys.single().size
-                if (size > MAX_READ_BATCH_KEY_BYTES - bytes) break
+                if (next.deadline.isExpired || next.key.size > MAX_READ_BATCH_KEY_BYTES - bytes) break
 
                 reads += waiting.removeFirst()
-                bytes += size
-                deadline = deadline.minimum(next.deadline)
+                bytes += next.key.size
             }
         }
 
-        val batch = Batch(reads, deadline)
-        running += batch
-
-        return batch
+        return Batch(reads).also(running::add)
     }
 
     private fun dispatch(batch: Batch) {
-        if (batch.deadline.isExpired) {
-            replies.execute { finish(batch, null, deadlineExceeded()) }
-            return
+        val call = when {
+            batch.deadline.isExpired -> Futures.immediateFailedFuture(deadlineExceeded())
+            else -> send(batch.reads.map { it.key }, batch.deadline) ?: Futures.immediateFailedFuture(Status.UNAVAILABLE.asException())
         }
-
-        val keys = if (batch.reads.size == 1) batch.reads.single().keys else batch.reads.map { it.keys.single() }
-        val request = StoreProtocol.getManyRequest(keys, consistency)
-        val call = send(request, batch.deadline) ?: Futures.immediateFailedFuture(Status.UNAVAILABLE.asException())
 
         Futures.addCallback(
             call,
-            object : FutureCallback<GetManyResponse> {
-                override fun onSuccess(response: GetManyResponse) {
-                    when {
-                        response.hasFailure() -> finish(batch, null, StoreProtocol.exception(response.failure))
-                        response.valuesCount !in 1..keys.size ->
-                            finish(batch, null, Status.INTERNAL.withDescription("invalid read answer length").asException())
-                        else -> finish(batch, StoreProtocol.values(response), null)
-                    }
-                }
+            object : FutureCallback<List<Bytes?>> {
+                override fun onSuccess(values: List<Bytes?>) = finish(batch, values)
 
-                override fun onFailure(cause: Throwable) = finish(batch, null, cause)
+                override fun onFailure(cause: Throwable) = fail(batch, cause)
             },
             replies,
         )
     }
 
-    private fun finish(batch: Batch, values: List<Bytes?>?, failure: Throwable?) {
-        val answered = when {
-            values == null -> 0
-            batch.reads.size == 1 -> 1
-            else -> values.size
-        }
+    private fun finish(batch: Batch, values: List<Bytes?>) {
+        // The values are large if they did not fit in one answer. Parts of the length that did fit
+        // can travel together. One after another they would each cost a round trip.
+        val parts = batch.reads.drop(values.size).chunked(values.size).map(::Batch)
 
         val next = synchronized(lock) {
             if (!running.remove(batch)) return
 
-            if (values != null) {
-                for (index in batch.reads.lastIndex downTo answered) {
-                    val read = batch.reads[index]
-                    waiting.addFirst(read)
-                    watch(read.deadline)
-                }
-            }
+            running += parts
+            parts + listOfNotNull(takeBatch())
+        }
+
+        next.forEach(::dispatch)
+        for ((read, value) in batch.reads.zip(values)) read.result.set(value)
+    }
+
+    private fun fail(batch: Batch, cause: Throwable) {
+        val next = synchronized(lock) {
+            if (!running.remove(batch)) return
 
             takeBatch()
         }
 
         next?.let(::dispatch)
-
-        if (failure != null) {
-            for (read in batch.reads) read.result.setException(failure)
-            return
-        }
-
-        val answer = checkNotNull(values)
-        if (batch.reads.size == 1) {
-            batch.reads.single().result.set(answer)
-            return
-        }
-
-        for (index in 0 until answered) batch.reads[index].result.set(listOf(answer[index]))
+        for (read in batch.reads) read.result.setException(cause)
     }
 
     private fun watch(deadline: Deadline) {
@@ -218,9 +192,11 @@ internal class ReadBatcher(
 
     private fun deadlineExceeded() = Status.DEADLINE_EXCEEDED.asException()
 
-    private class Read(val keys: List<Bytes>, val deadline: Deadline, val alone: Boolean) {
-        val result: SettableFuture<List<Bytes?>> = SettableFuture.create()
+    private class Read(val key: Bytes, val deadline: Deadline) {
+        val result: SettableFuture<Bytes?> = SettableFuture.create()
     }
 
-    private class Batch(val reads: List<Read>, val deadline: Deadline)
+    private class Batch(val reads: List<Read>) {
+        val deadline: Deadline = reads.map { it.deadline }.reduce(Deadline::minimum)
+    }
 }
