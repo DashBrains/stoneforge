@@ -12,6 +12,9 @@ import org.rocksdb.WriteBatch
 import org.rocksdb.WriteOptions
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
 /**
  * One node's RocksDB database. RocksDB locks the directory, so a second open fails, whether it
@@ -35,6 +38,25 @@ class NodeDatabase private constructor(
     private val writeOptions = WriteOptions()
     private val openSnapshots = mutableSetOf<Snapshot>()
 
+    /** Many reads run at once. A replacement of all data and [close] each run alone. */
+    private val access = ReentrantReadWriteLock()
+    private var isClosed = false
+
+    /**
+     * Runs [operation], which any thread may do at any time. It fails once the database is closed,
+     * because touching a closed database crashes the JVM.
+     */
+    internal fun <T> read(operation: () -> T): T = access.read {
+        check(!isClosed) { "the database is closed" }
+        operation()
+    }
+
+    /** Runs [change] while no [read] runs. Other work on the database is not held back, so the caller must not overlap it. */
+    internal fun <T> exclusively(change: () -> T): T = access.write {
+        check(!isClosed) { "the database is closed" }
+        change()
+    }
+
     /** Writes [batch] atomically. It becomes durable at the next [sync]. */
     internal fun write(batch: WriteBatch) = rocks.write(writeOptions, batch)
 
@@ -48,7 +70,11 @@ class NodeDatabase private constructor(
         if (openSnapshots.remove(snapshot)) rocks.releaseSnapshot(snapshot)
     }
 
-    override fun close() {
+    /** Waits for each running [read]. The caller must have ended all other work on the database. */
+    override fun close(): Unit = access.write {
+        if (isClosed) return
+
+        isClosed = true
         openSnapshots.toList().forEach(::releaseSnapshot)
         listOf(userData, raftLog, metadata).forEach(ColumnFamilyHandle::close)
         writeOptions.close()

@@ -1,75 +1,18 @@
 package com.dashbrains.stoneforge.raft
 
-import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Consistency
 import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
-import com.dashbrains.stoneforge.simulation.EventLoop
-import com.dashbrains.stoneforge.storage.NodeDatabase
-import io.microraft.RaftConfig
-import io.microraft.executor.RaftNodeExecutor
-import io.microraft.model.impl.DefaultRaftModelFactory
 import io.microraft.model.message.PreVoteRequest
-import io.microraft.model.message.RaftMessage
 import io.microraft.model.message.VoteRequest
-import org.junit.jupiter.api.io.TempDir
-import java.nio.file.Path
-import java.util.Random
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.TimeUnit
-import kotlin.test.AfterTest
-import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 
-/** Makes calls on the follower n1. The test plays the leader n2 and decides what it answers and when. */
-class CallRouterTest {
-
-    @TempDir
-    lateinit var directory: Path
-
-    private val loop = EventLoop()
-    private val sent = mutableListOf<ReplicaMessage.Call>()
-    private val raftMessages = mutableListOf<RaftMessage>()
-    private val database by lazy { NodeDatabase.open(directory) }
-    private val models = DefaultRaftModelFactory()
-    private val key = Bytes.ofUtf8("key")
-    private val value = Bytes.ofUtf8("value")
-    private var isLeaderConnected = true
-
-    private val replica by lazy {
-        val executor = object : RaftNodeExecutor {
-            override fun execute(task: Runnable) = loop.after(0, task::run)
-            override fun submit(task: Runnable) = loop.after(0, task::run)
-            override fun schedule(task: Runnable, delay: Long, timeUnit: TimeUnit) = loop.after(timeUnit.toMillis(delay), task::run)
-        }
-        val transport = ReplicaTransport { _, message ->
-            when (message) {
-                is ReplicaMessage.Call -> if (isLeaderConnected) sent += message
-                is ReplicaMessage.Raft -> raftMessages += message.message
-                else -> Unit
-            }
-            isLeaderConnected
-        }
-
-        // As in a real node, an election starts while a call still waits.
-        val raft = RaftConfig.newBuilder().setLeaderHeartbeatPeriodSecs(1).setLeaderHeartbeatTimeoutSecs(3)
-            .setTransferSnapshotsFromFollowersEnabled(false).build()
-
-        Replica.open(ReplicaConfig("n1", setOf("n1", "n2", "n3"), raft), database, ReplicaRuntime(executor, transport, loop.clock, Random(1)))
-    }
-
-    @BeforeTest
-    fun follow() {
-        replica.start()
-        replicate(commitIndex = 0)
-    }
-
-    @AfterTest
-    fun close() = database.close()
+internal class CallRouterTest : FollowerTest() {
 
     @Test
     fun `sends a write again only after an answer to the last attempt`() {
@@ -241,32 +184,6 @@ class CallRouterTest {
 
         assertIs<StoreException.OutcomeUnknown>(failureOf(write))
         assertIs<StoreException.Unavailable>(failureOf(read))
-    }
-
-    /** Runs until the node sends its next request to the leader, and takes it from [sent]. */
-    private inline fun <reified T : ReplicaMessage.Call> awaitRequest(): T {
-        assertEquals(true, loop.runUntil(1_500) { sent.isNotEmpty() }, "the node sent nothing")
-
-        return assertIs<T>(sent.removeFirst())
-    }
-
-    private fun answer(message: ReplicaMessage.Call) {
-        replica.receive("n2", message)
-        loop.runFor(10)
-    }
-
-    /** Sends what the leader n2 sends to keep its lead, with the first [writes] entries of its log. */
-    private fun replicate(commitIndex: Long, writes: Int = 0) {
-        val entries = (1L..writes).map { index ->
-            val operation = LogOperation.ApplyWrite(Write(listOf(Mutation.Put(key, value))))
-            models.createLogEntryBuilder().setIndex(index).setTerm(1).setOperation(operation).build()
-        }
-        val message = models.createAppendEntriesRequestBuilder().setGroupId(GROUP_ID).setSender(NodeId("n2")).setTerm(1)
-            .setPreviousLogTerm(if (commitIndex > 0) 1 else 0).setPreviousLogIndex(commitIndex).setCommitIndex(commitIndex).setLogEntries(entries)
-            .setQuerySequenceNumber(0).setFlowControlSequenceNumber(0).build()
-
-        replica.receive("n2", ReplicaMessage.Raft(message))
-        loop.runFor(10)
     }
 
     /** Lets the node win the next election with the votes of n3. */

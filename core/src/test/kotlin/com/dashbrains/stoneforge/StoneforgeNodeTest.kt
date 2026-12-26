@@ -99,7 +99,8 @@ class StoneforgeNodeTest {
                 threads.submit {
                     while (!isStopping.get()) {
                         calls += node.put(Bytes.ofUtf8("key"), Bytes.EMPTY)
-                        calls += node.get(Bytes.ofUtf8("key"))
+                        for (consistency in Consistency.entries) calls += node.get(Bytes.ofUtf8("key"), consistency)
+                        calls += node.scan(Scan(Bytes.EMPTY, end = null, limit = 10), Consistency.EVENTUAL)
                         LockSupport.parkNanos(50_000)
                     }
                 }

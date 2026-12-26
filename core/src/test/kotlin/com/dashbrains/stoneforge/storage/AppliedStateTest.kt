@@ -60,6 +60,14 @@ class AppliedStateTest {
     }
 
     @Test
+    fun `reads many keys in the order asked and ends early once the answer is large`() {
+        apply(put("a", "1"), put("b", "2"))
+
+        assertEquals(listOf(key("2"), null, key("1"), key("2")), state.getMany(listOf(key("b"), key("x"), key("a"), key("b"))))
+        assertEquals(listOf<Bytes?>(key("2")), state.getMany(listOf(key("b"), key("a")), maxBytes = 1))
+    }
+
+    @Test
     fun `scans one page at a time up to an exclusive end`() {
         apply(put("a", "1"), put("b", "2"), put("c", "3"), put("d", "4"))
 

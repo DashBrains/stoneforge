@@ -65,3 +65,11 @@ A read is `STRONG`, `BEST_EFFORT` or `EVENTUAL`. [Consul](https://developer.hash
 The answer does not say whether it fell back. A caller who needs to know can send a strong read, and an eventual one if that fails.
 
 Strong is the default, because outdated data in a read before a write leads to lost updates. Transactions built on Stoneforge must use it for the same reason.
+
+## 11. Reads share their work
+
+All strong reads that wait on a node share one question to the leader. etcd [does the same](https://github.com/etcd-io/etcd/blob/v3.6.18/server/etcdserver/v3_server.go). A read joins only a question that has not been sent yet, because an older answer could miss a write that was acknowledged before the read started.
+
+A node reads RocksDB on many threads through one open database. A pool of read-only instances was the alternative. RocksDB is safe to read from many threads, and a read-only instance does not see later writes.
+
+A client sends one request with reads of the same consistency to each server at a time. Reads that arrive meanwhile leave together in the next one. gRPC spends far more time on a message than RocksDB spends on a read. The cost is that one lost message delays every read in it.

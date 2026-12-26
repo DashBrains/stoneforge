@@ -8,7 +8,8 @@ option java_package = "com.dashbrains.stoneforge.client.proto";
 option java_multiple_files = true;
 
 service Store {
-  rpc Get(GetRequest) returns (GetResponse);
+  // Replaces Get, which read one key. An old client must not take the new answer for a missing value.
+  rpc GetMany(GetManyRequest) returns (GetManyResponse);
   rpc Scan(ScanRequest) returns (ScanResponse);
   rpc Write(WriteRequest) returns (WriteResponse);
 }
@@ -38,15 +39,20 @@ enum Consistency {
   EVENTUAL = 2;
 }
 
-message GetRequest {
-  bytes key = 1;
+message GetManyRequest {
+  repeated bytes keys = 1;
   Consistency consistency = 2;
 }
 
-message GetResponse {
+message GetManyResponse {
+  // The values of the first keys, in the order of the request. At least one, unless the call failed.
+  repeated GetValue values = 1;
+  optional Failure failure = 2;
+}
+
+message GetValue {
   // Absent if the key does not exist.
   optional bytes value = 1;
-  optional Failure failure = 2;
 }
 
 message ScanRequest {

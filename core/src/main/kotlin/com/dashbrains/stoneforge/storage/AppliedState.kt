@@ -16,7 +16,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.name
 
-private const val MAX_PAGE_BYTES = 1024 * 1024
+private const val MAX_ANSWER_BYTES = 1024 * 1024
 private val APPLIED_INDEX_KEY = "applied_index".encodeToByteArray()
 
 /**
@@ -24,9 +24,15 @@ private val APPLIED_INDEX_KEY = "applied_index".encodeToByteArray()
  *
  * The index of the last applied entry is written in the same batch as its changes. After a
  * crash the data and the index therefore agree, and replay can skip what is already there.
+ *
+ * One thread applies entries and replaces the data. Any thread may call [get], [getMany] and [scan].
  */
 internal class AppliedState(private val database: NodeDatabase) {
 
+    /** Set by the first step of a replacement and cleared by the last. It changes only while no read runs. */
+    private var isHalfReplaced = false
+
+    /** Moves forward only after the data of the entry can be read. */
     @Volatile
     var appliedIndex: Long = readAppliedIndex()
         private set
@@ -45,9 +51,28 @@ internal class AppliedState(private val database: NodeDatabase) {
     /** Records that the entry at [index] is applied when it changes no user data. */
     fun applyEmpty(index: Long) = advanceTo(index) {}
 
-    fun get(key: Bytes): Bytes? = database.rocks.get(database.userData, key.toByteArray())?.let(Bytes::of)
+    fun get(key: Bytes): Bytes? = read { find(key) }
 
-    fun scan(scan: Scan, maxBytes: Int = MAX_PAGE_BYTES): ScanPage {
+    /** Returns the values of the first [keys], and stops once they reach [maxBytes]. */
+    fun getMany(keys: List<Bytes>, maxBytes: Int = MAX_ANSWER_BYTES): List<Bytes?> = read {
+        val values = mutableListOf<Bytes?>()
+        var size = 0L
+
+        for (key in keys) {
+            if (size >= maxBytes) break
+
+            val value = find(key)
+            values += value
+            size += entrySize(Bytes.EMPTY, value)
+        }
+
+        values
+    }
+
+    fun scan(scan: Scan, maxBytes: Int = MAX_ANSWER_BYTES): ScanPage = read { readPage(scan, maxBytes) }
+
+    /** The iterator shows the data as it was when it opened, so the page is one consistent view. */
+    private fun readPage(scan: Scan, maxBytes: Int): ScanPage {
         val entries = mutableListOf<Entry>()
         var size = 0L
 
@@ -80,17 +105,21 @@ internal class AppliedState(private val database: NodeDatabase) {
      * Replaces all data with [file], or with nothing if that is `null`, and moves to [index].
      *
      * A crash part way leaves a mixture behind, with the old index. The caller must have stored
-     * durably that this has to run, and must run it again before it uses the data.
+     * durably that this has to run, and must run it again before it uses the data. If this fails,
+     * all reads fail until it has succeeded.
      */
-    fun replaceWith(file: Path?, index: Long) {
+    fun replaceWith(file: Path?, index: Long) = database.exclusively {
         replaceEntries(file)
 
         advanceTo(index) {}
         database.sync()
+        isHalfReplaced = false
     }
 
     /** The part of [replaceWith] that a crash can interrupt or leave without its new index. */
-    fun replaceEntries(file: Path?) {
+    fun replaceEntries(file: Path?) = database.exclusively {
+        isHalfReplaced = true
+
         deleteAll()
         file?.let(::ingest)
     }
@@ -120,7 +149,14 @@ internal class AppliedState(private val database: NodeDatabase) {
         Files.deleteIfExists(link)
     }
 
-    private fun holds(condition: Condition): Boolean = get(condition.key) == condition.expectedValue
+    private fun holds(condition: Condition): Boolean = find(condition.key) == condition.expectedValue
+
+    private fun find(key: Bytes): Bytes? = database.rocks.get(database.userData, key.toByteArray())?.let(Bytes::of)
+
+    private fun <T> read(operation: () -> T): T = database.read {
+        check(!isHalfReplaced) { "the data is half replaced" }
+        operation()
+    }
 
     private fun advanceTo(index: Long, addChanges: (WriteBatch) -> Unit) {
         check(index > appliedIndex) { "entry $index is already applied, the last applied entry is $appliedIndex" }

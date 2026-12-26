@@ -12,6 +12,7 @@ import io.microraft.executor.RaftNodeExecutor
 import io.microraft.model.message.AppendEntriesRequest
 import java.nio.file.Path
 import java.util.Random
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 
 /**
@@ -66,6 +67,9 @@ internal class SimulatedCluster(seed: Long, private val directory: Path, nodeCou
         var lastCheckedIndex = 0L
         lateinit var replica: Replica
 
+        /** Completes once the replica has recovered from what is on its disk. It refuses reads until then. */
+        lateinit var started: CompletableFuture<Unit>
+
         val executor = object : RaftNodeExecutor {
             override fun execute(task: Runnable) = runLater(0, task)
 
@@ -97,7 +101,7 @@ internal class SimulatedCluster(seed: Long, private val directory: Path, nodeCou
             ReplicaRuntime(node.executor, node.transport, loop.clock, Random(random.nextLong())),
         )
         running[id] = node
-        node.replica.start()
+        node.started = node.replica.start()
     }
 
     fun crash(id: String) {

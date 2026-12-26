@@ -8,22 +8,25 @@ import com.dashbrains.stoneforge.ScanPage
 import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
-import com.dashbrains.stoneforge.client.proto.StoreGrpc
 import com.google.common.util.concurrent.FutureCallback
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
+import io.grpc.Deadline
 import java.net.InetSocketAddress
 import java.time.Duration
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 private const val RETRY_DELAY_MILLIS = 50L
 
-/** A server needs about a second before it answers a best-effort read from its own data. */
-private const val MIN_READ_ATTEMPT_MILLIS = 1_500L
+/**
+ * A server needs about a second before it answers a best-effort read from its own data. The read can
+ * wait as long before that, until the request before it is answered.
+ */
+private const val MIN_READ_ATTEMPT_MILLIS = 2_500L
 
 /**
  * A store on a cluster of servers. Every server accepts every call, so it stays with one server and
@@ -45,29 +48,38 @@ class RemoteStore(
         require(servers.isNotEmpty()) { "a store needs at least one server" }
     }
 
-    internal val connections = servers.mapValues { (_, address) -> ServerConnection(address) }
-    private val nodeIds = servers.keys.toList()
-    private val timer = Executors.newSingleThreadScheduledExecutor { task ->
+    private val timer = ScheduledThreadPoolExecutor(1) { task ->
         Thread(task, "stoneforge-client").apply { isDaemon = true }
-    }
+    }.apply { removeOnCancelPolicy = true }
+    internal val connections = servers.mapValues { (_, address) -> ServerConnection(address, timer) }
+    private val nodeIds = servers.keys.toList()
 
     /** The node that the next call asks first. */
     @Volatile
     private var preferredNode = nodeIds.first()
 
-    override fun get(key: Bytes, consistency: Consistency): CompletableFuture<Bytes?> {
-        val request = StoreProtocol.getRequest(key, consistency)
+    override fun get(key: Bytes, consistency: Consistency): CompletableFuture<Bytes?> =
+        Call(isWrite = false, send = { connection, deadline, isShort ->
+            // In a shared request, a read with little time left would also cut the time of the others.
+            if (isShort) {
+                connection.readNow(listOf(key), consistency, deadline)
+            } else {
+                Futures.transform(connection.readTogether(key, consistency, deadline), { listOf(it) }, MoreExecutors.directExecutor())
+            }
+        }) { it.single() }.start()
 
-        return Call(isWrite = false, { it.get(request) }) { response ->
-            if (response.hasFailure()) throw StoreProtocol.exception(response.failure)
-            StoreProtocol.value(response)
-        }.start()
+    override fun getMany(keys: List<Bytes>, consistency: Consistency): CompletableFuture<List<Bytes?>> {
+        val prefix = readKeyPrefix(keys)
+
+        return Call(isWrite = false, send = { connection, deadline, _ ->
+            connection.readNow(prefix, consistency, deadline)
+        }) { it }.start()
     }
 
     override fun scan(scan: Scan, consistency: Consistency): CompletableFuture<ScanPage> {
         val request = StoreProtocol.scanRequest(scan, consistency)
 
-        return Call(isWrite = false, { it.scan(request) }) { response ->
+        return Call(isWrite = false, send = { connection, deadline, _ -> connection.openStub()?.withDeadline(deadline)?.scan(request) }) { response ->
             if (response.hasFailure()) throw StoreProtocol.exception(response.failure)
             StoreProtocol.page(response)
         }.start()
@@ -76,7 +88,7 @@ class RemoteStore(
     override fun write(write: Write): CompletableFuture<WriteResult> {
         val request = StoreProtocol.writeRequest(write)
 
-        return Call(isWrite = true, { it.write(request) }) { response ->
+        return Call(isWrite = true, send = { connection, deadline, _ -> connection.openStub()?.withDeadline(deadline)?.write(request) }) { response ->
             if (response.hasFailure()) throw StoreProtocol.exception(response.failure)
             StoreProtocol.result(response)
         }.start()
@@ -91,10 +103,10 @@ class RemoteStore(
     /** One call by the application, which can take several attempts. [decode] throws the failure a server answered with. */
     private inner class Call<R, T>(
         private val isWrite: Boolean,
-        private val send: (StoreGrpc.StoreFutureStub) -> ListenableFuture<R>,
+        private val send: (connection: ServerConnection, deadline: Deadline, isShort: Boolean) -> ListenableFuture<R>?,
         private val decode: (R) -> T,
     ) {
-        private val deadline = System.nanoTime() + timeout.toNanos()
+        private val deadline = Deadline.after(timeout.toNanos(), TimeUnit.NANOSECONDS)
         private val result = CompletableFuture<T>()
         private var lastFailure: Throwable? = null
         private var attemptStart = 0L
@@ -110,22 +122,25 @@ class RemoteStore(
         }
 
         private fun attempt(nodeId: String) {
-            val remaining = deadline - System.nanoTime()
+            val remaining = deadline.timeRemaining(TimeUnit.NANOSECONDS)
             if (remaining <= 0) {
-                result.completeExceptionally(StoreException.Unavailable(lastFailure))
+                fail(StoreException.Unavailable(lastFailure))
                 return
             }
 
             attemptStart = System.nanoTime()
+            val limit = if (isWrite) deadline else Deadline.after(attemptNanos, TimeUnit.NANOSECONDS)
             // Sending only on an open connection keeps a write to a dead server from having an unknown outcome.
-            val stub = connections.getValue(nodeId).openStub() ?: return retryAfter(nodeId)
+            val pending = send(connections.getValue(nodeId), deadline.minimum(limit), deadline.isBefore(limit))
+                ?: return retryAfter(nodeId)
 
             Futures.addCallback(
-                send(stub.withDeadlineAfter(minOf(remaining, attemptNanos), TimeUnit.NANOSECONDS)),
+                pending,
                 object : FutureCallback<R> {
                     override fun onSuccess(response: R) = finish(nodeId, response)
 
-                    override fun onFailure(cause: Throwable) = afterLostAnswer(nodeId, cause)
+                    override fun onFailure(cause: Throwable) =
+                        if (cause is StoreException) afterFailure(nodeId, cause) else afterLostAnswer(nodeId, cause)
                 },
                 MoreExecutors.directExecutor(),
             )
@@ -139,7 +154,7 @@ class RemoteStore(
             }
 
             preferredNode = nodeId
-            result.complete(value)
+            complete { result.complete(value) }
         }
 
         private fun afterFailure(nodeId: String, failure: StoreException) {
@@ -150,12 +165,12 @@ class RemoteStore(
                     retryAfter(nodeId)
                 } else {
                     preferredNode = nodeAfter(nodeId)
-                    result.completeExceptionally(failure)
+                    fail(failure)
                 }
                 is StoreException.OutcomeUnknown -> {
                     // The server may have lost the others.
                     preferredNode = nodeAfter(nodeId)
-                    result.completeExceptionally(failure)
+                    fail(failure)
                 }
             }
         }
@@ -167,7 +182,7 @@ class RemoteStore(
         private fun canFinishAnotherAttempt(): Boolean {
             val now = System.nanoTime()
 
-            return !isWrite || deadline - now > now - attemptStart
+            return !isWrite || deadline.timeRemaining(TimeUnit.NANOSECONDS) > now - attemptStart
         }
 
         private fun afterLostAnswer(nodeId: String, cause: Throwable) {
@@ -175,7 +190,7 @@ class RemoteStore(
 
             if (isWrite) {
                 preferredNode = nodeAfter(nodeId)
-                result.completeExceptionally(StoreException.OutcomeUnknown(cause))
+                fail(StoreException.OutcomeUnknown(cause))
             } else {
                 retryAfter(nodeId)
             }
@@ -184,12 +199,20 @@ class RemoteStore(
         private fun retryAfter(failedNode: String) {
             val nodeId = nodeAfter(failedNode)
             preferredNode = nodeId
+            val delay = minOf(TimeUnit.MILLISECONDS.toNanos(RETRY_DELAY_MILLIS), deadline.timeRemaining(TimeUnit.NANOSECONDS))
 
             try {
-                timer.schedule({ attempt(nodeId) }, RETRY_DELAY_MILLIS, TimeUnit.MILLISECONDS)
+                timer.schedule({ attempt(nodeId) }, delay, TimeUnit.NANOSECONDS)
             } catch (closed: RejectedExecutionException) {
-                result.completeExceptionally(StoreException.Unavailable(closed))
+                fail(StoreException.Unavailable(closed))
             }
+        }
+
+        private fun fail(failure: StoreException) = complete { result.completeExceptionally(failure) }
+
+        /** On its own thread, because a callback of the application can wait for another read of the same answer. */
+        private fun complete(completion: () -> Unit) {
+            Thread.startVirtualThread(completion)
         }
     }
 

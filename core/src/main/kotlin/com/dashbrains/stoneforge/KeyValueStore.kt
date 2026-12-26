@@ -6,14 +6,25 @@ import java.util.concurrent.CompletableFuture
  * An ordered, replicated key-value store.
  *
  * Every node of the cluster accepts every call. Reads are [Consistency.STRONG] unless the caller
- * asks for less. Failed calls complete with a [StoreException]. Futures complete on the replica's
- * own thread, so hand off long or blocking work instead of running it in a callback. Cancelling a
- * future does not stop its call.
+ * asks for less. Failed calls complete with a [StoreException]. Cancelling a future does not stop
+ * its call.
+ *
+ * On a node inside this process, an [Consistency.EVENTUAL] read runs on the calling thread and can
+ * block it for a disk read. Its future is complete when the call returns. All other futures complete
+ * on the replica's own thread, so hand off long or blocking work instead of running it in a callback.
  */
 interface KeyValueStore {
 
     /** Returns the value of [key], or `null` if it does not exist. */
     fun get(key: Bytes, consistency: Consistency = Consistency.STRONG): CompletableFuture<Bytes?>
+
+    /**
+     * Returns the values of the first of these [keys], in the same order, with `null` for a key that
+     * does not exist. An answer that gets large, or that has many keys, ends early. It can hold fewer
+     * values than there are keys, but always at least one. Ask again for the rest. The values can come
+     * from different moments. [keys] must not be empty.
+     */
+    fun getMany(keys: List<Bytes>, consistency: Consistency = Consistency.STRONG): CompletableFuture<List<Bytes?>>
 
     /**
      * Reads up to [Scan.limit] entries in key order. One page is a consistent view of the store.

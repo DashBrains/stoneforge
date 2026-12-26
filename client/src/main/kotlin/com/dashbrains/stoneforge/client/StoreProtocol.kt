@@ -11,8 +11,9 @@ import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.client.proto.Failure
-import com.dashbrains.stoneforge.client.proto.GetRequest
-import com.dashbrains.stoneforge.client.proto.GetResponse
+import com.dashbrains.stoneforge.client.proto.GetManyRequest
+import com.dashbrains.stoneforge.client.proto.GetManyResponse
+import com.dashbrains.stoneforge.client.proto.GetValue
 import com.dashbrains.stoneforge.client.proto.KeyValue
 import com.dashbrains.stoneforge.client.proto.OutcomeUnknown
 import com.dashbrains.stoneforge.client.proto.ScanRequest
@@ -31,21 +32,36 @@ import com.dashbrains.stoneforge.client.proto.Mutation as MutationMessage
  */
 object StoreProtocol {
 
-    fun getRequest(key: Bytes, consistency: Consistency): GetRequest =
-        GetRequest.newBuilder().setKey(key.toByteString()).setConsistency(message(consistency)).build()
+    fun getManyRequest(keys: List<Bytes>, consistency: Consistency): GetManyRequest {
+        require(keys.isNotEmpty()) { "a read needs at least one key" }
 
-    fun key(request: GetRequest): Bytes = request.key.toBytes()
+        val request = GetManyRequest.newBuilder().setConsistency(message(consistency))
+        for (key in keys) request.addKeys(key.toByteString())
 
-    fun consistency(request: GetRequest): Consistency = consistency(request.consistency)
+        return request.build()
+    }
 
-    fun getResponse(value: Bytes?): GetResponse {
-        val response = GetResponse.newBuilder()
-        value?.let { response.setValue(it.toByteString()) }
+    fun keys(request: GetManyRequest): List<Bytes> {
+        require(request.keysCount > 0) { "a read needs at least one key" }
+
+        return request.keysList.map { it.toBytes() }
+    }
+
+    fun consistency(request: GetManyRequest): Consistency = consistency(request.consistency)
+
+    fun getManyResponse(values: List<Bytes?>): GetManyResponse {
+        val response = GetManyResponse.newBuilder()
+        for (value in values) {
+            val message = GetValue.newBuilder()
+            value?.let { message.setValue(it.toByteString()) }
+            response.addValues(message)
+        }
 
         return response.build()
     }
 
-    fun value(response: GetResponse): Bytes? = if (response.hasValue()) response.value.toBytes() else null
+    fun values(response: GetManyResponse): List<Bytes?> =
+        response.valuesList.map { if (it.hasValue()) it.value.toBytes() else null }
 
     fun scanRequest(scan: Scan, consistency: Consistency): ScanRequest {
         val request = ScanRequest.newBuilder()

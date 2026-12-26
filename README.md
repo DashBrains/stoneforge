@@ -9,7 +9,7 @@ Stoneforge is a distributed RocksDB. It keeps an ordered key-value store on thre
 
 ## What works today
 
-- The store supports `get`, `scan` and an atomic `write` that can require keys to hold expected values.
+- The store supports `get`, `getMany`, `scan` and an atomic `write` that can require keys to hold expected values.
 - The cluster acknowledges a write after a majority of nodes has it on disk.
 - Every node accepts every read and write, whichever node leads.
 - By default, a read sees every write acknowledged before the read started. A read can ask for less, see [read consistency](#read-consistency).
@@ -23,12 +23,15 @@ The tests run three replicas in one process, cut their power, drop their message
 ```kotlin
 interface KeyValueStore {
     fun get(key: Bytes, consistency: Consistency = Consistency.STRONG): CompletableFuture<Bytes?>
+    fun getMany(keys: List<Bytes>, consistency: Consistency = Consistency.STRONG): CompletableFuture<List<Bytes?>>
     fun scan(scan: Scan, consistency: Consistency = Consistency.STRONG): CompletableFuture<ScanPage>
     fun write(write: Write): CompletableFuture<WriteResult>
 }
 ```
 
 `StoneforgeNode` implements it inside a JVM process that is itself a node of the cluster. `RemoteStore` in the `client` module implements it for clients of a server. It moves on to another server when one cannot answer, and it repeats calls that had no effect.
+
+`getMany` returns the values of the first keys and always at least one. An answer ends early at about 1 MiB of values, and one from a `RemoteStore` also at 1,024 keys or 4 MiB of keys. The values can come from different moments. `RemoteStore` already sends single `get` calls that wait for the same server together, so most applications need no change.
 
 The interface also has `put` and `delete`, which call `write` with one item. SQL, tables and schemas are out of scope. They belong in databases built on top of Stoneforge.
 
@@ -52,6 +55,7 @@ The conditions of a write are always checked against the latest data, whatever t
 | One write can hold up to 4 MiB. | Nodes send each other every write in one message. |
 | A node can stay behind if the store is large and writes never slow down. | A node has to fetch all data between two snapshots. See the [design](docs/design.md#limits). |
 | The member list is fixed when the cluster is created. | Replacing a node has no design yet. |
+| Nodes and clients must all run the same version. | Rolling upgrades have no design yet. |
 | All keys live in one range. | Splitting comes after the first three-node milestone. |
 
 ## Run three servers
@@ -100,6 +104,34 @@ RemoteStore(servers).use { store ->
 }
 ```
 
+## Measure a cluster
+
+The `benchmark` module holds a tool that puts load on a running cluster. It prints a Markdown table with the throughput, latencies and failed calls of each workload and number of clients.
+
+> [!WARNING]
+> The tool overwrites data. It uses the keys `0` to `keys - 1`, each as an 8-byte integer, and writes random values to them. Run it only on a cluster whose data you do not need.
+
+Build the tool and run it against the three servers above:
+
+```sh
+./gradlew :benchmark:installDist
+benchmark/build/install/benchmark/bin/benchmark workloads=write,read-strong seconds=5
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `servers` | `127.0.0.1:7101`, `:7102` and `:7103` | The client addresses, as `host:port` separated by commas. |
+| `workloads` | all | Any of `write`, `write-batch`, `read-strong`, `read-best-effort`, `read-eventual` and `scan-strong`. |
+| `clients` | `1,100,1000` | How many clients call at the same time. The tool runs every workload once for each number. |
+| `connections` | `12` | How many `RemoteStore` instances the clients share. Each one uses a single server. |
+| `keys` | `100000` | How many keys the calls choose from. |
+| `value.bytes` | `256` | The size of each value. |
+| `batch` | `100` | How many keys one `write-batch` call writes. |
+| `scan.limit` | `100` | How many entries one `scan-strong` call asks for. |
+| `warmup.seconds` | `3` | How long each run lasts before the tool starts to measure. |
+| `seconds` | `10` | How long the tool measures each run. |
+| `fill` | `true` | Writes every key once before the first run. The write workloads change data even with `false`. |
+
 ## Run a node inside an application
 
 Each of the three applications starts one node. Give every node the same members.
@@ -143,6 +175,7 @@ Check more simulated histories, or replay one that failed:
 | `core` | The store API, Raft replication, RocksDB storage and the traffic between nodes |
 | `client` | The client for remote servers and its network protocol |
 | `server` | The server process |
+| `benchmark` | The tool that measures a running cluster |
 | `docs/design.md` | How it works |
 | `docs/decisions.md` | Choices that are expensive to reverse, and why |
 | `docs/roadmap.md` | What gets built next |

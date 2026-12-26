@@ -2,6 +2,7 @@ package com.dashbrains.stoneforge.raft
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Condition
+import com.dashbrains.stoneforge.Consistency
 import com.dashbrains.stoneforge.Entry
 import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.StoreException
@@ -21,9 +22,11 @@ import io.opentelemetry.sdk.trace.SdkTracerProvider
 import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor
 import org.junit.jupiter.api.io.TempDir
 import org.rocksdb.FlushOptions
+import org.rocksdb.RocksDBException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Random
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.readBytes
@@ -134,6 +137,45 @@ class ReplicaTest {
         assertEquals(7, sent.filterIsInstance<ReplicaMessage.Data>().single().appliedIndex)
     }
 
+    /** The crash hit after the old data was gone and before the new data was there. */
+    @Test
+    fun `answers no read until it has installed the data that a crash interrupted`() {
+        val key = Bytes.ofUtf8("a")
+        AppliedState(database).apply(1, Write(listOf(Mutation.Put(key, Bytes.ofUtf8("old")))))
+        prepareUninstalledData()
+        AppliedState(database).replaceEntries(file = null)
+        val replica = open(ReplicaConfig("n1", setOf("n1", "n2", "n3")))
+        val early = listOf(Consistency.EVENTUAL, Consistency.BEST_EFFORT).map { replica.get(key, it) }.toMutableList()
+        loop.runFor(10)
+
+        replica.start()
+        // A read that still runs stops the replica in the middle of its start, just before it replaces the data.
+        val starting = Thread { loop.runFor(10) }
+        database.read {
+            starting.start()
+            while (starting.state != Thread.State.WAITING) check(starting.isAlive) { "the start did not wait for the read" }
+            early += replica.get(key, Consistency.EVENTUAL)
+        }
+        starting.join(10_000)
+
+        for (read in early) assertIs<StoreException.Unavailable>(failureOf(read))
+        assertEquals(Bytes.ofUtf8("1"), replica.get(key, Consistency.EVENTUAL).getNow(null))
+    }
+
+    @Test
+    fun `refuses reads as soon as it starts to stop`() {
+        val replica = open(ReplicaConfig("n1", setOf("n1")))
+        replica.start()
+        loop.runFor(1_000)
+        assertEquals(true, replica.get(Bytes.EMPTY, Consistency.EVENTUAL).isDone, "an eventual read does not wait for the replica's thread")
+        assertEquals(null, failureOf(replica.get(Bytes.EMPTY, Consistency.EVENTUAL)))
+
+        replica.stop()
+        assertIs<StoreException.Unavailable>(failureOf(replica.get(Bytes.EMPTY, Consistency.EVENTUAL)))
+        loop.runFor(1_000)
+        assertIs<StoreException.Unavailable>(failureOf(replica.get(Bytes.EMPTY, Consistency.EVENTUAL)))
+    }
+
     @Test
     fun `deletes received files that it no longer needs when it opens`() {
         prepareUninstalledData()
@@ -168,11 +210,16 @@ class ReplicaTest {
             val replica = open(config, damaged)
             replica.start()
             loop.runFor(1_000)
+            val reads = listOf(Consistency.EVENTUAL, Consistency.STRONG).map { replica.get(Bytes.ofUtf8("a"), it) }
+            loop.runFor(1_000)
+            for (read in reads) assertIs<RocksDBException>(assertIs<StoreException.Unavailable>(failureOf(read)).cause)
+
             replica.write(Write(listOf(Mutation.Put(Bytes.ofUtf8("b"), Bytes.EMPTY)), listOf(Condition(Bytes.ofUtf8("a"), null))))
             repeat(30) { replica.put(Bytes.ofUtf8("c$it"), Bytes.EMPTY) }
             loop.runFor(1_000)
             assertEquals(false, replica.isRunning)
             assertEquals(true, replica.stopped.isDone)
+            assertIs<StoreException.Unavailable>(failureOf(replica.get(Bytes.ofUtf8("c0"), Consistency.EVENTUAL)))
         }
 
         file.writeBytes(healthy)
@@ -228,6 +275,8 @@ class ReplicaTest {
             finish()
         }
     }
+
+    private fun failureOf(call: CompletableFuture<*>): Throwable? = call.handle { _, failure -> failure }.getNow(null)
 
     private fun open(config: ReplicaConfig, database: NodeDatabase = this.database): Replica {
         val executor = object : RaftNodeExecutor {
