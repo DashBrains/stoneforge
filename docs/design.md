@@ -228,7 +228,7 @@ Two subclasses run this test. In `ServerClusterTest` the processes are servers, 
 
 Only `EmbeddedClusterTest` calls a leader directly after it was frozen. The clients of a server move on to another one before that.
 
-The simulation does not reliably catch every storage bug. It never cuts the power between two syncs of one Raft task. Separate tests cover an unsynced vote, an entry applied twice, a sync that never reaches the disk a power loss while received data is installed, and a log that ends in the middle of a split.
+The simulation does not reliably catch every storage bug. It never cuts the power between two syncs of one Raft task. Separate tests cover an unsynced vote, an entry applied twice, a sync that never reaches the disk, a power loss while received data is installed, and a log that ends in the middle of a split.
 
 It also rarely reaches the moment when a replaced leader still believes that it leads. `AnyNodeTest` creates that moment and checks that neither the old leader nor its last follower answers a strong read. The same test covers a read that starts while an older answer from the leader is on its way, which 20 seeds of the simulation did not catch.
 
