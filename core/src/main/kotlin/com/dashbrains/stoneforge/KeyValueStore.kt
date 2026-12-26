@@ -5,24 +5,26 @@ import java.util.concurrent.CompletableFuture
 /**
  * An ordered, replicated key-value store.
  *
- * Reads are linearizable: they see every write acknowledged before the read started. Failed
- * calls complete with a [StoreException]. Futures complete on the replica's own thread, so
- * hand off long or blocking work instead of running it in a callback.
+ * Every node of the cluster accepts every call. Reads are [Consistency.STRONG] unless the caller
+ * asks for less. Failed calls complete with a [StoreException]. Futures complete on the replica's
+ * own thread, so hand off long or blocking work instead of running it in a callback. Cancelling a
+ * future does not stop its call.
  */
 interface KeyValueStore {
 
     /** Returns the value of [key], or `null` if it does not exist. */
-    fun get(key: Bytes): CompletableFuture<Bytes?>
+    fun get(key: Bytes, consistency: Consistency = Consistency.STRONG): CompletableFuture<Bytes?>
 
     /**
      * Reads up to [Scan.limit] entries in key order. One page is a consistent view of the store.
      * A page of about 1 MiB ends early, so only [ScanPage.nextKey] says whether more entries follow.
      */
-    fun scan(scan: Scan): CompletableFuture<ScanPage>
+    fun scan(scan: Scan, consistency: Consistency = Consistency.STRONG): CompletableFuture<ScanPage>
 
     /**
      * Applies every mutation in [write], or none of them if a condition does not hold.
      *
+     * Writes that run at the same time take effect in any order, even if one caller started them all.
      * An acknowledged write is on disk on a majority of nodes. If the call fails with
      * [StoreException.OutcomeUnknown], the write may or may not take effect.
      */
@@ -34,7 +36,8 @@ interface KeyValueStore {
 }
 
 /**
- * Mutations to apply in order, if every condition holds at the moment the write is applied.
+ * Mutations to apply in order, if every condition holds at the moment the write is applied. A
+ * condition never sees outdated data, whatever [Consistency] the caller reads with.
  *
  * A write can hold up to [MAX_BYTES], because the nodes send each other every write in one message.
  */

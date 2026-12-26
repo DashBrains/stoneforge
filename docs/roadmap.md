@@ -8,6 +8,7 @@ The first milestone is three nodes that hold one range and keep every acknowledg
 | 2 | Snapshots shorten the log, and a node that fell far behind fetches the data | Done, tested by `ClusterSimulationTest` and `DataTransferTest` |
 | 3 | Three server processes and their clients talk over gRPC, and no acknowledged write is lost when processes are killed under load | Done, tested by `ServerClusterTest` |
 | 4 | Library mode passes the same tests as server mode | Done, tested by `EmbeddedClusterTest` |
-| 5 | An experiment runs 1,000 idle ranges on one node before designing range splitting | Planned |
+| 5 | Every node accepts every call, and a read chooses its consistency | Done, tested by `ClusterSimulationTest`, `AnyNodeTest`, `CallRouterTest`, `ServerClusterTest` and `EmbeddedClusterTest` |
+| 6 | An experiment runs 1,000 idle ranges on one node before designing range splitting | Planned |
 
 Replacing a node, range splitting, placement, backup, authentication and rolling upgrades have no design yet. They come after the first milestone.

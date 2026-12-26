@@ -9,6 +9,7 @@ import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.copyAfterPowerLoss
 import io.microraft.RaftConfig
 import io.microraft.executor.RaftNodeExecutor
+import io.microraft.model.message.AppendEntriesRequest
 import java.nio.file.Path
 import java.util.Random
 import java.util.concurrent.TimeUnit
@@ -33,6 +34,9 @@ internal class SimulatedCluster(seed: Long, private val directory: Path, nodeCou
     /** The chance of losing a message, and separately of delivering it twice or late. */
     var messageFaultRate = 0.0
 
+    /** How much later than usual a message from one node to another arrives, or `null` if it gets lost. */
+    var extraDelayMillis: (from: String, to: String) -> Long? = { _, _ -> 0 }
+
     private val raftConfig = RaftConfig.newBuilder()
         .setLeaderHeartbeatPeriodSecs(1)
         .setLeaderHeartbeatTimeoutSecs(3)
@@ -43,9 +47,15 @@ internal class SimulatedCluster(seed: Long, private val directory: Path, nodeCou
     private val running = mutableMapOf<String, Node>()
     private val restarts = mutableMapOf<String, Int>()
     private var isolated = emptySet<String>()
-    private val agreement = ReplicaAgreement()
+    private var lastLeaderId: String? = null
+    private var lastTerm = 0
+
+    val agreement = ReplicaAgreement()
 
     val runningNodes: List<Node> get() = nodeIds.mapNotNull(running::get)
+
+    /** The node that led in the highest term so far, or `null` if it is down. Only a leader sends log entries. */
+    val lastLeader: Node? get() = running[lastLeaderId]
 
     init {
         nodeIds.forEach(::start)
@@ -119,11 +129,21 @@ internal class SimulatedCluster(seed: Long, private val directory: Path, nodeCou
         running.clear()
     }
 
-    private fun deliver(from: String, to: String, message: ReplicaMessage) {
-        if (isUnlucky()) return
+    /** Like a real connection, it notices at once that a node is down, but not that a message was lost on the way. */
+    private fun deliver(from: String, to: String, message: ReplicaMessage): Boolean {
+        val raftMessage = (message as? ReplicaMessage.Raft)?.message
+        if (raftMessage is AppendEntriesRequest && raftMessage.term > lastTerm) {
+            lastLeaderId = from
+            lastTerm = raftMessage.term
+        }
 
-        repeat(if (isUnlucky()) 2 else 1) {
-            loop.after(messageDelayMillis()) {
+        if (to !in running) return false
+        val extraDelay = extraDelayMillis(from, to)
+        if (extraDelay == null || isUnlucky()) return true
+
+        val isRepeated = message !is ReplicaMessage.WriteRequest && isUnlucky()
+        repeat(if (isRepeated) 2 else 1) {
+            loop.after(extraDelay + messageDelayMillis()) {
                 val connected = (from in isolated) == (to in isolated)
                 if (connected && to in running) {
                     running.getValue(to).replica.receive(from, message)
@@ -131,6 +151,8 @@ internal class SimulatedCluster(seed: Long, private val directory: Path, nodeCou
                 }
             }
         }
+
+        return true
     }
 
     /** An unlucky message arrives after the election timeout, when the cluster may have a new leader. */

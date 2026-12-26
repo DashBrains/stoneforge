@@ -32,6 +32,7 @@ internal class ReplicatedStateMachine(
             is LogOperation -> applyOnce(commitIndex, operation)
             is ReadOperation.Get -> state.get(operation.key)
             is ReadOperation.ReadPage -> state.scan(operation.scan)
+            ReadOperation.Nothing -> null
             else -> error("unknown operation ${operation.javaClass.name}")
         }
     }

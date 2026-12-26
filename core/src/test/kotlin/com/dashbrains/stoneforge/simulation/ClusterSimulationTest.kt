@@ -49,8 +49,10 @@ class ClusterSimulationTest {
         val unknown = runs.sumOf { run -> run.history.count { it.end == null } }
         val crashes = runs.sumOf { it.crashCount }
         val transfers = runs.sumOf { it.dataTransferCount }
-        println("simulated $seedCount seeds: $acknowledged acknowledged calls, $unknown unknown outcomes, $crashes crashes, $transfers data transfers")
+        val weakReads = runs.sumOf { it.weakReadCount }
+        println("simulated $seedCount seeds: $acknowledged acknowledged calls, $unknown unknown outcomes, $weakReads weak reads, $crashes crashes, $transfers data transfers")
         assertTrue(acknowledged > seedCount * 50, "too few calls succeeded to prove anything: $acknowledged")
+        assertTrue(weakReads > seedCount * 10, "too few weak reads succeeded to prove anything: $weakReads")
         assertTrue(crashes > seedCount, "too few crashes to prove anything: $crashes")
         assertTrue(transfers >= seedCount, "too few data transfers to prove anything: $transfers")
     }
@@ -174,6 +176,7 @@ class ClusterSimulationTest {
         val finalStates: List<List<Entry>>,
         val crashCount: Int,
         val dataTransferCount: Int,
+        val weakReadCount: Int,
     ) {
         var isLinearizable = false
     }
@@ -188,6 +191,8 @@ class ClusterSimulationTest {
         faults.stopAndRepair()
         cluster.messageFaultRate = 0.0
         cluster.loop.runFor(15_000)
+        clients.isBestEffortStrong = true
+        cluster.loop.runFor(10_000)
         clients.stop()
         cluster.loop.runFor(10_000)
         clients.readEverything()
@@ -200,6 +205,7 @@ class ClusterSimulationTest {
             finalStates = cluster.runningNodes.map(::contents),
             crashCount = faults.crashCount,
             dataTransferCount = cluster.dataTransferCount,
+            weakReadCount = clients.weakReadCount,
         )
     }
 

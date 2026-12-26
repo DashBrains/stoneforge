@@ -46,6 +46,29 @@ class PeerConnectionsTest {
     }
 
     @Test
+    fun `says whether a message is on its way`() {
+        val message = ReplicaMessage.DataExpired(1)
+        repeat(20) {
+            assertEquals(false, connections.send("n2", message))
+            Thread.sleep(10)
+        }
+
+        // Also covers the message that opens the stream.
+        startServer("n2")
+        val sent = mutableListOf<Long>()
+        var id = 1L
+        while (sent.size < 10 && id++ < 1_000) {
+            if (connections.send("n2", ReplicaMessage.DataExpired(id))) sent += id
+            Thread.sleep(10)
+        }
+
+        assertEquals(10, sent.size)
+        val arrived = List(10) { (received.poll(5, TimeUnit.SECONDS)?.second as? ReplicaMessage.DataExpired)?.transferId }
+        assertEquals<List<Long?>>(sent, arrived)
+        assertEquals(null, received.poll(200, TimeUnit.MILLISECONDS))
+    }
+
+    @Test
     fun `a busy node takes the next message only after it handled the last one`() {
         isBusy = true
         startServer("n2")

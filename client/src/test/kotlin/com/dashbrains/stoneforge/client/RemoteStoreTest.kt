@@ -1,6 +1,7 @@
 package com.dashbrains.stoneforge.client
 
 import com.dashbrains.stoneforge.Bytes
+import com.dashbrains.stoneforge.Consistency
 import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.client.proto.GetRequest
@@ -15,6 +16,7 @@ import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder
 import io.grpc.stub.StreamObserver
 import java.time.Duration
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -31,27 +33,39 @@ class RemoteStoreTest {
     private val key = Bytes.ofUtf8("key")
     private val value = Bytes.ofUtf8("value")
     private val addresses = localAddresses(listOf("n1", "n2", "n3"))
-    private val servers = mutableListOf<Server>()
+    private val servers = mutableMapOf<String, Server>()
     private val store = RemoteStore(addresses, timeout = Duration.ofSeconds(3))
 
     @AfterTest
     fun close() {
         store.close()
-        servers.forEach { it.shutdownNow().awaitTermination(5, TimeUnit.SECONDS) }
+        servers.values.forEach { it.shutdownNow().awaitTermination(5, TimeUnit.SECONDS) }
     }
 
     @Test
-    fun `follows the hint to the leader and stays there`() {
-        val follower = start("n1", ScriptedStore(StoreException.NotLeader("n3")))
-        start("n2", ScriptedStore(StoreException.NotLeader(null)))
-        val leader = start("n3", ScriptedStore())
+    fun `leaves a server that cannot serve and stays with the one that can`() {
+        val failing = start("n1", ScriptedStore(StoreException.Unavailable()))
+        val working = start("n2", ScriptedStore())
+        val unused = start("n3", ScriptedStore())
+        store.awaitConnections()
 
         assertEquals(WriteResult.Applied, store.put(key, value).await())
-        val redirects = follower.calls.get()
+        val failures = failing.calls.get()
         assertEquals(value, store.get(key).await())
 
-        assertEquals(1, leader.writes.get())
-        assertEquals(redirects, follower.calls.get(), "the second call did not go to the leader first")
+        assertEquals(2, working.calls.get())
+        assertEquals(failures, failing.calls.get(), "the second call did not go to the working server first")
+        assertEquals(0, unused.calls.get())
+    }
+
+    @Test
+    fun `asks for the consistency that the caller chose`() {
+        val server = start("n1", ScriptedStore())
+
+        store.get(key).await()
+        store.get(key, Consistency.EVENTUAL).await()
+
+        assertEquals(listOf(Consistency.STRONG, Consistency.EVENTUAL), server.consistencies)
     }
 
     @Test
@@ -74,12 +88,34 @@ class RemoteStoreTest {
     }
 
     @Test
-    fun `passes on a write outcome that the server does not know`() {
+    fun `passes on a write outcome that the server does not know and asks another server next`() {
         val nodes = listOf("n1", "n2", "n3").map { start(it, ScriptedStore(StoreException.OutcomeUnknown())) }
+        store.awaitConnections()
 
         assertIs<StoreException.OutcomeUnknown>(failureOf(store.put(key, value)))
-
         assertEquals(1, nodes.sumOf { it.calls.get() })
+
+        repeat(2) { assertIs<StoreException.OutcomeUnknown>(failureOf(store.put(key, value))) }
+        assertEquals(listOf(1, 1, 1), nodes.map { it.calls.get() })
+    }
+
+    @Test
+    fun `a write that a server gave up on late is not left in doubt by another attempt`() {
+        val nodes = listOf("n1", "n2", "n3").map { start(it, ScriptedStore(StoreException.Unavailable(), delayMillis = 2_000)) }
+
+        assertIs<StoreException.Unavailable>(failureOf(store.put(key, value)))
+
+        assertEquals(1, nodes.sumOf { it.writes.get() })
+    }
+
+    @Test
+    fun `a short timeout still leaves a server time to answer from its own data`() {
+        start("n1", ScriptedStore(delayMillis = 1_200))
+
+        RemoteStore(addresses, timeout = Duration.ofSeconds(2)).use {
+            it.awaitConnections()
+            assertEquals(value, it.get(key, Consistency.BEST_EFFORT).await())
+        }
     }
 
     @Test
@@ -93,6 +129,7 @@ class RemoteStoreTest {
     fun `asks another server when one does not answer`() {
         val frozen = start("n1", ScriptedStore(answers = false))
         listOf("n2", "n3").forEach { start(it, ScriptedStore()) }
+        store.awaitConnections()
 
         assertEquals(value, store.get(key).await())
         assertEquals(1, frozen.calls.get())
@@ -101,6 +138,7 @@ class RemoteStoreTest {
     @Test
     fun `asks another server first after a write got no answer`() {
         val nodes = listOf("n1", "n2", "n3").map { start(it, ScriptedStore(answers = false)) }
+        store.awaitConnections()
 
         repeat(3) { assertIs<StoreException.OutcomeUnknown>(failureOf(store.put(key, value))) }
 
@@ -140,15 +178,19 @@ class RemoteStoreTest {
     }
 
     /** Fails every call with [failure] if there is one, and breaks off the first [lostAnswers] calls. */
-    private inner class ScriptedStore(private val failure: StoreException? = null, private val lostAnswers: Int = 0, private val answers: Boolean = true) :
+    private inner class ScriptedStore(private val failure: StoreException? = null, private val lostAnswers: Int = 0, private val answers: Boolean = true, private val delayMillis: Long = 0) :
         StoreGrpc.StoreImplBase() {
 
         val calls = AtomicInteger()
         val writes = AtomicInteger()
+        val consistencies = CopyOnWriteArrayList<Consistency>()
 
-        override fun get(request: GetRequest, responses: StreamObserver<GetResponse>) = responses.answer(
-            if (failure == null) StoreProtocol.getResponse(value) else GetResponse.newBuilder().setFailure(StoreProtocol.failure(failure)).build(),
-        )
+        override fun get(request: GetRequest, responses: StreamObserver<GetResponse>) {
+            consistencies += StoreProtocol.consistency(request)
+            responses.answer(
+                if (failure == null) StoreProtocol.getResponse(value) else GetResponse.newBuilder().setFailure(StoreProtocol.failure(failure)).build(),
+            )
+        }
 
         override fun write(request: WriteRequest, responses: StreamObserver<WriteResponse>) {
             writes.incrementAndGet()
@@ -161,15 +203,26 @@ class RemoteStoreTest {
             if (calls.incrementAndGet() <= lostAnswers) return onError(Status.UNAVAILABLE.asException())
             if (!answers) return
 
+            Thread.sleep(delayMillis)
             onNext(response)
             onCompleted()
         }
     }
 
     private fun start(id: String, service: ScriptedStore): ScriptedStore {
-        servers += NettyServerBuilder.forAddress(addresses.getValue(id)).addService(service).build().start()
+        servers[id] = NettyServerBuilder.forAddress(addresses.getValue(id)).addService(service).build().start()
 
         return service
+    }
+
+    /** A store passes over a server while it still connects to it, so the order of servers is certain only after this. */
+    private fun RemoteStore.awaitConnections() {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+
+        while (servers.keys.any { connections.getValue(it).openStub() == null }) {
+            check(System.nanoTime() < deadline) { "the store did not connect to every server" }
+            Thread.sleep(10)
+        }
     }
 
     private fun <T> CompletableFuture<T>.await(): T = get(10, TimeUnit.SECONDS)

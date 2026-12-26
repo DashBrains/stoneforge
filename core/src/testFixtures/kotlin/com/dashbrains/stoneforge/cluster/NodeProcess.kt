@@ -59,7 +59,7 @@ class NodeProcess private constructor(val process: Process, private val output: 
         fun launch(name: String, javaHome: String, classpath: String, mainClass: String, arguments: List<String>, directory: Path): NodeProcess {
             val output = createTempFile(directory, "$name-", ".log")
             val libraries = directory.resolve("$name-libraries").createDirectories()
-            val command = listOf("$javaHome/bin/java", "-Xmx512m", "--enable-native-access=ALL-UNNAMED", "-cp", classpath, mainClass) + arguments
+            val command = listOf("$javaHome/bin/java", "-Xmx512m", "--enable-native-access=ALL-UNNAMED", "-Dstoneforge.log.level=INFO", "-cp", classpath, mainClass) + arguments
             val process = ProcessBuilder(command)
                 // RocksDB unpacks its library on each start. A killed process would leave it in the system's temp directory.
                 .apply { environment()["ROCKSDB_SHAREDLIB_DIR"] = libraries.toString() }

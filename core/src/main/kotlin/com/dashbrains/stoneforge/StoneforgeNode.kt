@@ -42,8 +42,8 @@ data class NodeOptions(
 }
 
 /**
- * A running member of a cluster. It keeps one copy of the store and answers calls while it leads.
- * On the other nodes, calls fail with [StoreException.NotLeader].
+ * A running member of a cluster. It keeps one copy of the store and accepts every call, whichever
+ * node leads. A call ends within about eight seconds, even if the cluster has no leader.
  */
 class StoneforgeNode private constructor(
     private val database: NodeDatabase,
@@ -66,13 +66,15 @@ class StoneforgeNode private constructor(
      * [stopped] can run on the node's own thread, which cannot wait for itself. Close the node on
      * another thread. If this fails because the node is still busy, try again later.
      */
+    override fun close() = close(STOP_TIMEOUT_SECONDS)
+
     @Synchronized
-    override fun close() {
+    internal fun close(timeoutSeconds: Long) {
         if (isClosed) return
         check(!executor.isCurrentThread) { "a callback cannot close the node it runs on, use another thread" }
 
-        server.shutdownNow().awaitTermination(STOP_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-        release(replica, executor, connections, database)
+        server.shutdownNow().awaitTermination(timeoutSeconds, TimeUnit.SECONDS)
+        release(replica, executor, connections, database, timeoutSeconds)
         isClosed = true
     }
 
@@ -105,7 +107,7 @@ class StoneforgeNode private constructor(
                 return StoneforgeNode(database, executor, connections, replica, server)
             } catch (failure: Throwable) {
                 try {
-                    release(replica, executor, connections, database)
+                    release(replica, executor, connections, database, STOP_TIMEOUT_SECONDS)
                 } catch (cleanupFailure: Exception) {
                     failure.addSuppressed(cleanupFailure)
                 }
@@ -113,13 +115,20 @@ class StoneforgeNode private constructor(
             }
         }
 
-        private fun release(replica: Replica?, executor: ReplicaExecutor, connections: PeerConnections, database: NodeDatabase) {
+        private fun release(
+            replica: Replica?,
+            executor: ReplicaExecutor,
+            connections: PeerConnections,
+            database: NodeDatabase,
+            timeoutSeconds: Long,
+        ) {
             try {
-                replica?.stop()?.get(STOP_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            } catch (_: TimeoutException) {
-                logger.error("the replica is still busy after {} seconds", STOP_TIMEOUT_SECONDS)
+                replica?.stop()?.get(timeoutSeconds, TimeUnit.SECONDS)
+            } catch (busy: TimeoutException) {
+                // The executor has to stay, because the replica still needs it to stop and to fail the calls that wait.
+                throw IllegalStateException("the node is still busy after $timeoutSeconds seconds", busy)
             }
-            val isIdle = executor.shutdown(STOP_TIMEOUT_SECONDS)
+            val isIdle = executor.shutdown(timeoutSeconds)
             connections.close()
 
             // Closing the database under a running task would crash the JVM.
@@ -127,7 +136,7 @@ class StoneforgeNode private constructor(
             database.close()
         }
 
-        /** Another node takes over about four seconds after the leader disappears. */
+        /** Another node takes over three to six seconds after the leader disappears. */
         private fun raftConfig(options: NodeOptions) = RaftConfig.newBuilder()
             .setLeaderHeartbeatPeriodSecs(1)
             .setLeaderHeartbeatTimeoutSecs(3)

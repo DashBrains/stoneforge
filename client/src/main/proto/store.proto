@@ -16,16 +16,11 @@ service Store {
 // The store's own answer that a call failed. A gRPC error instead leaves open whether the call
 // reached the store.
 message Failure {
+  reserved 1;
   oneof reason {
-    NotLeader not_leader = 1;
     Unavailable unavailable = 2;
     OutcomeUnknown outcome_unknown = 3;
   }
-}
-
-// The call had no effect. Another node leads.
-message NotLeader {
-  optional string leader_id = 1;
 }
 
 // The call had no effect.
@@ -34,8 +29,18 @@ message Unavailable {}
 // The write may or may not take effect.
 message OutcomeUnknown {}
 
+enum Consistency {
+  // The read sees every write acknowledged before it started.
+  STRONG = 0;
+  // Strong if the leader answers soon. Otherwise the server answers from its own data.
+  BEST_EFFORT = 1;
+  // The server answers from its own data, which can be outdated.
+  EVENTUAL = 2;
+}
+
 message GetRequest {
   bytes key = 1;
+  Consistency consistency = 2;
 }
 
 message GetResponse {
@@ -49,6 +54,7 @@ message ScanRequest {
   // Absent means up to the last key.
   optional bytes end = 2;
   uint32 limit = 3;
+  Consistency consistency = 4;
 }
 
 message ScanResponse {

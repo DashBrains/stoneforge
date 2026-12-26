@@ -2,6 +2,7 @@ package com.dashbrains.stoneforge.client
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Condition
+import com.dashbrains.stoneforge.Consistency
 import com.dashbrains.stoneforge.Entry
 import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Scan
@@ -13,7 +14,6 @@ import com.dashbrains.stoneforge.client.proto.Failure
 import com.dashbrains.stoneforge.client.proto.GetRequest
 import com.dashbrains.stoneforge.client.proto.GetResponse
 import com.dashbrains.stoneforge.client.proto.KeyValue
-import com.dashbrains.stoneforge.client.proto.NotLeader
 import com.dashbrains.stoneforge.client.proto.OutcomeUnknown
 import com.dashbrains.stoneforge.client.proto.ScanRequest
 import com.dashbrains.stoneforge.client.proto.ScanResponse
@@ -22,6 +22,7 @@ import com.dashbrains.stoneforge.client.proto.WriteRequest
 import com.dashbrains.stoneforge.client.proto.WriteResponse
 import com.google.protobuf.ByteString
 import com.dashbrains.stoneforge.client.proto.Condition as ConditionMessage
+import com.dashbrains.stoneforge.client.proto.Consistency as ConsistencyMessage
 import com.dashbrains.stoneforge.client.proto.Mutation as MutationMessage
 
 /**
@@ -30,9 +31,12 @@ import com.dashbrains.stoneforge.client.proto.Mutation as MutationMessage
  */
 object StoreProtocol {
 
-    fun getRequest(key: Bytes): GetRequest = GetRequest.newBuilder().setKey(key.toByteString()).build()
+    fun getRequest(key: Bytes, consistency: Consistency): GetRequest =
+        GetRequest.newBuilder().setKey(key.toByteString()).setConsistency(message(consistency)).build()
 
     fun key(request: GetRequest): Bytes = request.key.toBytes()
+
+    fun consistency(request: GetRequest): Consistency = consistency(request.consistency)
 
     fun getResponse(value: Bytes?): GetResponse {
         val response = GetResponse.newBuilder()
@@ -43,8 +47,11 @@ object StoreProtocol {
 
     fun value(response: GetResponse): Bytes? = if (response.hasValue()) response.value.toBytes() else null
 
-    fun scanRequest(scan: Scan): ScanRequest {
-        val request = ScanRequest.newBuilder().setStart(scan.start.toByteString()).setLimit(scan.limit)
+    fun scanRequest(scan: Scan, consistency: Consistency): ScanRequest {
+        val request = ScanRequest.newBuilder()
+            .setStart(scan.start.toByteString())
+            .setLimit(scan.limit)
+            .setConsistency(message(consistency))
         scan.end?.let { request.setEnd(it.toByteString()) }
 
         return request.build()
@@ -52,6 +59,8 @@ object StoreProtocol {
 
     fun scan(request: ScanRequest) =
         Scan(request.start.toBytes(), if (request.hasEnd()) request.end.toBytes() else null, request.limit)
+
+    fun consistency(request: ScanRequest): Consistency = consistency(request.consistency)
 
     fun scanResponse(page: ScanPage): ScanResponse {
         val response = ScanResponse.newBuilder()
@@ -109,11 +118,6 @@ object StoreProtocol {
         val failure = Failure.newBuilder()
 
         when (exception) {
-            is StoreException.NotLeader -> {
-                val notLeader = NotLeader.newBuilder()
-                exception.leaderId?.let(notLeader::setLeaderId)
-                failure.setNotLeader(notLeader)
-            }
             is StoreException.Unavailable -> failure.setUnavailable(Unavailable.getDefaultInstance())
             is StoreException.OutcomeUnknown -> failure.setOutcomeUnknown(OutcomeUnknown.getDefaultInstance())
         }
@@ -123,10 +127,21 @@ object StoreProtocol {
 
     /** A reason this version does not know counts as unknown, which is always a safe answer. */
     fun exception(failure: Failure): StoreException = when (failure.reasonCase) {
-        Failure.ReasonCase.NOT_LEADER ->
-            StoreException.NotLeader(if (failure.notLeader.hasLeaderId()) failure.notLeader.leaderId else null)
         Failure.ReasonCase.UNAVAILABLE -> StoreException.Unavailable()
         Failure.ReasonCase.OUTCOME_UNKNOWN, Failure.ReasonCase.REASON_NOT_SET, null -> StoreException.OutcomeUnknown()
+    }
+
+    private fun message(consistency: Consistency): ConsistencyMessage = when (consistency) {
+        Consistency.STRONG -> ConsistencyMessage.STRONG
+        Consistency.BEST_EFFORT -> ConsistencyMessage.BEST_EFFORT
+        Consistency.EVENTUAL -> ConsistencyMessage.EVENTUAL
+    }
+
+    /** A strong answer is right for every kind of read, also for one this version does not know. */
+    private fun consistency(message: ConsistencyMessage): Consistency = when (message) {
+        ConsistencyMessage.STRONG, ConsistencyMessage.UNRECOGNIZED -> Consistency.STRONG
+        ConsistencyMessage.BEST_EFFORT -> Consistency.BEST_EFFORT
+        ConsistencyMessage.EVENTUAL -> Consistency.EVENTUAL
     }
 
     private fun Bytes.toByteString(): ByteString = ByteString.copyFrom(toByteArray())

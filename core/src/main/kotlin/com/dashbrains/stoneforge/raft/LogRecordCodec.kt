@@ -20,7 +20,7 @@ internal object LogRecordCodec {
         val record = LogRecord.newBuilder().setTerm(term)
 
         when (operation) {
-            is LogOperation.ApplyWrite -> record.setWrite(operation.write.toRecord())
+            is LogOperation.ApplyWrite -> record.setWrite(toRecord(operation.write))
             LogOperation.NewTerm -> record.setNewTerm(NewTermRecord.getDefaultInstance())
         }
 
@@ -31,7 +31,7 @@ internal object LogRecordCodec {
 
     fun fromRecord(record: LogRecord): DecodedLogRecord {
         val operation = when (record.operationCase) {
-            LogRecord.OperationCase.WRITE -> LogOperation.ApplyWrite(record.write.toWrite())
+            LogRecord.OperationCase.WRITE -> LogOperation.ApplyWrite(fromRecord(record.write))
             LogRecord.OperationCase.NEW_TERM -> LogOperation.NewTerm
             LogRecord.OperationCase.OPERATION_NOT_SET, null -> error("log record has no operation this version knows")
         }
@@ -39,9 +39,9 @@ internal object LogRecordCodec {
         return DecodedLogRecord(record.term, operation)
     }
 
-    private fun Write.toRecord(): WriteRecord = WriteRecord.newBuilder()
-        .addAllConditions(conditions.map { it.toRecord() })
-        .addAllMutations(mutations.map { it.toRecord() })
+    fun toRecord(write: Write): WriteRecord = WriteRecord.newBuilder()
+        .addAllConditions(write.conditions.map { it.toRecord() })
+        .addAllMutations(write.mutations.map { it.toRecord() })
         .build()
 
     private fun Condition.toRecord(): ConditionRecord {
@@ -58,12 +58,12 @@ internal object LogRecordCodec {
         return record.build()
     }
 
-    private fun WriteRecord.toWrite() = Write(
-        mutations = mutationsList.map { record ->
+    fun fromRecord(write: WriteRecord) = Write(
+        mutations = write.mutationsList.map { record ->
             val key = record.key.toBytes()
             if (record.hasValue()) Mutation.Put(key, record.value.toBytes()) else Mutation.Delete(key)
         },
-        conditions = conditionsList.map { record ->
+        conditions = write.conditionsList.map { record ->
             Condition(record.key.toBytes(), if (record.hasExpectedValue()) record.expectedValue.toBytes() else null)
         },
     )

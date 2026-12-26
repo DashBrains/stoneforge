@@ -17,4 +17,7 @@ internal sealed interface ReadOperation {
     data class Get(val key: Bytes) : ReadOperation
 
     data class ReadPage(val scan: Scan) : ReadOperation
+
+    /** Only shows up to which entry the log is applied. */
+    data object Nothing : ReadOperation
 }

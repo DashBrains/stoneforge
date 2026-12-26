@@ -5,6 +5,7 @@ import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -17,8 +18,6 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
-import kotlin.test.assertSame
-import kotlin.test.fail
 
 /** Runs nodes with real threads, clocks and network connections in one process. */
 class StoneforgeNodeTest {
@@ -119,14 +118,28 @@ class StoneforgeNodeTest {
     }
 
     @Test
-    fun `a node that follows names the leader`() {
+    fun `every node accepts writes and sees those of the others`() {
         ids.forEach { start(it) }
-        val leader = eventually { node -> node.get(Bytes.EMPTY).thenApply { node } }
 
-        for (follower in running.values - leader) {
-            val leaderId = awaitLeaderId(follower)
-            assertSame(leader, running[leaderId])
+        for ((number, writer) in running.values.withIndex()) {
+            val key = Bytes.ofUtf8("key$number")
+            assertEquals(WriteResult.Applied, writer.put(key, Bytes.EMPTY).get(10, TimeUnit.SECONDS))
+            for (reader in running.values) assertEquals(Bytes.EMPTY, reader.get(key).get(10, TimeUnit.SECONDS))
         }
+    }
+
+    @Test
+    fun `a node that lost the others answers reads that accept outdated data`() {
+        val key = Bytes.ofUtf8("key")
+        ids.forEach { start(it) }
+        val last = running.getValue("n1")
+        assertEquals(WriteResult.Applied, last.put(key, Bytes.EMPTY).get(10, TimeUnit.SECONDS))
+        listOf("n2", "n3").forEach(::stop)
+
+        assertEquals(Bytes.EMPTY, last.get(key, Consistency.EVENTUAL).get(1, TimeUnit.SECONDS))
+        assertEquals(Bytes.EMPTY, last.get(key, Consistency.BEST_EFFORT).get(3, TimeUnit.SECONDS))
+        val strong = assertFailsWith<ExecutionException> { last.get(key).get(10, TimeUnit.SECONDS) }
+        assertIs<StoreException.Unavailable>(strong.cause)
     }
 
     @Test
@@ -161,17 +174,6 @@ class StoneforgeNodeTest {
         assertEquals(Bytes.EMPTY, node.get(Bytes.ofUtf8("key")).get(10, TimeUnit.SECONDS))
     }
 
-    /** A follower learns who leads with the first message of the leader. */
-    private fun awaitLeaderId(follower: KeyValueStore): String {
-        repeat(100) {
-            val failure = follower.get(Bytes.EMPTY).handle { _, failure -> failure }.get(5, TimeUnit.SECONDS)
-            assertIs<StoreException.NotLeader>(failure).leaderId?.let { return it }
-            Thread.sleep(50)
-        }
-
-        fail("the follower does not know the leader")
-    }
-
     private fun nonDaemonThreads(): Set<Thread> = Thread.getAllStackTraces().keys.filterNot { it.isDaemon }.toSet()
 
     private fun start(id: String, snapshotEntryCount: Int = 50_000): StoneforgeNode {
@@ -192,7 +194,33 @@ class StoneforgeNodeTest {
         }
     }
 
-    /** Asks every node until one of them, the leader, answers. */
+    @Test
+    fun `a node that was too busy to close can close later and ends its calls`() {
+        val node = StoneforgeNode.start(NodeOptions("a", localAddresses(listOf("a")), directory.resolve("a"))).also { running["a"] = it }
+        val isBlocked = CountDownLatch(1)
+        val unblock = CountDownLatch(1)
+        eventually { it.put(Bytes.ofUtf8("key"), Bytes.EMPTY) }
+        // A callback runs on this thread instead if the call is done before it is attached.
+        val testThread = Thread.currentThread()
+        while (!isBlocked.await(10, TimeUnit.MILLISECONDS)) {
+            node.get(Bytes.EMPTY).thenRun {
+                if (Thread.currentThread() === testThread) return@thenRun
+
+                isBlocked.countDown()
+                unblock.await(20, TimeUnit.SECONDS)
+            }
+        }
+        val waiting = node.put(Bytes.ofUtf8("key"), Bytes.EMPTY)
+
+        assertFailsWith<IllegalStateException> { node.close(timeoutSeconds = 1) }
+        unblock.countDown()
+        node.close()
+
+        assertEquals(true, node.stopped.isDone)
+        assertEquals(true, waiting.isDone)
+    }
+
+    /** Asks every node until one of them answers. */
     private fun <T> eventually(call: (KeyValueStore) -> CompletableFuture<T>): T {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
         var last: Throwable? = null
