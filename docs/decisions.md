@@ -73,3 +73,23 @@ All strong reads that wait on a node share one question to the leader. etcd [doe
 A node reads RocksDB on many threads through one open database. A pool of read-only instances was the alternative. RocksDB is safe to read from many threads, and a read-only instance does not see later writes.
 
 A client sends one request with reads of the same consistency to each server at a time. Reads that arrive meanwhile leave together in the next one. gRPC spends far more time on a message than RocksDB spends on a read. The cost is that one lost message delays every read in it.
+
+## 12. One Raft group and one virtual thread per range
+
+This is planned for range splitting. Today there is one range. An [experiment](https://github.com/DashBrains/stoneforge/tree/b9e313c4bbfd7281fa272f46c684ed8398bcc204/experiments/ranges) ran three nodes on one laptop, each with 1,000 mostly empty ranges in one RocksDB database. It answered whether a MicroRaft node per range is cheap enough.
+
+| Threads | All three nodes restart together | One node dies | CPU while idle |
+| --- | --- | --- | --- |
+| A virtual thread per range | Every range has a leader after 3.6 to 4.1 s | 3.0 to 3.8 s | 11% of one core |
+| A thread per range | Not measured | 4.6 to 5.1 s | 30% to 37% of one core |
+| A pool with 12 threads | No range had a leader after 45 s | 4.7 s in one run, not done after 40 s in the other | 7% to 10% of one core |
+
+A range waits for the disk whenever it votes or stores log entries. In a pool, 12 waiting ranges stop all the others, so votes probably arrive too late. With a virtual thread for each range, all waiting ranges share the next sync. With 5,000 ranges, every range had a leader 6.3 s after a restart of all nodes, in one run.
+
+Three things follow for the design.
+
+- One place on the node syncs the write-ahead log for all ranges. A range whose write a finished sync already covers must not wait for the next one.
+- A range must keep a shorter log than 50,000 entries. MicroRaft reserves memory for the whole log, which took 250 KB for each empty range. With 1,000 entries, a node with 1,000 ranges held 46 MB of heap instead of about 250 MB.
+- MicroRaft can stay as it is. CockroachDB [combines the heartbeats of many ranges](https://www.cockroachlabs.com/blog/scaling-raft/) and TiKV [lets idle ranges sleep](https://docs.pingcap.com/best-practices/massive-regions-best-practices/), but at this size heartbeats cost little. MicroRaft 0.9 cannot let a range sleep.
+
+The experiment says nothing about ranges with much data, slow networks or several disks.
