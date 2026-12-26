@@ -75,7 +75,7 @@ If the leader stops answering, the node deletes the file and starts over with th
 
 ## Network
 
-Each node listens on two addresses. Other nodes use the member address, and clients use the client address. Both speak gRPC without authentication or encryption.
+Each node listens on its member address for the other nodes. A server also listens on a client address. Both speak gRPC without authentication or encryption.
 
 ### Between nodes
 
@@ -119,6 +119,10 @@ The test checks that the recorded calls are linearizable. One order of operation
 
 The simulated cluster takes a snapshot every 20 entries and sends one key per message. Nodes therefore fetch data often. Other writes land while they do.
 
-`ServerClusterTest` runs three server processes with real clocks and connections. It ends them with SIGKILL, one at a time or all together, and freezes the leader with SIGSTOP while clients read and write. The test fails if no other node takes over from the frozen leader, or if a server stops by itself. The same check then decides whether the answers are linearizable. A killed process does not lose what it handed to the operating system, so this test says nothing about power loss.
+`ProcessClusterTest` runs three nodes in separate processes with real clocks and connections. It ends them with SIGKILL, one at a time or all together, stops the leader with SIGTERM and freezes the leader with SIGSTOP while clients read and write. The test fails if no other node takes over from the frozen leader, or if a process stops by itself. The same check then decides whether the answers are linearizable. A killed process does not lose what it handed to the operating system, so this test says nothing about power loss.
+
+Two subclasses run this test. In `ServerClusterTest` the processes are servers, and the clients connect over the network. In `EmbeddedClusterTest` they are applications with a node inside, and each application calls its own node. A node answers only while it leads. A killed application takes its running calls with it. Each process therefore records its calls in a file before it sends them.
+
+Only `EmbeddedClusterTest` calls a leader directly after it was frozen. The clients of a server move on to the new leader before that.
 
 The simulation does not reliably catch every storage bug. It never cuts the power between two syncs of one Raft task. Separate tests cover an unsynced vote, an entry applied twice, a sync that never reaches the disk and a power loss while received data is installed.

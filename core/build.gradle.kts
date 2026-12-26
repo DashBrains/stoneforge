@@ -18,6 +18,9 @@ dependencies {
     implementation(libs.rocksdb)
     implementation(libs.slf4j.api)
 
+    testFixturesImplementation(kotlin("test"))
+    testFixturesImplementation(libs.junit.api)
+
     testImplementation(kotlin("test"))
     testImplementation(libs.junit.api)
     testImplementation(libs.opentelemetry.sdk.testing)

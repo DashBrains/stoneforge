@@ -3,6 +3,7 @@ package com.dashbrains.stoneforge.server
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.client.RemoteStore
+import com.dashbrains.stoneforge.cluster.NodeProcess
 import com.dashbrains.stoneforge.network.localAddresses
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import org.junit.jupiter.api.io.TempDir
@@ -26,11 +27,11 @@ class ServerProcessTest {
     lateinit var directory: Path
 
     private lateinit var clientAddress: InetSocketAddress
-    private val launched = mutableListOf<ServerProcess>()
+    private val launched = mutableListOf<NodeProcess>()
     private val dataDirectory: Path get() = directory.resolve("data")
 
     @AfterTest
-    fun stopProcesses() = launched.forEach(ServerProcess::kill)
+    fun stopProcesses() = launched.forEach(NodeProcess::kill)
 
     @Test
     fun `serves clients, logs structured output and stops cleanly on SIGTERM`() {
@@ -44,11 +45,8 @@ class ServerProcessTest {
             assertEquals(WriteResult.Applied, store.put(key, Bytes.EMPTY).get(30, TimeUnit.SECONDS))
             assertEquals(Bytes.EMPTY, store.get(key).get(30, TimeUnit.SECONDS))
         }
-        server.process.destroy()
 
-        assertTrue(server.process.waitFor(30, TimeUnit.SECONDS), "the server did not stop")
-        assertEquals(143, server.process.exitValue(), "a JVM stopped by SIGTERM exits with 128 + 15")
-        server.awaitLine("server stopped")
+        server.stop(lastLine = "server stopped")
     }
 
     @Test
@@ -88,13 +86,13 @@ class ServerProcessTest {
         }
     }
 
-    private fun assertRefused(server: ServerProcess) {
+    private fun assertRefused(server: NodeProcess) {
         assertTrue(server.process.waitFor(30, TimeUnit.SECONDS), "the server kept running")
         assertNotEquals(0, server.process.exitValue())
         assertContains(server.text(), "lock", ignoreCase = true)
     }
 
-    private fun launch(nodeId: String): ServerProcess {
+    private fun launch(nodeId: String): NodeProcess {
         val addresses = localAddresses(listOf("member", "client"))
         clientAddress = addresses.getValue("client")
 

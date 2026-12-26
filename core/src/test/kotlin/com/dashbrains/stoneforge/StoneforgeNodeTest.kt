@@ -4,14 +4,21 @@ import com.dashbrains.stoneforge.network.localAddresses
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.LockSupport
 import kotlin.test.AfterTest
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertSame
+import kotlin.test.fail
 
 /** Runs nodes with real threads, clocks and network connections in one process. */
 class StoneforgeNodeTest {
@@ -81,6 +88,59 @@ class StoneforgeNodeTest {
     }
 
     @Test
+    fun `every call gets an answer when nodes close under load`() {
+        ids.forEach { start(it) }
+        eventually { it.put(Bytes.ofUtf8("key"), Bytes.EMPTY) }
+        val nodes = running.values.toList()
+        val calls = ConcurrentLinkedQueue<CompletableFuture<*>>()
+        val isStopping = AtomicBoolean()
+
+        Executors.newVirtualThreadPerTaskExecutor().use { threads ->
+            val clients = nodes.map { node ->
+                threads.submit {
+                    while (!isStopping.get()) {
+                        calls += node.put(Bytes.ofUtf8("key"), Bytes.EMPTY)
+                        calls += node.get(Bytes.ofUtf8("key"))
+                        LockSupport.parkNanos(50_000)
+                    }
+                }
+            }
+            nodes.forEach { node ->
+                Thread.sleep(300)
+                node.close()
+            }
+            isStopping.set(true)
+            clients.forEach { it.get(5, TimeUnit.SECONDS) }
+        }
+
+        val failures = calls.map { call -> call.handle { _, failure -> failure }.get(5, TimeUnit.SECONDS) }
+        assertContains(failures, null, "no call succeeded")
+        assertEquals(emptyList(), failures.filter { it != null && it !is StoreException })
+    }
+
+    @Test
+    fun `a node that follows names the leader`() {
+        ids.forEach { start(it) }
+        val leader = eventually { node -> node.get(Bytes.EMPTY).thenApply { node } }
+
+        for (follower in running.values - leader) {
+            val leaderId = awaitLeaderId(follower)
+            assertSame(leader, running[leaderId])
+        }
+    }
+
+    @Test
+    fun `closed nodes leave no thread that keeps the application running`() {
+        val before = nonDaemonThreads()
+
+        ids.forEach { start(it) }
+        eventually { it.put(Bytes.ofUtf8("key"), Bytes.EMPTY) }
+        ids.forEach(::stop)
+
+        assertEquals(emptySet(), nonDaemonThreads() - before)
+    }
+
+    @Test
     fun `a node that cannot use its address releases its data`() {
         val first = start("n1")
         val options = NodeOptions("n1", members, directory.resolve("other"))
@@ -100,6 +160,19 @@ class StoneforgeNodeTest {
         assertIs<IllegalStateException>(closed.cause)
         assertEquals(Bytes.EMPTY, node.get(Bytes.ofUtf8("key")).get(10, TimeUnit.SECONDS))
     }
+
+    /** A follower learns who leads with the first message of the leader. */
+    private fun awaitLeaderId(follower: KeyValueStore): String {
+        repeat(100) {
+            val failure = follower.get(Bytes.EMPTY).handle { _, failure -> failure }.get(5, TimeUnit.SECONDS)
+            assertIs<StoreException.NotLeader>(failure).leaderId?.let { return it }
+            Thread.sleep(50)
+        }
+
+        fail("the follower does not know the leader")
+    }
+
+    private fun nonDaemonThreads(): Set<Thread> = Thread.getAllStackTraces().keys.filterNot { it.isDaemon }.toSet()
 
     private fun start(id: String, snapshotEntryCount: Int = 50_000): StoneforgeNode {
         val options = NodeOptions(id, members, directory.resolve(id), snapshotEntryCount)

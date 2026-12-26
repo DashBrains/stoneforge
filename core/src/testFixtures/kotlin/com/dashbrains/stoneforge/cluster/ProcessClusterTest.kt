@@ -1,0 +1,164 @@
+package com.dashbrains.stoneforge.cluster
+
+import com.dashbrains.stoneforge.WriteResult
+import com.dashbrains.stoneforge.history.Call
+import com.dashbrains.stoneforge.history.HistoryFile
+import com.dashbrains.stoneforge.history.LinearizabilityChecker
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.nio.file.Path
+import java.util.Random
+import java.util.concurrent.TimeUnit
+import kotlin.io.path.listDirectoryEntries
+import kotlin.test.assertTrue
+import kotlin.test.fail
+
+private const val FAULT_COUNT = 10
+
+/**
+ * Runs three nodes in separate processes and stops, kills and freezes them while clients use them.
+ * A subclass decides what runs in the processes, so every way to run a node passes the same test.
+ *
+ * A killed process loses what it holds in memory, but the operating system still writes what the
+ * process handed to it. Only `ClusterSimulationTest` covers a machine that loses power.
+ */
+abstract class ProcessClusterTest {
+
+    /** A low snapshot count makes a restarted node fetch data instead of log entries now and then. */
+    protected val snapshotEntryCount = 200
+    protected val ids = listOf("n1", "n2", "n3")
+
+    @TempDir
+    protected lateinit var directory: Path
+
+    private val random = Random()
+    private val running = mutableMapOf<String, NodeProcess>()
+    private var historyFileCount = 0
+
+    /** What a process prints once it has closed its node after SIGTERM. */
+    protected abstract val stoppedLine: String
+
+    protected abstract fun launchProcess(id: String): NodeProcess
+
+    /** Starts the load. Its calls go to files from [newHistoryPath]. */
+    protected abstract fun startClients()
+
+    /** Returns once no client writes anymore. Fails if one hit an error that is not a normal answer of the store. */
+    protected abstract fun stopWrites()
+
+    /** Returns the node that leads now, or `null` if none does. */
+    protected abstract fun findLeader(): String?
+
+    /** Returns whether the store has answered a recorded read of every key that started after [time]. */
+    protected abstract fun hasReadEverything(time: Long): Boolean
+
+    /** Returns a new file whose name starts with [owner]. */
+    protected fun newHistoryPath(owner: String): Path = directory.resolve("$owner-${historyFileCount++}.history")
+
+    /** Returns the calls recorded so far in the files of [owner], or in all files. */
+    protected fun recordedCalls(owner: String = "*"): List<Call> =
+        directory.listDirectoryEntries("$owner-*.history").flatMap(HistoryFile::read)
+
+    @AfterEach
+    fun killProcesses() = running.values.forEach(NodeProcess::kill)
+
+    @Test
+    fun `stays linearizable while processes are stopped, killed and frozen under load`() {
+        val start = System.nanoTime()
+        ids.forEach(::launch)
+        awaitReadOfEverything()
+        startClients()
+
+        repeat(FAULT_COUNT, ::causeFault)
+        stopWrites()
+
+        // Any two nodes are a majority, so each pair must know every acknowledged write. A new write
+        // could cover up a lost one, so there are none by now.
+        for (id in ids) {
+            end(id, NodeProcess::kill)
+            awaitReadOfEverything()
+            launch(id)
+        }
+        ids.forEach { end(it, NodeProcess::kill) }
+
+        val history = recordedCalls()
+        val acknowledged = history.count { it.end != null }
+        val applied = history.count(::isAppliedWrite)
+        println("$acknowledged acknowledged calls, $applied applied writes, ${history.size - acknowledged} unknown outcomes, $FAULT_COUNT faults")
+        assertTrue(applied > 250, "too few writes succeeded to prove anything: $applied")
+        assertTrue(history.all { it.start in start..System.nanoTime() }, "the processes do not share a clock")
+        assertTrue(LinearizabilityChecker.isLinearizable(history), "not linearizable:\n${history.sortedBy { it.start }.joinToString("\n")}")
+    }
+
+    /** Leaves enough time after each fault for the next leader to serve some calls. */
+    private fun causeFault(number: Int) {
+        when (number % 5) {
+            0, 1 -> restart(ids.random(), NodeProcess::kill)
+            2 -> restart(awaitLeader()) { it.stop(stoppedLine) }
+            3 -> freezeLeader()
+            4 -> {
+                ids.forEach { end(it, NodeProcess::kill) }
+                ids.forEach(::launch)
+            }
+        }
+        Thread.sleep(1_000 + random.nextLong(3_000))
+    }
+
+    private fun restart(id: String, how: (NodeProcess) -> Unit) {
+        end(id, how)
+        Thread.sleep(random.nextLong(3_000))
+        launch(id)
+    }
+
+    private fun freezeLeader() {
+        val leaderId = awaitLeader()
+        val leader = running.getValue(leaderId)
+        leader.freeze()
+        // The clients stop waiting for the frozen leader within two seconds.
+        Thread.sleep(2_500)
+        val before = recordedCalls().count(::isAppliedWrite)
+        Thread.sleep(5_500)
+        val writes = recordedCalls().count(::isAppliedWrite) - before
+        val resumeTime = System.nanoTime()
+        leader.resume()
+
+        // Without other writes, the old leader could not give an outdated answer.
+        assertTrue(writes > 0, "no write succeeded while the leader was frozen")
+        await("a call of the old leader never ended") {
+            val calls = recordedCalls(leaderId).filter { it.start in leader.launchTime..resumeTime }
+            if (calls.all { it.end != null || it.isOutcomeUnknown }) Unit else null
+        }
+    }
+
+    private fun isAppliedWrite(call: Call): Boolean = call.response == WriteResult.Applied
+
+    private fun awaitLeader(): String = await("no node leads", ::findLeader)
+
+    private fun awaitReadOfEverything() {
+        val time = System.nanoTime()
+        await("the store did not recover") { if (hasReadEverything(time)) Unit else null }
+    }
+
+    private fun <T : Any> await(problem: String, find: () -> T?): T {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60)
+        while (System.nanoTime() < deadline) {
+            find()?.let { return it }
+            Thread.sleep(50)
+        }
+
+        fail("$problem:\n${running.values.joinToString("\n") { it.text() }}")
+    }
+
+    private fun end(id: String, how: (NodeProcess) -> Unit) {
+        val process = running.getValue(id)
+        assertTrue(process.process.isAlive, "$id stopped by itself:\n${process.text()}")
+
+        how(process)
+        running -= id
+    }
+
+    private fun launch(id: String) {
+        running[id] = launchProcess(id)
+    }
+}

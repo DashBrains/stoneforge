@@ -11,6 +11,9 @@ class Call(val request: Request, val start: Long) {
     var end: Long? = null
     var response: Any? = null
 
+    /** Whether the store reported that it does not know the outcome. Otherwise, a call without an [end] may still run. */
+    var isOutcomeUnknown = false
+
     override fun toString() = "[$start..${end ?: "?"}] $request -> ${if (end == null) "?" else response}"
 }
 

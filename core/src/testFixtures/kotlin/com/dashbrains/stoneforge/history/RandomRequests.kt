@@ -8,7 +8,7 @@ import com.dashbrains.stoneforge.Write
 import java.util.Random
 
 /** Random reads and writes that compete for a few keys, so that a wrong order soon shows in an answer. */
-class RandomRequests(private val random: Random) {
+class RandomRequests(private val random: Random, private val valuePrefix: String = "v") {
 
     private val keys = listOf("a", "b", "c").map(Bytes::ofUtf8)
     private var valueCount = 0
@@ -28,8 +28,8 @@ class RandomRequests(private val random: Random) {
         )
     }
 
-    /** Values are unique, so a read identifies the write it saw. */
-    private fun newValue(): Bytes = Bytes.ofUtf8("v${valueCount++}")
+    /** Values are unique for each [valuePrefix], so a read identifies the write it saw. */
+    private fun newValue(): Bytes = Bytes.ofUtf8("$valuePrefix${valueCount++}")
 
     private fun List<Bytes>.random(): Bytes = this[random.nextInt(size)]
 
