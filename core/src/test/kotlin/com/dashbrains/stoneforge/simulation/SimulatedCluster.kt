@@ -82,7 +82,7 @@ internal class SimulatedCluster(seed: Long, private val directory: Path, nodeCou
         val databaseDirectory = directory.resolve("$id-${restarts[id] ?: 0}")
         val node = Node(id, NodeDatabase.open(databaseDirectory), databaseDirectory)
         node.replica = Replica.open(
-            ReplicaConfig(id, nodeIds.toSet(), raftConfig, maxDataPartBytes = 1),
+            ReplicaConfig(id, nodeIds.toSet(), raftConfig, maxDataPartBytes = 1, maxLogBatchBytes = 100),
             node.database,
             ReplicaRuntime(node.executor, node.transport, loop.clock, Random(random.nextLong())),
         )

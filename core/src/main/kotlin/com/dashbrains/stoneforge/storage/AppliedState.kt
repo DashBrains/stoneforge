@@ -8,6 +8,7 @@ import com.dashbrains.stoneforge.Scan
 import com.dashbrains.stoneforge.ScanPage
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
+import com.dashbrains.stoneforge.entrySize
 import org.rocksdb.IngestExternalFileOptions
 import org.rocksdb.WriteBatch
 import java.nio.ByteBuffer
@@ -15,6 +16,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.name
 
+private const val MAX_PAGE_BYTES = 1024 * 1024
 private val APPLIED_INDEX_KEY = "applied_index".encodeToByteArray()
 
 /**
@@ -45,8 +47,9 @@ internal class AppliedState(private val database: NodeDatabase) {
 
     fun get(key: Bytes): Bytes? = database.rocks.get(database.userData, key.toByteArray())?.let(Bytes::of)
 
-    fun scan(scan: Scan): ScanPage {
+    fun scan(scan: Scan, maxBytes: Int = MAX_PAGE_BYTES): ScanPage {
         val entries = mutableListOf<Entry>()
+        var size = 0L
 
         database.rocks.newIterator(database.userData).use { iterator ->
             iterator.seek(scan.start.toByteArray())
@@ -55,9 +58,11 @@ internal class AppliedState(private val database: NodeDatabase) {
                 val key = Bytes.of(iterator.key())
 
                 if (scan.end != null && key >= scan.end) return ScanPage(entries, nextKey = null)
-                if (entries.size == scan.limit) return ScanPage(entries, nextKey = key)
+                if (entries.size == scan.limit || size >= maxBytes) return ScanPage(entries, nextKey = key)
 
-                entries += Entry(key, Bytes.of(iterator.value()))
+                val value = Bytes.of(iterator.value())
+                entries += Entry(key, value)
+                size += entrySize(key, value)
                 iterator.next()
             }
 

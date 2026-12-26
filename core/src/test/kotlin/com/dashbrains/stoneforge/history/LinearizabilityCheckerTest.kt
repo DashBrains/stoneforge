@@ -1,6 +1,7 @@
-package com.dashbrains.stoneforge.simulation
+package com.dashbrains.stoneforge.history
 
 import com.dashbrains.stoneforge.Bytes
+import com.dashbrains.stoneforge.Condition
 import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
@@ -42,6 +43,26 @@ class LinearizabilityCheckerTest {
         val delete = call(Request.Apply(Write(listOf(Mutation.Delete(key)))), 1, 3, WriteResult.Applied)
 
         assertTrue(isLinearizable(put(one, 0, 2), delete, get(null, 4, 5)))
+    }
+
+    @Test
+    fun `tells apart values that only a condition mentions`() {
+        val onlyIfOne = Request.Apply(Write(listOf(Mutation.Put(key, two)), listOf(Condition(key, one))))
+
+        assertTrue(isLinearizable(put(one, 0, null), call(onlyIfOne, 1, 2, WriteResult.Applied)))
+        assertFalse(isLinearizable(put(two, 0, null), call(onlyIfOne, 1, 2, WriteResult.Applied)))
+    }
+
+    @Test
+    fun `decides a wrong history with many unanswered writes`() {
+        val keys = listOf("k", "l", "m").map(Bytes::ofUtf8)
+        val unanswered = List(24) { number ->
+            val written = if (number % 4 == 3) keys else listOf(keys[number % 4])
+            call(Request.Apply(Write(written.map { Mutation.Put(it, Bytes.ofUtf8("lost$number")) })), 0, null, null)
+        }
+
+        assertTrue(isLinearizable(*unanswered.toTypedArray(), put(one, 1, 2), get(one, 3, 4)))
+        assertFalse(isLinearizable(*unanswered.toTypedArray(), put(one, 1, 2), get(null, 3, 4)))
     }
 
     private fun isLinearizable(vararg calls: Call) = LinearizabilityChecker.isLinearizable(calls.toList())

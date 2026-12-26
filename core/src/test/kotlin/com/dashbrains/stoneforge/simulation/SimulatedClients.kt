@@ -1,12 +1,13 @@
 package com.dashbrains.stoneforge.simulation
 
 import com.dashbrains.stoneforge.Bytes
-import com.dashbrains.stoneforge.Condition
 import com.dashbrains.stoneforge.Mutation
-import com.dashbrains.stoneforge.Scan
 import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.Write
-import java.util.concurrent.CompletableFuture
+import com.dashbrains.stoneforge.history.Call
+import com.dashbrains.stoneforge.history.RandomRequests
+import com.dashbrains.stoneforge.history.Request
+import com.dashbrains.stoneforge.history.execute
 
 private const val CALL_TIMEOUT_MILLIS = 4_000L
 private const val RETRY_DELAY_MILLIS = 100L
@@ -20,10 +21,8 @@ internal class SimulatedClients(private val cluster: SimulatedCluster, clientCou
 
     private val loop = cluster.loop
     private val random = cluster.random
-    private val keys = listOf("a", "b", "c").map(Bytes::ofUtf8)
-    private val end = Bytes.ofUtf8("d")
+    private val requests = RandomRequests(random)
     private var stepCount = 0L
-    private var valueCount = 0
     private var stopping = false
 
     init {
@@ -46,7 +45,7 @@ internal class SimulatedClients(private val cluster: SimulatedCluster, clientCou
 
     /** Records one last read of all keys the clients use, so that the checker sees the final data as well. */
     fun readEverything() {
-        val request = Request.ReadPage(Scan(keys.first(), end, limit = 1_000))
+        val request = requests.readEverything
         val leader = cluster.awaitLeader()
         val call = Call(request, start = stepCount++)
 
@@ -57,7 +56,7 @@ internal class SimulatedClients(private val cluster: SimulatedCluster, clientCou
 
     private fun issueNext() {
         loop.after(random.nextLong(MAX_THINK_TIME_MILLIS)) {
-            if (!stopping) attempt(randomRequest(), cluster.nodeIds.random())
+            if (!stopping) attempt(requests.next(lastSeenValue()), cluster.nodeIds.random())
         }
     }
 
@@ -72,12 +71,7 @@ internal class SimulatedClients(private val cluster: SimulatedCluster, clientCou
         history += call
         var settled = false
 
-        val future: CompletableFuture<out Any?> = when (request) {
-            is Request.Get -> replica.get(request.key)
-            is Request.ReadPage -> replica.scan(request.scan)
-            is Request.Apply -> replica.write(request.write)
-        }
-        future.whenComplete { response, failure ->
+        replica.execute(request).whenComplete { response, failure ->
             if (settled) return@whenComplete
             settled = true
 
@@ -122,20 +116,6 @@ internal class SimulatedClients(private val cluster: SimulatedCluster, clientCou
     private fun retry(request: Request, nodeId: String) {
         loop.after(RETRY_DELAY_MILLIS) { if (!stopping) attempt(request, nodeId) }
     }
-
-    private fun randomRequest(): Request = when (random.nextInt(10)) {
-        0, 1, 2 -> Request.Get(keys.random())
-        3 -> Request.ReadPage(Scan(keys.first(), end, limit = 1 + random.nextInt(keys.size)))
-        4, 5, 6 -> Request.Apply(Write(listOf(Mutation.Put(keys.random(), newValue()))))
-        7 -> Request.Apply(Write(listOf(Mutation.Delete(keys.random()))))
-        8 -> newValue().let { value -> Request.Apply(Write(keys.map { Mutation.Put(it, value) })) }
-        else -> Request.Apply(
-            Write(listOf(Mutation.Put(keys.random(), newValue())), listOf(Condition(keys.random(), lastSeenValue()))),
-        )
-    }
-
-    /** Values are unique, so a read identifies the write it saw. */
-    private fun newValue(): Bytes = Bytes.ofUtf8("v${valueCount++}")
 
     private fun lastSeenValue(): Bytes? = history.lastOrNull { it.request is Request.Get && it.end != null }?.response as Bytes?
 

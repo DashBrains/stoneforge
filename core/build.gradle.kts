@@ -1,5 +1,6 @@
 plugins {
     `java-library`
+    `java-test-fixtures`
     alias(libs.plugins.kotlin.jvm)
     alias(libs.plugins.protobuf)
 }
@@ -8,6 +9,9 @@ group = "com.dashbrains"
 version = "1.0-SNAPSHOT"
 
 dependencies {
+    implementation(libs.grpc.netty)
+    implementation(libs.grpc.protobuf)
+    implementation(libs.grpc.stub)
     implementation(libs.microraft)
     implementation(libs.opentelemetry.api)
     implementation(libs.protobuf.java)
@@ -27,6 +31,18 @@ kotlin {
 protobuf {
     protoc {
         artifact = libs.protoc.get().toString()
+    }
+    plugins {
+        create("grpc") {
+            artifact = libs.grpc.protoc.get().toString()
+        }
+    }
+    generateProtoTasks {
+        ofSourceSet("main").forEach { task ->
+            task.plugins {
+                create("grpc")
+            }
+        }
     }
 }
 

@@ -19,7 +19,9 @@ import io.microraft.RaftNodeStatus
 import io.microraft.exception.CannotReplicateException
 import io.microraft.exception.NotLeaderException
 import io.microraft.executor.RaftNodeExecutor
+import io.microraft.lifecycle.RaftNodeLifecycleAware
 import io.microraft.model.log.SnapshotChunk
+import io.microraft.model.message.AppendEntriesRequest
 import io.microraft.model.message.InstallSnapshotRequest
 import io.microraft.model.message.RaftMessage
 import io.microraft.persistence.RestoredRaftState
@@ -37,15 +39,21 @@ import java.util.concurrent.TimeUnit
 
 private val logger = LoggerFactory.getLogger(Replica::class.java)
 
+/** MicroRaft names each Raft group. There is one until ranges can split. */
+internal const val GROUP_ID = "stoneforge"
+
 internal data class ReplicaConfig(
     val nodeId: String,
     val members: Set<String>,
     val raft: RaftConfig = RaftConfig.newBuilder().setTransferSnapshotsFromFollowersEnabled(false).build(),
     /** A message to a node that is too far behind ends with the entry that brings its data to this size. */
     val maxDataPartBytes: Int = 1024 * 1024,
+    /** A message with log entries ends with the entry that brings it to this size. */
+    val maxLogBatchBytes: Int = 1024 * 1024,
 ) {
     init {
         require(maxDataPartBytes > 0) { "a data part needs a positive size, got $maxDataPartBytes" }
+        require(maxLogBatchBytes > 0) { "a log batch needs a positive size, got $maxLogBatchBytes" }
         require(!raft.isTransferSnapshotsFromFollowersEnabled) { "data is fetched from one node, so disable transfers from followers" }
         require(nodeId in members) { "node $nodeId is not one of the members $members" }
     }
@@ -75,13 +83,16 @@ internal class Replica private constructor(
     private val runtime: ReplicaRuntime,
 ) : KeyValueStore {
 
+    /** Completes when the replica no longer takes part in the cluster, whether [stop] or a failure caused it. */
+    val stopped = CompletableFuture<Unit>()
+
     private val tracer = runtime.openTelemetry.getTracer("com.dashbrains.stoneforge")
 
     private val node: RaftNode = RaftNode.newBuilder()
-        .setGroupId("stoneforge")
+        .setGroupId(GROUP_ID)
         .setConfig(config.raft)
         .setExecutor(runtime.executor)
-        .setTransport(RaftTransport(runtime.transport))
+        .setTransport(RaftTransport(runtime.transport, config.maxLogBatchBytes, onStopped = { stopped.complete(Unit) }))
         .setClock(runtime.clock)
         .setRandom(runtime.random)
         .setStore(store)
@@ -119,7 +130,10 @@ internal class Replica private constructor(
     fun start(): CompletableFuture<Unit> = node.start().thenApply { }
 
     /** Stops taking part in the cluster. The caller still owns the database and closes it afterwards. */
-    fun stop(): CompletableFuture<Unit> {
+    fun stop(): CompletableFuture<Unit> = termination
+
+    /** Starts once, because the executor takes no more tasks after its shutdown. */
+    private val termination: CompletableFuture<Unit> by lazy {
         isStopping = true
         val released = CompletableFuture<Unit>()
         runtime.executor.execute {
@@ -128,7 +142,7 @@ internal class Replica private constructor(
             released.complete(Unit)
         }
 
-        return released.thenCompose { node.terminate() }.thenApply { }
+        released.thenCompose { node.terminate() }.thenApply { }
     }
 
     fun receive(sender: String, message: ReplicaMessage) = when (message) {
@@ -231,10 +245,20 @@ internal class Replica private constructor(
     }
 }
 
-private class RaftTransport(private val transport: ReplicaTransport) : Transport {
-    override fun send(target: RaftEndpoint, message: RaftMessage) = transport.send(target.nodeId, ReplicaMessage.Raft(message))
+private class RaftTransport(
+    private val transport: ReplicaTransport,
+    private val maxLogBatchBytes: Int,
+    private val onStopped: () -> Unit,
+) : Transport, RaftNodeLifecycleAware {
+
+    override fun send(target: RaftEndpoint, message: RaftMessage) {
+        val limited = if (message is AppendEntriesRequest) message.limitedTo(maxLogBatchBytes) else message
+        transport.send(target.nodeId, ReplicaMessage.Raft(limited))
+    }
 
     override fun isReachable(endpoint: RaftEndpoint): Boolean = true
+
+    override fun onRaftNodeTerminate() = onStopped()
 }
 
 /** The received data that a crash kept this node from installing. MicroRaft installs it during the start. */

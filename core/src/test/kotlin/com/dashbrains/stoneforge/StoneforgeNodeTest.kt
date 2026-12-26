@@ -1,0 +1,140 @@
+package com.dashbrains.stoneforge
+
+import com.dashbrains.stoneforge.network.localAddresses
+import org.junit.jupiter.api.io.TempDir
+import java.nio.file.Path
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
+import kotlin.test.AfterTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFails
+import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
+
+/** Runs nodes with real threads, clocks and network connections in one process. */
+class StoneforgeNodeTest {
+
+    @TempDir
+    lateinit var directory: Path
+
+    private val ids = listOf("n1", "n2", "n3")
+    private val members = localAddresses(ids)
+    private val running = mutableMapOf<String, StoneforgeNode>()
+
+    @AfterTest
+    fun close() = running.values.forEach(StoneforgeNode::close)
+
+    @Test
+    fun `a node that was down gets large writes from the log`() {
+        ids.forEach { start(it) }
+        stop("n3")
+
+        // Together they are far larger than one message between two nodes can be.
+        val value = Bytes.of(ByteArray(3 * 1024 * 1024) { it.toByte() })
+        repeat(6) { number -> eventually<WriteResult> { it.put(Bytes.ofUtf8("key$number"), value) } }
+
+        start("n3")
+        stop("n1")
+        // Only n2 and n3 are left, so an answer proves that n3 caught up.
+        val page = eventually { it.scan(Scan(Bytes.EMPTY, end = null, limit = 1)) }
+        assertEquals(value, page.entries.single().value)
+    }
+
+    @Test
+    fun `a node that fell far behind gets the data`() {
+        ids.forEach { start(it, snapshotEntryCount = 20) }
+        stop("n3")
+        val value = Bytes.of(ByteArray(300_000))
+        val keys = (10 until 70).map { Bytes.ofUtf8("key$it") }
+        keys.forEach { key -> eventually<WriteResult> { it.put(key, value) } }
+
+        start("n3", snapshotEntryCount = 20)
+        stop("n1")
+
+        assertEquals(keys, readAllKeys())
+    }
+
+    @Test
+    fun `all nodes restart with their data`() {
+        ids.forEach { start(it) }
+        eventually { it.put(Bytes.ofUtf8("a"), Bytes.ofUtf8("1")) }
+
+        ids.forEach(::stop)
+        ids.forEach { start(it) }
+
+        assertEquals(Bytes.ofUtf8("1"), eventually { it.get(Bytes.ofUtf8("a")) })
+    }
+
+    @Test
+    fun `a closed node refuses calls and reports that it stopped`() {
+        val node = start("n1")
+        assertEquals(false, node.stopped.isDone)
+
+        node.close()
+        node.close()
+
+        assertEquals(true, node.stopped.isDone)
+        val failure = assertFailsWith<ExecutionException> { node.put(Bytes.EMPTY, Bytes.EMPTY).get(5, TimeUnit.SECONDS) }
+        assertIs<StoreException.Unavailable>(failure.cause)
+    }
+
+    @Test
+    fun `a node that cannot use its address releases its data`() {
+        val first = start("n1")
+        val options = NodeOptions("n1", members, directory.resolve("other"))
+
+        assertFails { StoneforgeNode.start(options) }
+        first.close()
+
+        StoneforgeNode.start(options).close()
+    }
+
+    @Test
+    fun `closing a node in a callback fails at once and leaves it running`() {
+        val node = StoneforgeNode.start(NodeOptions("a", localAddresses(listOf("a")), directory.resolve("a"))).also { running["a"] = it }
+
+        val closed = eventually { it.put(Bytes.ofUtf8("key"), Bytes.EMPTY).thenApply { node.close() }.handle { _, failure -> failure } }
+
+        assertIs<IllegalStateException>(closed.cause)
+        assertEquals(Bytes.EMPTY, node.get(Bytes.ofUtf8("key")).get(10, TimeUnit.SECONDS))
+    }
+
+    private fun start(id: String, snapshotEntryCount: Int = 50_000): StoneforgeNode {
+        val options = NodeOptions(id, members, directory.resolve(id), snapshotEntryCount)
+
+        return StoneforgeNode.start(options).also { running[id] = it }
+    }
+
+    private fun stop(id: String) = checkNotNull(running.remove(id)).close()
+
+    /** Pages end early because of the size of the values. */
+    private fun readAllKeys(): List<Bytes> = buildList {
+        var start: Bytes? = Bytes.EMPTY
+        while (start != null) {
+            val page = eventually { it.scan(Scan(checkNotNull(start), end = null, limit = 1_000)) }
+            addAll(page.entries.map { it.key })
+            start = page.nextKey
+        }
+    }
+
+    /** Asks every node until one of them, the leader, answers. */
+    private fun <T> eventually(call: (KeyValueStore) -> CompletableFuture<T>): T {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+        var last: Throwable? = null
+
+        while (System.nanoTime() < deadline) {
+            for (node in running.values) {
+                try {
+                    return call(node).get(10, TimeUnit.SECONDS)
+                } catch (failure: Exception) {
+                    last = failure
+                }
+            }
+            Thread.sleep(50)
+        }
+
+        throw AssertionError("no node answered within 30 seconds", last)
+    }
+}

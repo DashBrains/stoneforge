@@ -1,0 +1,134 @@
+package com.dashbrains.stoneforge.network
+
+import com.dashbrains.stoneforge.Bytes
+import com.dashbrains.stoneforge.Condition
+import com.dashbrains.stoneforge.Entry
+import com.dashbrains.stoneforge.Mutation
+import com.dashbrains.stoneforge.Write
+import com.dashbrains.stoneforge.network.proto.PeerMessage
+import com.dashbrains.stoneforge.raft.GROUP_ID
+import com.dashbrains.stoneforge.raft.LogOperation
+import com.dashbrains.stoneforge.raft.NodeId
+import com.dashbrains.stoneforge.raft.ReplicaMessage
+import com.dashbrains.stoneforge.raft.snapshotOffer
+import com.dashbrains.stoneforge.raft.testMembers
+import com.dashbrains.stoneforge.storage.StatePart
+import io.microraft.model.impl.DefaultRaftModelFactory
+import io.microraft.model.message.AppendEntriesRequest
+import io.microraft.model.message.InstallSnapshotRequest
+import io.microraft.model.message.RaftMessage
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class PeerMessageCodecTest {
+
+    private val models = DefaultRaftModelFactory()
+    private val sender = NodeId("n1")
+    private val key = Bytes.ofUtf8("key")
+
+    @Test
+    fun `keeps every field of a Raft message`() {
+        val messages = listOf<RaftMessage>(
+            models.createAppendEntriesSuccessResponseBuilder().setGroupId(GROUP_ID).setSender(sender).setTerm(3)
+                .setLastLogIndex(5).setQuerySequenceNumber(6).setFlowControlSequenceNumber(7).build(),
+            models.createAppendEntriesFailureResponseBuilder().setGroupId(GROUP_ID).setSender(sender).setTerm(3)
+                .setExpectedNextIndex(5).setQuerySequenceNumber(6).setFlowControlSequenceNumber(7).build(),
+            models.createInstallSnapshotResponseBuilder().setGroupId(GROUP_ID).setSender(sender).setTerm(3)
+                .setSnapshotIndex(5).setRequestedSnapshotChunkIndex(1).setQuerySequenceNumber(6).setFlowControlSequenceNumber(7).build(),
+            models.createPreVoteRequestBuilder().setGroupId(GROUP_ID).setSender(sender).setTerm(3)
+                .setLastLogTerm(2).setLastLogIndex(5).build(),
+            models.createPreVoteResponseBuilder().setGroupId(GROUP_ID).setSender(sender).setTerm(3).setGranted(true).build(),
+            models.createVoteRequestBuilder().setGroupId(GROUP_ID).setSender(sender).setTerm(3)
+                .setLastLogTerm(2).setLastLogIndex(5).setSticky(true).build(),
+            models.createVoteResponseBuilder().setGroupId(GROUP_ID).setSender(sender).setTerm(3).setGranted(true).build(),
+            models.createTriggerLeaderElectionRequestBuilder().setGroupId(GROUP_ID).setSender(sender).setTerm(3)
+                .setLastLogTerm(2).setLastLogIndex(5).build(),
+            snapshotOffer("n1", snapshotIndex = 5, term = 3),
+        )
+
+        for (message in messages) {
+            val received = overTheNetwork(ReplicaMessage.Raft(message)) as ReplicaMessage.Raft
+            assertEquals(message.toString(), received.message.toString())
+        }
+    }
+
+    @Test
+    fun `keeps log entries in order with their indexes`() {
+        val operations = listOf(
+            LogOperation.NewTerm,
+            LogOperation.ApplyWrite(Write(listOf(Mutation.Put(key, Bytes.EMPTY)), listOf(Condition(key, null)))),
+            LogOperation.ApplyWrite(Write(listOf(Mutation.Delete(key)), listOf(Condition(key, Bytes.EMPTY)))),
+        )
+        val request = models.createAppendEntriesRequestBuilder()
+            .setGroupId(GROUP_ID)
+            .setSender(sender)
+            .setTerm(4)
+            .setPreviousLogTerm(2)
+            .setPreviousLogIndex(9)
+            .setCommitIndex(8)
+            .setLogEntries(
+                operations.mapIndexed { position, operation ->
+                    models.createLogEntryBuilder().setIndex(10L + position).setTerm(3).setOperation(operation).build()
+                },
+            )
+            .setQuerySequenceNumber(6)
+            .setFlowControlSequenceNumber(7)
+            .build()
+
+        val received = (overTheNetwork(ReplicaMessage.Raft(request)) as ReplicaMessage.Raft).message as AppendEntriesRequest
+
+        assertEquals(request.toString(), received.toString())
+        assertEquals(listOf(10L, 11L, 12L), received.logEntries.map { it.index })
+        assertEquals(operations, received.logEntries.map { it.operation })
+    }
+
+    @Test
+    fun `tells the notice of a snapshot from the offer of its data`() {
+        val notice = models.createInstallSnapshotRequestBuilder().setGroupId(GROUP_ID).setSender(sender).setTerm(3)
+            .setSenderLeader(true).setSnapshotTerm(2).setSnapshotIndex(5).setTotalSnapshotChunkCount(1).setSnapshotChunk(null)
+            .setSnapshottedMembers(listOf(NodeId("n2"))).setGroupMembersView(testMembers)
+            .setQuerySequenceNumber(6).setFlowControlSequenceNumber(7).build()
+
+        val received = (overTheNetwork(ReplicaMessage.Raft(notice)) as ReplicaMessage.Raft).message as InstallSnapshotRequest
+
+        assertEquals(notice.toString(), received.toString())
+        assertNull(received.snapshotChunk)
+    }
+
+    @Test
+    fun `keeps every field of a data transfer`() {
+        val entries = listOf(Entry(Bytes.EMPTY, key), Entry(key, Bytes.EMPTY))
+        val messages = listOf(
+            ReplicaMessage.DataRequest(-1, key),
+            ReplicaMessage.Data(-1, 5, key, StatePart(entries, nextKey = key)),
+            ReplicaMessage.Data(1, 5, Bytes.EMPTY, StatePart(emptyList(), nextKey = null)),
+            ReplicaMessage.DataExpired(Long.MIN_VALUE),
+        )
+
+        assertEquals(messages, messages.map(::overTheNetwork))
+    }
+
+    @Test
+    fun `the largest part of a data transfer fits in a message`() {
+        val largest = Bytes.of(ByteArray(Write.MAX_BYTES))
+        val almostFull = List(1024) { Entry(key, Bytes.of(ByteArray(1024 - 40))) }
+        val part = StatePart(almostFull + Entry(largest, Bytes.EMPTY), nextKey = largest)
+
+        val encoded = PeerMessageCodec.encode("n1", "n2", ReplicaMessage.Data(-1, Long.MAX_VALUE, largest, part))
+
+        assertTrue(encoded.serializedSize < MAX_MESSAGE_BYTES, "${encoded.serializedSize} bytes")
+    }
+
+    @Test
+    fun `refuses a message that this version does not know`() {
+        val unknown = PeerMessage.newBuilder().setFrom("n1").setTo("n2").build()
+
+        assertFailsWith<IllegalArgumentException> { PeerMessageCodec.decode(unknown) }
+    }
+
+    private fun overTheNetwork(message: ReplicaMessage): ReplicaMessage =
+        PeerMessageCodec.decode(PeerMessage.parseFrom(PeerMessageCodec.encode("n1", "n2", message).toByteArray()))
+}

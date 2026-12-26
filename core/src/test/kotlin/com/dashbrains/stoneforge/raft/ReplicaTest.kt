@@ -170,6 +170,7 @@ class ReplicaTest {
             repeat(30) { replica.put(Bytes.ofUtf8("c$it"), Bytes.EMPTY) }
             loop.runFor(1_000)
             assertEquals(false, replica.isRunning)
+            assertEquals(true, replica.stopped.isDone)
         }
 
         file.writeBytes(healthy)
@@ -182,6 +183,17 @@ class ReplicaTest {
 
             assertEquals(Bytes.EMPTY, read.join())
         }
+    }
+
+    @Test
+    fun `stopping again gives the same answer`() {
+        val replica = open(ReplicaConfig("n1", setOf("n1")))
+        replica.start()
+        val first = replica.stop()
+        loop.runFor(1_000)
+
+        // Nothing runs the loop anymore, as after a node shut its executor down.
+        assertEquals(listOf(true, true), listOf(first, replica.stop()).map { it.isDone })
     }
 
     @Test

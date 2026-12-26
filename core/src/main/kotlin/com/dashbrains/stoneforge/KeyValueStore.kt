@@ -14,7 +14,10 @@ interface KeyValueStore {
     /** Returns the value of [key], or `null` if it does not exist. */
     fun get(key: Bytes): CompletableFuture<Bytes?>
 
-    /** Reads up to [Scan.limit] entries in key order. One page is a consistent view of the store. */
+    /**
+     * Reads up to [Scan.limit] entries in key order. One page is a consistent view of the store.
+     * A page of about 1 MiB ends early, so only [ScanPage.nextKey] says whether more entries follow.
+     */
     fun scan(scan: Scan): CompletableFuture<ScanPage>
 
     /**
@@ -30,12 +33,31 @@ interface KeyValueStore {
     fun delete(key: Bytes): CompletableFuture<WriteResult> = write(Write(listOf(Mutation.Delete(key))))
 }
 
-/** Mutations to apply in order, if every condition holds at the moment the write is applied. */
+/**
+ * Mutations to apply in order, if every condition holds at the moment the write is applied.
+ *
+ * A write can hold up to [MAX_BYTES], because the nodes send each other every write in one message.
+ */
 data class Write(val mutations: List<Mutation>, val conditions: List<Condition> = emptyList()) {
     init {
         require(mutations.isNotEmpty()) { "a write needs at least one mutation" }
+        require(sizeInBytes <= MAX_BYTES) { "a write can hold up to $MAX_BYTES bytes, got $sizeInBytes" }
+    }
+
+    /** All keys and values, and a fixed amount for each mutation and condition. */
+    internal val sizeInBytes: Long
+        get() = mutations.sumOf { entrySize(it.key, (it as? Mutation.Put)?.value) } +
+            conditions.sumOf { entrySize(it.key, it.expectedValue) }
+
+    companion object {
+        const val MAX_BYTES = 4 * 1024 * 1024
     }
 }
+
+private const val ENTRY_OVERHEAD_BYTES = 32L
+
+/** What a key and value take up in a message, rounded up. It keeps many tiny entries from passing as nothing. */
+internal fun entrySize(key: Bytes, value: Bytes?): Long = ENTRY_OVERHEAD_BYTES + key.size + (value?.size ?: 0)
 
 sealed interface Mutation {
     val key: Bytes
