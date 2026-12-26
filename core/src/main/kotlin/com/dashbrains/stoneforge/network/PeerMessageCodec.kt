@@ -21,7 +21,7 @@ import com.dashbrains.stoneforge.storage.StatePart
 /** Converts what replicas send each other to and from the messages on the network. */
 internal object PeerMessageCodec {
 
-    /** The caller still has to add the sender and the receiver. */
+    /** The caller still has to add the sender, the receiver and the hash of the split keys. */
     fun encode(rangeId: Int, message: ReplicaMessage): PeerMessage.Builder {
         val encoded = PeerMessage.newBuilder().setRangeId(rangeId)
 

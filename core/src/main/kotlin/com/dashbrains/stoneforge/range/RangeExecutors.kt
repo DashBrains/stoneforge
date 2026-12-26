@@ -38,7 +38,7 @@ internal class RangeExecutors(private val nodeId: String) {
         timer.shutdown()
         executors.forEach { it.thread.shutdown() }
 
-        return executors.all { it.thread.awaitTermination(deadline - System.nanoTime(), TimeUnit.NANOSECONDS) }
+        return (executors.map { it.thread } + timer).all { it.awaitTermination(deadline - System.nanoTime(), TimeUnit.NANOSECONDS) }
     }
 
     private inner class RangeExecutor(name: String) : RaftNodeExecutor {
