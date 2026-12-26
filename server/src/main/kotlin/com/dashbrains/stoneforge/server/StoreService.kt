@@ -4,8 +4,8 @@ import com.dashbrains.stoneforge.KeyValueStore
 import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.client.StoreProtocol
 import com.dashbrains.stoneforge.client.proto.Failure
-import com.dashbrains.stoneforge.client.proto.GetRequest
-import com.dashbrains.stoneforge.client.proto.GetResponse
+import com.dashbrains.stoneforge.client.proto.GetManyRequest
+import com.dashbrains.stoneforge.client.proto.GetManyResponse
 import com.dashbrains.stoneforge.client.proto.ScanRequest
 import com.dashbrains.stoneforge.client.proto.ScanResponse
 import com.dashbrains.stoneforge.client.proto.StoreGrpc
@@ -21,10 +21,10 @@ private val logger = LoggerFactory.getLogger(StoreService::class.java)
 /** Answers clients from [store]. */
 internal class StoreService(private val store: KeyValueStore) : StoreGrpc.StoreImplBase() {
 
-    override fun get(request: GetRequest, responses: StreamObserver<GetResponse>) = responses.answer(
-        call = { store.get(StoreProtocol.key(request), StoreProtocol.consistency(request)) },
-        toResponse = StoreProtocol::getResponse,
-        toFailure = { GetResponse.newBuilder().setFailure(it).build() },
+    override fun getMany(request: GetManyRequest, responses: StreamObserver<GetManyResponse>) = responses.answer(
+        call = { store.getMany(StoreProtocol.keys(request), StoreProtocol.consistency(request)) },
+        toResponse = StoreProtocol::getManyResponse,
+        toFailure = { GetManyResponse.newBuilder().setFailure(it).build() },
     )
 
     override fun scan(request: ScanRequest, responses: StreamObserver<ScanResponse>) = responses.answer(

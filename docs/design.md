@@ -111,6 +111,10 @@ A message can have up to 16 MiB. Three limits keep every message below that.
 
 The client repeats a call only if it had no effect. It sends a request only over an open connection, so a server that is down does not leave a write in doubt. If the connection breaks before the answer arrives, the client repeats a read. A write fails with `OutcomeUnknown` instead. The client stops after 10 seconds, unless the application sets another timeout. A call that had no effect then fails with `Unavailable`. A timeout below eight seconds can leave a write in doubt during an outage, because the server is still looking for a leader when the client stops waiting.
 
+Reads of single keys share requests. If a connection has no read on its way, the client sends the next one at once. Reads that arrive before the answer wait and then leave together, up to 1,024 keys and 4 MiB of keys. Each kind of read has its own queue. Writes and scans never wait.
+
+The server ends an answer early at about 1 MiB. The client then sends the remaining reads again, before the newer ones. One attempt of a read, including its time in the queue, gets a third of the timeout or 1.5 seconds, whichever is longer. A server that does not answer therefore holds up no read longer than that.
+
 ## Failures
 
 - Another node takes over three to six seconds after the leader disappears. Calls on the other nodes wait for it. A write already sent to the old leader fails with `OutcomeUnknown` after eight seconds.

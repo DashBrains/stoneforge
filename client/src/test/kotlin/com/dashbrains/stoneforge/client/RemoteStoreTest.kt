@@ -4,8 +4,8 @@ import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Consistency
 import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.WriteResult
-import com.dashbrains.stoneforge.client.proto.GetRequest
-import com.dashbrains.stoneforge.client.proto.GetResponse
+import com.dashbrains.stoneforge.client.proto.GetManyRequest
+import com.dashbrains.stoneforge.client.proto.GetManyResponse
 import com.dashbrains.stoneforge.client.proto.StoreGrpc
 import com.dashbrains.stoneforge.client.proto.WriteRequest
 import com.dashbrains.stoneforge.client.proto.WriteResponse
@@ -47,7 +47,7 @@ class RemoteStoreTest {
         val failing = start("n1", ScriptedStore(StoreException.Unavailable()))
         val working = start("n2", ScriptedStore())
         val unused = start("n3", ScriptedStore())
-        store.awaitConnections()
+        store.awaitConnections(servers.keys)
 
         assertEquals(WriteResult.Applied, store.put(key, value).await())
         val failures = failing.calls.get()
@@ -61,6 +61,7 @@ class RemoteStoreTest {
     @Test
     fun `asks for the consistency that the caller chose`() {
         val server = start("n1", ScriptedStore())
+        store.awaitConnections(servers.keys)
 
         store.get(key).await()
         store.get(key, Consistency.EVENTUAL).await()
@@ -90,7 +91,7 @@ class RemoteStoreTest {
     @Test
     fun `passes on a write outcome that the server does not know and asks another server next`() {
         val nodes = listOf("n1", "n2", "n3").map { start(it, ScriptedStore(StoreException.OutcomeUnknown())) }
-        store.awaitConnections()
+        store.awaitConnections(servers.keys)
 
         assertIs<StoreException.OutcomeUnknown>(failureOf(store.put(key, value)))
         assertEquals(1, nodes.sumOf { it.calls.get() })
@@ -113,7 +114,7 @@ class RemoteStoreTest {
         start("n1", ScriptedStore(delayMillis = 1_200))
 
         RemoteStore(addresses, timeout = Duration.ofSeconds(2)).use {
-            it.awaitConnections()
+            it.awaitConnections(servers.keys)
             assertEquals(value, it.get(key, Consistency.BEST_EFFORT).await())
         }
     }
@@ -129,7 +130,7 @@ class RemoteStoreTest {
     fun `asks another server when one does not answer`() {
         val frozen = start("n1", ScriptedStore(answers = false))
         listOf("n2", "n3").forEach { start(it, ScriptedStore()) }
-        store.awaitConnections()
+        store.awaitConnections(servers.keys)
 
         assertEquals(value, store.get(key).await())
         assertEquals(1, frozen.calls.get())
@@ -138,7 +139,7 @@ class RemoteStoreTest {
     @Test
     fun `asks another server first after a write got no answer`() {
         val nodes = listOf("n1", "n2", "n3").map { start(it, ScriptedStore(answers = false)) }
-        store.awaitConnections()
+        store.awaitConnections(servers.keys)
 
         repeat(3) { assertIs<StoreException.OutcomeUnknown>(failureOf(store.put(key, value))) }
 
@@ -185,10 +186,10 @@ class RemoteStoreTest {
         val writes = AtomicInteger()
         val consistencies = CopyOnWriteArrayList<Consistency>()
 
-        override fun get(request: GetRequest, responses: StreamObserver<GetResponse>) {
+        override fun getMany(request: GetManyRequest, responses: StreamObserver<GetManyResponse>) {
             consistencies += StoreProtocol.consistency(request)
             responses.answer(
-                if (failure == null) StoreProtocol.getResponse(value) else GetResponse.newBuilder().setFailure(StoreProtocol.failure(failure)).build(),
+                if (failure == null) StoreProtocol.getManyResponse(StoreProtocol.keys(request).map { value }) else GetManyResponse.newBuilder().setFailure(StoreProtocol.failure(failure)).build(),
             )
         }
 
@@ -213,16 +214,6 @@ class RemoteStoreTest {
         servers[id] = NettyServerBuilder.forAddress(addresses.getValue(id)).addService(service).build().start()
 
         return service
-    }
-
-    /** A store passes over a server while it still connects to it, so the order of servers is certain only after this. */
-    private fun RemoteStore.awaitConnections() {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-
-        while (servers.keys.any { connections.getValue(it).openStub() == null }) {
-            check(System.nanoTime() < deadline) { "the store did not connect to every server" }
-            Thread.sleep(10)
-        }
     }
 
     private fun <T> CompletableFuture<T>.await(): T = get(10, TimeUnit.SECONDS)

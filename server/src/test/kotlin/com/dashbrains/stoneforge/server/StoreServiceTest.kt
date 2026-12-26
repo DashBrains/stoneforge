@@ -22,12 +22,12 @@ class StoreServiceTest {
     fun `passes the consistency of each read to the store`() {
         val asked = ConcurrentLinkedQueue<Pair<String, Consistency>>()
         val store = object : KeyValueStore {
-            override fun get(key: Bytes, consistency: Consistency): CompletableFuture<Bytes?> {
-                asked += "get" to consistency
-                return CompletableFuture.completedFuture(null)
-            }
+            override fun get(key: Bytes, consistency: Consistency): CompletableFuture<Bytes?> = error("no such read expected")
 
-            override fun getMany(keys: List<Bytes>, consistency: Consistency): CompletableFuture<List<Bytes?>> = error("no such read expected")
+            override fun getMany(keys: List<Bytes>, consistency: Consistency): CompletableFuture<List<Bytes?>> {
+                asked += "getMany" to consistency
+                return CompletableFuture.completedFuture(keys.map { null })
+            }
 
             override fun scan(scan: Scan, consistency: Consistency): CompletableFuture<ScanPage> {
                 asked += "scan" to consistency
@@ -50,6 +50,6 @@ class StoreServiceTest {
             server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS)
         }
 
-        assertEquals(Consistency.entries.flatMap { listOf("get" to it, "scan" to it) }, asked.toList())
+        assertEquals(Consistency.entries.flatMap { listOf("getMany" to it, "scan" to it) }, asked.toList())
     }
 }
