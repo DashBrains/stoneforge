@@ -85,6 +85,8 @@ public class LaggingStateMachineQueryTest extends BaseTest {
 
         oldLeader.transferLeadership(lagging.getLocalEndpoint()).join();
         eventually(() -> assertThat(group.getLeaderEndpoint()).isEqualTo(lagging.getLocalEndpoint()));
+        // Changed for Stoneforge: before its first commit, the new leader refuses the query for another reason.
+        eventually(() -> assertThat(getCommitIndex(lagging)).isGreaterThan(commitIndex));
 
         assertThatThrownBy(() -> lagging.query(queryLastValue(), LINEARIZABLE, Optional.empty(),
                 Optional.of(Duration.ofSeconds(30))).join()).isInstanceOf(CompletionException.class)

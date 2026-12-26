@@ -199,7 +199,7 @@ Servers and clients must run the same version.
 ## Failures
 
 - Another node takes over a range three to six seconds after its leader disappears. Calls for that range on the other nodes wait for it. A write already sent to the old leader fails with `OutcomeUnknown` after eight seconds.
-- Before a real election, a node asks the others whether it could win. MicroRaft calls this a pre-vote. If another node refuses because it is in a later term, the node starts the election anyway, loses it and takes over that term. MicroRaft alone ignores the later term. A node with the longer log and one in the later term would then refuse each other until a third node comes back. The price is that a node which returns over a bad connection can force an extra election, and again as long as the connection stays bad.
+- Before a real election, a node asks the others whether it could win. MicroRaft calls this a pre-vote. If another node refuses because it is in a later term, the node takes over that term. MicroRaft 0.9 ignores the later term, so a node with the longer log and one in the later term would refuse each other until a third node comes back. The copy of MicroRaft in this repository fixes that, see [decision 15](decisions.md#15-the-source-of-microraft-is-part-of-this-repository).
 - If a node's storage fails, its server process exits with code 1. A supervisor can start it again.
 - A node that loses power keeps everything it synced. It asks the others for the rest.
 - With one of three nodes down, the other two continue. With two down, writes and strong reads fail. The last node still answers `BEST_EFFORT` and `EVENTUAL` reads.

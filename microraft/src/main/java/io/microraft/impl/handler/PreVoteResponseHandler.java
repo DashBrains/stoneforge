@@ -69,6 +69,16 @@ public class PreVoteResponseHandler extends AbstractResponseHandler<PreVoteRespo
             return;
         }
 
+        // Changed for Stoneforge: take over the term of a node that refuses because it is in a later one.
+        // Otherwise a node with a longer log never learns that term, and the two nodes refuse each other
+        // forever. A refusal for a shorter log carries the requested term, which must not raise ours.
+        if (!response.isGranted() && response.getTerm() > state.term() + 1) {
+            LOGGER.info("{} Moving to new term: {} from current term: {} after {}", localEndpointStr(),
+                    response.getTerm(), state.term(), response);
+            node.toFollower(response.getTerm());
+            return;
+        }
+
         // Learners are known members, but only effective voters count toward the quorum.
         if (response.isGranted() && state.isVotingMember(response.getSender())
                 && preCandidateState.grantVote(response.getSender())) {

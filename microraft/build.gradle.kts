@@ -38,3 +38,9 @@ tasks.test {
     // The tests wait for real timers most of the time.
     maxParallelForks = 4
 }
+
+tasks.jar {
+    from("LICENSE", "NOTICE") {
+        into("META-INF")
+    }
+}

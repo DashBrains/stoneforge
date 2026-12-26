@@ -4,8 +4,9 @@ Stoneforge is a distributed RocksDB: an ordered key-value store replicated with 
 
 - Keep SQL, tables, schemas, secondary indexes and transactions wider than one write out of this repository. They belong in Ironclad, a separate database built on Stoneforge.
 - Server mode and library mode share the code in `core` and pass the same tests.
-- `core` holds the store API, Raft, RocksDB and the traffic between nodes. `client` holds `RemoteStore` and `store.proto`. `server` holds only the process, its settings and the service for clients. `benchmark` holds the load tool.
+- `core` holds the store API, Raft, RocksDB and the traffic between nodes. `client` holds `RemoteStore` and `store.proto`. `server` holds only the process, its settings and the service for clients. `benchmark` holds the load tool. `microraft` holds the source of MicroRaft.
 - Create a module when it has code to hold.
+- Change `microraft` only to fix a bug that Stoneforge meets. Add a test for it there and list the change in `microraft/README.md`. The Kotlin rules below do not apply to that code.
 
 ## Sources of truth
 
