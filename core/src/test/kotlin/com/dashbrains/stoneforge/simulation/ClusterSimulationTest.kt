@@ -6,6 +6,8 @@ import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Scan
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
+import com.dashbrains.stoneforge.history.Call
+import com.dashbrains.stoneforge.history.LinearizabilityChecker
 import com.dashbrains.stoneforge.storage.AppliedState
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Files

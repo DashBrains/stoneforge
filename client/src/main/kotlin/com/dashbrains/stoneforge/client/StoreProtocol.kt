@@ -1,0 +1,135 @@
+package com.dashbrains.stoneforge.client
+
+import com.dashbrains.stoneforge.Bytes
+import com.dashbrains.stoneforge.Condition
+import com.dashbrains.stoneforge.Entry
+import com.dashbrains.stoneforge.Mutation
+import com.dashbrains.stoneforge.Scan
+import com.dashbrains.stoneforge.ScanPage
+import com.dashbrains.stoneforge.StoreException
+import com.dashbrains.stoneforge.Write
+import com.dashbrains.stoneforge.WriteResult
+import com.dashbrains.stoneforge.client.proto.Failure
+import com.dashbrains.stoneforge.client.proto.GetRequest
+import com.dashbrains.stoneforge.client.proto.GetResponse
+import com.dashbrains.stoneforge.client.proto.KeyValue
+import com.dashbrains.stoneforge.client.proto.NotLeader
+import com.dashbrains.stoneforge.client.proto.OutcomeUnknown
+import com.dashbrains.stoneforge.client.proto.ScanRequest
+import com.dashbrains.stoneforge.client.proto.ScanResponse
+import com.dashbrains.stoneforge.client.proto.Unavailable
+import com.dashbrains.stoneforge.client.proto.WriteRequest
+import com.dashbrains.stoneforge.client.proto.WriteResponse
+import com.google.protobuf.ByteString
+import com.dashbrains.stoneforge.client.proto.Condition as ConditionMessage
+import com.dashbrains.stoneforge.client.proto.Mutation as MutationMessage
+
+/**
+ * Converts between the store's types and the messages of `store.proto`. The client and the server
+ * both use it. Decoding a request throws an [IllegalArgumentException] if the store would not accept it.
+ */
+object StoreProtocol {
+
+    fun getRequest(key: Bytes): GetRequest = GetRequest.newBuilder().setKey(key.toByteString()).build()
+
+    fun key(request: GetRequest): Bytes = request.key.toBytes()
+
+    fun getResponse(value: Bytes?): GetResponse {
+        val response = GetResponse.newBuilder()
+        value?.let { response.setValue(it.toByteString()) }
+
+        return response.build()
+    }
+
+    fun value(response: GetResponse): Bytes? = if (response.hasValue()) response.value.toBytes() else null
+
+    fun scanRequest(scan: Scan): ScanRequest {
+        val request = ScanRequest.newBuilder().setStart(scan.start.toByteString()).setLimit(scan.limit)
+        scan.end?.let { request.setEnd(it.toByteString()) }
+
+        return request.build()
+    }
+
+    fun scan(request: ScanRequest) =
+        Scan(request.start.toBytes(), if (request.hasEnd()) request.end.toBytes() else null, request.limit)
+
+    fun scanResponse(page: ScanPage): ScanResponse {
+        val response = ScanResponse.newBuilder()
+        for ((key, value) in page.entries) {
+            response.addEntries(KeyValue.newBuilder().setKey(key.toByteString()).setValue(value.toByteString()))
+        }
+        page.nextKey?.let { response.setNextKey(it.toByteString()) }
+
+        return response.build()
+    }
+
+    fun page(response: ScanResponse) = ScanPage(
+        entries = response.entriesList.map { Entry(it.key.toBytes(), it.value.toBytes()) },
+        nextKey = if (response.hasNextKey()) response.nextKey.toBytes() else null,
+    )
+
+    fun writeRequest(write: Write): WriteRequest {
+        val request = WriteRequest.newBuilder()
+
+        for (mutation in write.mutations) {
+            val message = MutationMessage.newBuilder().setKey(mutation.key.toByteString())
+            if (mutation is Mutation.Put) message.setValue(mutation.value.toByteString())
+            request.addMutations(message)
+        }
+        for ((key, expectedValue) in write.conditions) {
+            val message = ConditionMessage.newBuilder().setKey(key.toByteString())
+            expectedValue?.let { message.setExpectedValue(it.toByteString()) }
+            request.addConditions(message)
+        }
+
+        return request.build()
+    }
+
+    fun write(request: WriteRequest) = Write(
+        mutations = request.mutationsList.map { message ->
+            val key = message.key.toBytes()
+            if (message.hasValue()) Mutation.Put(key, message.value.toBytes()) else Mutation.Delete(key)
+        },
+        conditions = request.conditionsList.map { message ->
+            Condition(message.key.toBytes(), if (message.hasExpectedValue()) message.expectedValue.toBytes() else null)
+        },
+    )
+
+    fun writeResponse(result: WriteResult): WriteResponse {
+        val response = WriteResponse.newBuilder()
+        if (result is WriteResult.ConditionFailed) response.setFailedCondition(result.key.toByteString())
+
+        return response.build()
+    }
+
+    fun result(response: WriteResponse): WriteResult =
+        if (response.hasFailedCondition()) WriteResult.ConditionFailed(response.failedCondition.toBytes()) else WriteResult.Applied
+
+    fun failure(exception: StoreException): Failure {
+        val failure = Failure.newBuilder()
+
+        when (exception) {
+            is StoreException.NotLeader -> {
+                val notLeader = NotLeader.newBuilder()
+                exception.leaderId?.let(notLeader::setLeaderId)
+                failure.setNotLeader(notLeader)
+            }
+            is StoreException.Unavailable -> failure.setUnavailable(Unavailable.getDefaultInstance())
+            is StoreException.OutcomeUnknown -> failure.setOutcomeUnknown(OutcomeUnknown.getDefaultInstance())
+        }
+
+        return failure.build()
+    }
+
+    /** A reason this version does not know counts as unknown, which is always a safe answer. */
+    fun exception(failure: Failure): StoreException = when (failure.reasonCase) {
+        Failure.ReasonCase.NOT_LEADER ->
+            StoreException.NotLeader(if (failure.notLeader.hasLeaderId()) failure.notLeader.leaderId else null)
+        Failure.ReasonCase.UNAVAILABLE -> StoreException.Unavailable()
+        Failure.ReasonCase.OUTCOME_UNKNOWN, Failure.ReasonCase.REASON_NOT_SET, null -> StoreException.OutcomeUnknown()
+    }
+
+    private fun Bytes.toByteString(): ByteString = ByteString.copyFrom(toByteArray())
+
+    private fun ByteString.toBytes(): Bytes = Bytes.of(toByteArray())
+}

@@ -11,10 +11,12 @@ import com.dashbrains.stoneforge.raft.proto.NewTermRecord
 import com.dashbrains.stoneforge.raft.proto.WriteRecord
 import com.google.protobuf.ByteString
 
-/** Converts log entries to and from the bytes stored on disk. */
+/** Converts log entries to and from the records that nodes store and send. */
 internal object LogRecordCodec {
 
-    fun encode(term: Int, operation: LogOperation): ByteArray {
+    fun encode(term: Int, operation: LogOperation): ByteArray = toRecord(term, operation).toByteArray()
+
+    fun toRecord(term: Int, operation: LogOperation): LogRecord {
         val record = LogRecord.newBuilder().setTerm(term)
 
         when (operation) {
@@ -22,11 +24,12 @@ internal object LogRecordCodec {
             LogOperation.NewTerm -> record.setNewTerm(NewTermRecord.getDefaultInstance())
         }
 
-        return record.build().toByteArray()
+        return record.build()
     }
 
-    fun decode(bytes: ByteArray): DecodedLogRecord {
-        val record = LogRecord.parseFrom(bytes)
+    fun decode(bytes: ByteArray): DecodedLogRecord = fromRecord(LogRecord.parseFrom(bytes))
+
+    fun fromRecord(record: LogRecord): DecodedLogRecord {
         val operation = when (record.operationCase) {
             LogRecord.OperationCase.WRITE -> LogOperation.ApplyWrite(record.write.toWrite())
             LogRecord.OperationCase.NEW_TERM -> LogOperation.NewTerm
@@ -64,10 +67,10 @@ internal object LogRecordCodec {
             Condition(record.key.toBytes(), if (record.hasExpectedValue()) record.expectedValue.toBytes() else null)
         },
     )
-
-    private fun Bytes.toByteString(): ByteString = ByteString.copyFrom(toByteArray())
-
-    private fun ByteString.toBytes(): Bytes = Bytes.of(toByteArray())
 }
+
+internal fun Bytes.toByteString(): ByteString = ByteString.copyFrom(toByteArray())
+
+internal fun ByteString.toBytes(): Bytes = Bytes.of(toByteArray())
 
 internal data class DecodedLogRecord(val term: Int, val operation: LogOperation)

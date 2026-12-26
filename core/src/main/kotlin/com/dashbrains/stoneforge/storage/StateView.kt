@@ -2,6 +2,7 @@ package com.dashbrains.stoneforge.storage
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Entry
+import com.dashbrains.stoneforge.entrySize
 import org.rocksdb.ReadOptions
 
 /** The user data as it was after the entry at [appliedIndex]. Later writes do not change it. */
@@ -24,7 +25,7 @@ internal class StateView(private val database: NodeDatabase, val appliedIndex: L
 
                     val value = Bytes.of(iterator.value())
                     entries += Entry(key, value)
-                    size += key.size + value.size
+                    size += entrySize(key, value)
                     iterator.next()
                 }
 

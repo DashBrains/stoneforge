@@ -1,20 +1,23 @@
 package com.dashbrains.stoneforge.server
 
+import com.dashbrains.stoneforge.Bytes
+import com.dashbrains.stoneforge.WriteResult
+import com.dashbrains.stoneforge.client.RemoteStore
+import com.dashbrains.stoneforge.network.localAddresses
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import org.junit.jupiter.api.io.TempDir
-import java.io.File
+import java.net.InetSocketAddress
 import java.nio.file.Path
 import java.util.concurrent.TimeUnit
-import kotlin.io.path.readText
 import kotlin.io.path.writeText
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
-import kotlin.test.fail
 
 /** Runs the server as a real process, because signals and file locks only behave normally across processes. */
 class ServerProcessTest {
@@ -22,18 +25,25 @@ class ServerProcessTest {
     @TempDir
     lateinit var directory: Path
 
-    private val processes = mutableListOf<Process>()
+    private lateinit var clientAddress: InetSocketAddress
+    private val launched = mutableListOf<ServerProcess>()
+    private val dataDirectory: Path get() = directory.resolve("data")
 
     @AfterTest
-    fun stopProcesses() = processes.forEach { it.destroyForcibly().waitFor() }
+    fun stopProcesses() = launched.forEach(ServerProcess::kill)
 
     @Test
-    fun `logs structured output and closes its database on SIGTERM`() {
+    fun `serves clients, logs structured output and stops cleanly on SIGTERM`() {
         val server = launch("a")
         val readyLine = server.awaitLine("server ready")
         assertContains(readyLine, "\"nodeId\":\"a\"")
         assertContains(readyLine, "\"formattedMessage\":\"server ready, dataDir=")
 
+        RemoteStore(mapOf("a" to clientAddress)).use { store ->
+            val key = Bytes.ofUtf8("key")
+            assertEquals(WriteResult.Applied, store.put(key, Bytes.EMPTY).get(30, TimeUnit.SECONDS))
+            assertEquals(Bytes.EMPTY, store.get(key).get(30, TimeUnit.SECONDS))
+        }
         server.process.destroy()
 
         assertTrue(server.process.waitFor(30, TimeUnit.SECONDS), "the server did not stop")
@@ -50,46 +60,46 @@ class ServerProcessTest {
 
     @Test
     fun `a rejected open inside the owning process does not release the directory`() {
-        NodeDatabase.open(dataDir.resolve("db")).use {
-            assertFails { NodeDatabase.open(dataDir.resolve("db")) }
+        NodeDatabase.open(dataDirectory).use {
+            assertFails { NodeDatabase.open(dataDirectory) }
 
             assertRefused(launch("b"))
         }
     }
 
-    private val dataDir: Path get() = directory.resolve("data")
+    @Test
+    fun `names the config key that is wrong`() {
+        val valid = "node.id=a\ndata.dir=x\nclient.address=localhost:7000\nmember.a=localhost:7001\n"
+        val config = directory.resolve("node.properties")
+        config.writeText(valid)
+        assertEquals(setOf("a"), ServerConfig.load(config).node.members.keys)
 
-    private class Server(val process: Process, private val output: Path) {
-
-        fun awaitLine(text: String): String {
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
-            while (System.nanoTime() < deadline) {
-                output.readText().lines().firstOrNull { text in it }?.let { return it }
-                Thread.sleep(20)
-            }
-
-            fail("no line containing '$text' in:\n${output.readText()}")
+        val mistakes = mapOf(
+            "data.dir=" to "data.dir",
+            "client.address=localhost" to "client.address",
+            "member.a=localhost:99999" to "member.a",
+            "snapshot.entries=many" to "snapshot.entries",
+            "node.id=b" to "node b is not one of the members",
+        )
+        for ((line, expected) in mistakes) {
+            config.writeText("$valid$line\n")
+            val failure = assertFailsWith<IllegalArgumentException> { ServerConfig.load(config) }
+            assertContains(checkNotNull(failure.message), expected)
         }
-
-        fun text(): String = output.readText()
     }
 
-    private fun assertRefused(server: Server) {
+    private fun assertRefused(server: ServerProcess) {
         assertTrue(server.process.waitFor(30, TimeUnit.SECONDS), "the server kept running")
         assertNotEquals(0, server.process.exitValue())
         assertContains(server.text(), "lock", ignoreCase = true)
     }
 
-    private fun launch(nodeId: String): Server {
-        val config = directory.resolve("$nodeId.properties").apply { writeText("node.id=$nodeId\ndata.dir=$dataDir\n") }
-        val output = directory.resolve("$nodeId.log")
-        val process = ProcessBuilder(
-            File(System.getProperty("stoneforge.test.javaHome"), "bin/java").path,
-            "-cp", System.getProperty("stoneforge.test.mainClasspath"),
-            "com.dashbrains.stoneforge.server.MainKt", config.toString(),
-        ).redirectErrorStream(true).redirectOutput(output.toFile()).start()
-        processes += process
+    private fun launch(nodeId: String): ServerProcess {
+        val addresses = localAddresses(listOf("member", "client"))
+        clientAddress = addresses.getValue("client")
 
-        return Server(process, output)
+        return ServerSettings(nodeId, directory, mapOf(nodeId to addresses.getValue("member")), clientAddress, dataDirectory)
+            .launch()
+            .also(launched::add)
     }
 }

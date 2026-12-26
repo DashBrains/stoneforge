@@ -21,6 +21,8 @@ KeyValueStore (get, scan, write)
 
 `Replica` starts no threads and reads no clock. Its host supplies the executor, transport, clock and randomness. The tests use this to run a whole cluster on one thread with simulated time.
 
+`StoneforgeNode` is the host for real use. It opens the database, gives the replica one thread and the system clock, and connects it to the other nodes. The server process runs one `StoneforgeNode` and offers it to clients. An application can also run one inside its own process.
+
 ## Writes
 
 1. The leader appends the write to its log and sends it to the followers.
@@ -52,18 +54,18 @@ Each node has one RocksDB database with three column families.
 | `raft_log` | Log entries by index |
 | `metadata` | Node identity, member list, term, vote, applied index and snapshot markers |
 
-They share one write-ahead log, so one sync covers all of them. The replica writes the last applied index in the same batch as the entry's data. After a restart, Raft replays its log and the replica skips every entry it has already applied.
+They share one write-ahead log. One sync covers all of them. The replica writes the last applied index in the same batch as the entry's data. After a restart, Raft replays its log. The replica skips every entry it already applied.
 
 RocksDB locks its directory, so a second process cannot open the same data.
 
 ## Snapshots
 
-Every 50,000 log entries, each node takes a snapshot and deletes the older part of its log. The snapshot is a small marker. The applied data already holds everything the deleted entries did, and the sync that stores the marker makes that data durable too.
+By default, each node takes a snapshot every 50,000 log entries and deletes the older part of its log. The snapshot is a small marker. The applied data already holds everything the deleted entries did, and the sync that stores the marker makes that data durable too.
 
 A node that was offline for too long may need log entries that the leader has deleted. It then fetches the leader's data.
 
 1. The leader offers its snapshot. The node holds the offer back and asks the leader for data.
-2. The leader pins its current data with a RocksDB snapshot and sends it in key order, about 1 MiB at a time. The node asks for each part. It asks again if no answer arrives.
+2. The leader pins its current data with a RocksDB snapshot. It sends that data in key order, about 1 MiB at a time. The node asks for each part. It asks again if no answer arrives.
 3. The node writes the parts to a file in RocksDB's own format, syncs it and records durably that it has to install it.
 4. The node deletes its old data, loads the file and moves its applied index forward. If it crashes during this step, it repeats the step when it restarts.
 
@@ -71,8 +73,32 @@ The leader's data is usually newer than the snapshot it offered. The node then s
 
 If the leader stops answering, the node deletes the file and starts over with the next offer.
 
+## Network
+
+Each node listens on two addresses. Other nodes use the member address, and clients use the client address. Both speak gRPC without authentication or encryption.
+
+### Between nodes
+
+A node opens one stream to each other node and sends all its messages there. It drops a message if the connection is down or if 16 MiB already wait to be sent. Raft and the data transfer repeat what gets no answer. A node that restarts gets messages again after about a second. A busy node takes the next message only after it handled the last one, so messages wait at the sender.
+
+A node refuses messages that name another receiver or an unknown sender. A wrong address in the settings then shows up in the log.
+
+A message can have up to 16 MiB. Three limits keep every message below that.
+
+- A write can hold up to 4 MiB.
+- A batch of log entries, a part of a data transfer and a scan page each end with the entry that brings them to 1 MiB.
+- Each entry counts for 32 bytes more than its key and value, so many tiny entries also reach the limit.
+
+### Between clients and servers
+
+`RemoteStore` keeps one connection to each server and asks the node that answered last. A node that does not lead names the leader if it knows it.
+
+The client repeats a call only if it had no effect. It sends a request only over an open connection, so a server that is down does not leave a write in doubt. If the connection breaks before the answer arrives, the client repeats a read. A write fails with `OutcomeUnknown` instead. The client stops after 10 seconds. A call that had no effect then fails with `Unavailable`.
+
 ## Failures
 
+- Another node takes over about four seconds after the leader disappears.
+- If a node's storage fails, its server process exits with code 1. A supervisor can start it again.
 - A node that loses power keeps everything it synced. It asks the others for the rest.
 - With one of three nodes down, the other two continue. With two down, reads and writes stop.
 - A node that cannot apply a committed entry stops itself. Continuing would let its data differ from the others.
@@ -80,7 +106,7 @@ If the leader stops answering, the node deletes the file and starts over with th
 
 ## Limits
 
-- A node must finish fetching data before the leader takes its next snapshot. Otherwise it starts over, so a large store under constant heavy writes can keep a node behind.
+- A node must finish fetching data before the leader takes its next snapshot. Otherwise it starts over. A large store under constant heavy writes can therefore keep a node behind.
 - Each node also holds the log entries since its last snapshot in memory.
 - The member list is fixed when the cluster is created.
 - All keys are in one range with one Raft group.
@@ -92,5 +118,7 @@ If the leader stops answering, the node deletes the file and starts over with th
 The test checks that the recorded calls are linearizable. One order of operations must explain every answer. The test also checks that replicas hold the same data whenever they reach the same log entry.
 
 The simulated cluster takes a snapshot every 20 entries and sends one key per message. Nodes therefore fetch data often. Other writes land while they do.
+
+`ServerClusterTest` runs three server processes with real clocks and connections. It ends them with SIGKILL, one at a time or all together, and freezes the leader with SIGSTOP while clients read and write. The test fails if no other node takes over from the frozen leader, or if a server stops by itself. The same check then decides whether the answers are linearizable. A killed process does not lose what it handed to the operating system, so this test says nothing about power loss.
 
 The simulation does not reliably catch every storage bug. It never cuts the power between two syncs of one Raft task. Separate tests cover an unsynced vote, an entry applied twice, a sync that never reaches the disk and a power loss while received data is installed.

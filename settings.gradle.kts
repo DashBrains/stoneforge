@@ -10,4 +10,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "stoneforge"
 
-include("core", "server")
+include("client", "core", "server")

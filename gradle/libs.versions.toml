@@ -1,5 +1,6 @@
 [versions]
 kotlin = "2.3.0"
+grpc = "1.86.0"
 junit = "5.10.1"
 logback = "1.5.18"
 microraft = "0.9"
@@ -10,6 +11,10 @@ rocksdb = "10.2.1"
 slf4j = "2.0.17"
 
 [libraries]
+grpc-netty = { module = "io.grpc:grpc-netty-shaded", version.ref = "grpc" }
+grpc-protobuf = { module = "io.grpc:grpc-protobuf", version.ref = "grpc" }
+grpc-protoc = { module = "io.grpc:protoc-gen-grpc-java", version.ref = "grpc" }
+grpc-stub = { module = "io.grpc:grpc-stub", version.ref = "grpc" }
 junit-api = { module = "org.junit.jupiter:junit-jupiter-api", version.ref = "junit" }
 logback = { module = "ch.qos.logback:logback-classic", version.ref = "logback" }
 microraft = { module = "io.microraft:microraft", version.ref = "microraft" }

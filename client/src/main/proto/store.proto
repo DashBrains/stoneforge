@@ -1,0 +1,87 @@
+// The calls that clients make to a server.
+// Never reuse or renumber a field, because old clients keep talking to new servers.
+syntax = "proto3";
+
+package com.dashbrains.stoneforge.client;
+
+option java_package = "com.dashbrains.stoneforge.client.proto";
+option java_multiple_files = true;
+
+service Store {
+  rpc Get(GetRequest) returns (GetResponse);
+  rpc Scan(ScanRequest) returns (ScanResponse);
+  rpc Write(WriteRequest) returns (WriteResponse);
+}
+
+// The store's own answer that a call failed. A gRPC error instead leaves open whether the call
+// reached the store.
+message Failure {
+  oneof reason {
+    NotLeader not_leader = 1;
+    Unavailable unavailable = 2;
+    OutcomeUnknown outcome_unknown = 3;
+  }
+}
+
+// The call had no effect. Another node leads.
+message NotLeader {
+  optional string leader_id = 1;
+}
+
+// The call had no effect.
+message Unavailable {}
+
+// The write may or may not take effect.
+message OutcomeUnknown {}
+
+message GetRequest {
+  bytes key = 1;
+}
+
+message GetResponse {
+  // Absent if the key does not exist.
+  optional bytes value = 1;
+  optional Failure failure = 2;
+}
+
+message ScanRequest {
+  bytes start = 1;
+  // Absent means up to the last key.
+  optional bytes end = 2;
+  uint32 limit = 3;
+}
+
+message ScanResponse {
+  repeated KeyValue entries = 1;
+  // Absent if no more entries follow.
+  optional bytes next_key = 2;
+  optional Failure failure = 3;
+}
+
+message KeyValue {
+  bytes key = 1;
+  bytes value = 2;
+}
+
+message WriteRequest {
+  repeated Mutation mutations = 1;
+  repeated Condition conditions = 2;
+}
+
+message Mutation {
+  bytes key = 1;
+  // Absent means delete the key.
+  optional bytes value = 2;
+}
+
+message Condition {
+  bytes key = 1;
+  // Absent means the key must not exist.
+  optional bytes expected_value = 2;
+}
+
+message WriteResponse {
+  // Present if a condition on this key did not hold, so nothing was written.
+  optional bytes failed_condition = 1;
+  optional Failure failure = 2;
+}

@@ -57,6 +57,16 @@ class StateTransferTest {
     }
 
     @Test
+    fun `ends a page before the limit when its values are large`() {
+        source.put(1, "a" to "x".repeat(600), "b" to "x".repeat(600), "c" to "3")
+
+        val page = source.scan(Scan(Bytes.EMPTY, end = null, limit = 10), maxBytes = 1_000)
+
+        assertEquals(listOf("a", "b").map(Bytes::ofUtf8), page.entries.map { it.key })
+        assertEquals(Bytes.ofUtf8("c"), page.nextKey)
+    }
+
+    @Test
     fun `replaces all data and its index`() {
         source.put(7, "" to "empty key", "b" to "", "c" to "3")
         target.put(2, "a" to "stale", "b" to "stale", "z" to "stale")

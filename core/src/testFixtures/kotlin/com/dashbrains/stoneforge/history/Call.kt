@@ -1,0 +1,27 @@
+package com.dashbrains.stoneforge.history
+
+import com.dashbrains.stoneforge.Bytes
+import com.dashbrains.stoneforge.KeyValueStore
+import com.dashbrains.stoneforge.Scan
+import com.dashbrains.stoneforge.Write
+import java.util.concurrent.CompletableFuture
+
+/** One client call. [end] is `null` when the client never learned the outcome. */
+class Call(val request: Request, val start: Long) {
+    var end: Long? = null
+    var response: Any? = null
+
+    override fun toString() = "[$start..${end ?: "?"}] $request -> ${if (end == null) "?" else response}"
+}
+
+sealed interface Request {
+    data class Get(val key: Bytes) : Request
+    data class ReadPage(val scan: Scan) : Request
+    data class Apply(val write: Write) : Request
+}
+
+fun KeyValueStore.execute(request: Request): CompletableFuture<out Any?> = when (request) {
+    is Request.Get -> get(request.key)
+    is Request.ReadPage -> scan(request.scan)
+    is Request.Apply -> write(request.write)
+}

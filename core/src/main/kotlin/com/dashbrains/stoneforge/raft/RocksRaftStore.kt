@@ -222,17 +222,6 @@ internal class RocksRaftStore(private val database: NodeDatabase) : RaftStore {
 
     private fun ByteArray.startsWith(prefix: ByteArray): Boolean =
         size >= prefix.size && prefix.indices.all { this[it] == prefix[it] }
-
-    private fun RaftGroupMembersView.toRecord(): MembersRecord = MembersRecord.newBuilder()
-        .addAllMembers(members.map { it.nodeId })
-        .addAllVotingMembers(votingMembers.map { it.nodeId })
-        .build()
-
-    private fun MembersRecord.toView(logIndex: Long): RaftGroupMembersView = models.createRaftGroupMembersViewBuilder()
-        .setLogIndex(logIndex)
-        .setMembers(membersList.map(::NodeId))
-        .setVotingMembers(votingMembersList.map(::NodeId))
-        .build()
 }
 
 /** MicroRaft stops the node when its store throws an [IOException]. */
