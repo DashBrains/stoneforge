@@ -2,12 +2,25 @@
   "schema": 2,
   "packs": {
     "core": "1.2.0",
+    "agent-workflow": "1.0.0",
     "git-hygiene": "1.0.0",
     "docs-writing": "1.0.0"
   },
   "disabled": {
     "core": [
-      "Copy and design work"
+      "Spacing within functions",
+      "Files and folders",
+      "Copy and design work",
+      "Prototypes and shipping",
+      "Toolchains and scaffolds"
+    ],
+    "agent-workflow": [
+      "Documents and references",
+      "Delegation and review",
+      "Handoff"
+    ],
+    "git-hygiene": [
+      "Branches and releases"
     ]
   }
 }
