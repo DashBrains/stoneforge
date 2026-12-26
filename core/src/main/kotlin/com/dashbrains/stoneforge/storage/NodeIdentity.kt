@@ -13,6 +13,9 @@ private val IDENTITY_KEY = "node_identity".encodeToByteArray()
 
 /** Whose data a database holds. It never changes after the first start. */
 internal data class NodeIdentity(val nodeId: String, val members: Set<String>, val splitKeys: List<Bytes>) {
+    init {
+        KeyRange.requireValid(splitKeys)
+    }
 
     /**
      * Stores this identity durably if [database] is new. Otherwise it fails unless the database

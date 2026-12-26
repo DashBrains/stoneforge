@@ -68,6 +68,9 @@ internal class DataReceiver(
             val file = current.file ?: ReceivedFile(directory.resolve(current.fileName)).also { current.file = it }
             current.appliedIndex = data.appliedIndex
             current.retries = 0
+            // The file goes into the store as it is, so a foreign key would replace data of another range.
+            if (data.part.entries.any { it.key !in state.range }) throw IOException("the data holds a key of another range")
+
             file.append(data.part.entries)
 
             if (data.part.nextKey == null) {

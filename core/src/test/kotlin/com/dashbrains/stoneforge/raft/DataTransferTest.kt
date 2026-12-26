@@ -154,6 +154,18 @@ class DataTransferTest {
     }
 
     @Test
+    fun `the receiver refuses data with a key of another range`() {
+        val ownRange = AppliedState(database, KeyRange(id = 1, Bytes.EMPTY, end = bytes("b")))
+        val receiver = DataReceiver(ownRange, database.receivedDirectory, Random(1), { term }, ::send, ::runAfterSeconds, passedOn::add)
+        receiver.onOffer(offer(snapshotIndex = 5))
+
+        receiver.onData("n1", data(lastRequest().transferId, 7, start = "", "b", next = null))
+
+        assertEquals(emptyList(), passedOn)
+        assertEquals(emptyList(), database.receivedDirectory.listDirectoryEntries())
+    }
+
+    @Test
     fun `the receiver starts over when it cannot store the data`() {
         receiver.onOffer(offer(snapshotIndex = 5))
         val id = lastRequest().transferId

@@ -78,10 +78,16 @@ class StoneforgeNode private constructor(
      */
     override fun close() = close(STOP_TIMEOUT_SECONDS)
 
-    @Synchronized
     internal fun close(timeoutSeconds: Long) {
-        if (isClosed) return
+        // Before taking the lock, because another thread can hold it while it waits for this callback to end.
         check(!executors.isCurrentThread) { "a callback cannot close the node it runs on, use another thread" }
+
+        closeOnce(timeoutSeconds)
+    }
+
+    @Synchronized
+    private fun closeOnce(timeoutSeconds: Long) {
+        if (isClosed) return
 
         server.shutdownNow().awaitTermination(timeoutSeconds, TimeUnit.SECONDS)
         release(replicas, executors, connections, database, timeoutSeconds)

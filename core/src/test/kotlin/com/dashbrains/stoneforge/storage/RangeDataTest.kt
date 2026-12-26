@@ -8,6 +8,7 @@ import com.dashbrains.stoneforge.ScanPage
 import com.dashbrains.stoneforge.Write
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -15,6 +16,7 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 
 /** Several ranges in one database. The keys lie at and around the ends of the ranges. */
 class RangeDataTest {
@@ -117,12 +119,16 @@ class RangeDataTest {
                 }
             }
             isReading.await(10, TimeUnit.SECONDS)
-            var isWaiting: Thread? = null
+            val replacingThread = CompletableFuture<Thread>()
             val replacement = threads.submit {
-                isWaiting = Thread.currentThread()
+                replacingThread.complete(Thread.currentThread())
                 states[1].replaceWith(file = null, index = 7)
             }
-            while (isWaiting?.state != Thread.State.WAITING) Thread.sleep(1)
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (replacingThread.get(10, TimeUnit.SECONDS).state != Thread.State.WAITING) {
+                assertTrue(System.nanoTime() < deadline, "the replacement never waited for the read")
+                Thread.sleep(1)
+            }
 
             val others = threads.submit<List<Any?>> { listOf(states[0].get(bytes("a")), keysOf(states[2])) }
             assertEquals(listOf(bytes("value"), ownKeys[2]), others.get(5, TimeUnit.SECONDS))

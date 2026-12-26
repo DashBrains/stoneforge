@@ -80,6 +80,27 @@ class SeveralRangesTest {
     }
 
     @Test
+    fun `a callback that tries to close the node does not hold up another close`() {
+        val node = StoneforgeNode.start(NodeOptions("n1", localAddresses(listOf("n1")), directory, splitKeys = splitKeys))
+        val refused = node.stopped.thenRun { node.close() }.handle { _, failure -> failure }
+
+        node.close()
+
+        assertIs<IllegalStateException>(refused.get(10, TimeUnit.SECONDS).cause)
+    }
+
+    @Test
+    fun `a list of split keys that turned invalid leaves the data directory unused`() {
+        val changing = splitKeys.toMutableList()
+        val options = NodeOptions("n1", localAddresses(listOf("n1")), directory, splitKeys = changing)
+        changing.reverse()
+
+        assertFailsWith<IllegalArgumentException> { StoneforgeNode.start(options) }
+
+        StoneforgeNode.start(options.copy(splitKeys = splitKeys)).close()
+    }
+
+    @Test
     fun `refuses to start with other split keys, unsorted ones and repeated ones`() {
         val options = NodeOptions("n1", localAddresses(listOf("n1")), directory, splitKeys = splitKeys)
         StoneforgeNode.start(options).close()
