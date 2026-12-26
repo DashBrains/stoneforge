@@ -122,4 +122,4 @@ Stoneforge first worked around this outside MicroRaft. It turned some refusals i
 
 A fork with its own releases was the alternative. It needs a place to publish them, and every build of Stoneforge would have to fetch them from there.
 
-The costs are about 17,000 more lines and a longer test run. New versions of MicroRaft have to be merged by hand. An application that uses Stoneforge as a library cannot use another version of MicroRaft in the same class path. Go back to the released library once a release contains the fix. `microraft/README.md` lists every change to the source.
+The costs are about 33,000 more lines, half of them tests, and a longer test run. New versions of MicroRaft have to be merged by hand. An application that uses Stoneforge as a library cannot use another version of MicroRaft in the same class path. Go back to the released library once a release contains the fix. `microraft/README.md` lists every change to the source.
