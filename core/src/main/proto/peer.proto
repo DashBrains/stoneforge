@@ -135,6 +135,8 @@ message DataMessage {
   // The range that holds the entries. The first part with another range than the one before starts
   // where that range starts.
   fixed64 range_id = 6;
+  // Names the database snapshot that the part comes from. All parts of a transfer need the same one.
+  fixed64 view_id = 7;
 }
 
 message DataEntry {

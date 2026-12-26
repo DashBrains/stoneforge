@@ -40,7 +40,7 @@ class DataTransferTest {
         NodeIdentity("n1", setOf("n1", "n2", "n3"), splitKeys = emptyList()).claim(database)
         AppliedState(database, KeyRange.ALL)
     }
-    private val sender by lazy { DataSender(state, maxPartBytes = 1, ::send, ::runAfterSeconds) }
+    private val sender by lazy { DataSender(state, maxPartBytes = 1, Random(2), ::send, ::runAfterSeconds) }
     private val receiver by lazy { DataReceiver(state, database.receivedDirectory, Random(1), { term }, ::send, ::runAfterSeconds, passedOn::add) }
 
     @AfterTest
@@ -148,12 +148,12 @@ class DataTransferTest {
     }
 
     @Test
-    fun `the receiver never mixes parts taken at different entries`() {
+    fun `the receiver never mixes parts of different views`() {
         receiver.onOffer(offer(snapshotIndex = 5))
         val id = lastRequest().transferId
         receiver.onData("n1", data(id, 7, start = "", "a", next = "b"))
 
-        receiver.onData("n1", data(id, 9, start = "b", "b", next = null))
+        receiver.onData("n1", data(id, 7, start = "b", "b", next = null, viewId = 2))
 
         assertEquals(emptyList(), passedOn)
         assertEquals(emptyList(), database.receivedDirectory.listDirectoryEntries())
@@ -195,6 +195,41 @@ class DataTransferTest {
         assertEquals(listOf(8L to bytes("b"), 7L to bytes("m")), received.following.map { it.id to it.start })
         assertEquals(listOf(1L, 1L), received.following.map { it.appliedIndex })
         assertEquals(received.fileNames.toSet(), behind.receivedDirectory.listDirectoryEntries().map { it.name }.toSet())
+    }
+
+    /** The network delivers the first request again after the sender has lost the transfer and applied a split. */
+    @Test
+    fun `the receiver never mixes data from before and after a split`() = NodeDatabase.open(directory.resolve("behind")).use { behind ->
+        val receiver = DataReceiver(AppliedState(behind, KeyRange.ALL), behind.receivedDirectory, Random(1), { term }, ::send, ::runAfterSeconds, passedOn::add)
+        put(1, "a", "z")
+        receiver.onOffer(offer(snapshotIndex = 1))
+        val firstRequest = lastRequest()
+        sender.onRequest("n2", firstRequest)
+        receiver.onData("n1", assertIs<ReplicaMessage.Data>(sent.last()))
+        val secondRequest = lastRequest()
+        assertEquals(bytes("z"), secondRequest.start)
+
+        sender.close()
+        state.split(2, bytes("m"), newRangeId = 7) { _, _ -> }
+        sender.onRequest("n2", firstRequest)
+        sender.onRequest("n2", secondRequest)
+        receiver.onData("n1", assertIs<ReplicaMessage.Data>(sent.last()))
+
+        assertEquals(emptyList(), passedOn)
+        assertEquals(emptyList(), behind.receivedDirectory.listDirectoryEntries())
+    }
+
+    @Test
+    fun `the receiver drops a transfer that it no longer needs`() {
+        receiver.onOffer(offer(snapshotIndex = 5))
+        val id = lastRequest().transferId
+        receiver.onData("n1", data(id, 7, start = "", "a", next = "b"))
+
+        put(5, "a")
+        receiver.onData("n1", data(id, 7, start = "b", "b", next = null))
+
+        assertEquals(emptyList(), passedOn)
+        assertEquals(emptyList(), database.receivedDirectory.listDirectoryEntries())
     }
 
     /** The other node has applied a split that this one has not reached. */
@@ -308,8 +343,8 @@ class DataTransferTest {
         state.apply(index, Write(keys.map { Mutation.Put(bytes(it), bytes("value")) }))
     }
 
-    private fun data(id: Long, index: Long, start: String, key: String, next: String?, rangeId: Long = 1) =
-        ReplicaMessage.Data(id, bytes(start), StatePart(rangeId, index, listOf(Entry(bytes(key), bytes("value"))), next?.let(::bytes)))
+    private fun data(id: Long, index: Long, start: String, key: String, next: String?, rangeId: Long = 1, viewId: Long = 1) =
+        ReplicaMessage.Data(id, viewId, bytes(start), StatePart(rangeId, index, listOf(Entry(bytes(key), bytes("value"))), next?.let(::bytes)))
 
     private fun request(id: Long, start: Bytes) = ReplicaMessage.DataRequest(id, start, end = null)
 

@@ -102,6 +102,7 @@ internal object PeerMessageCodec {
     private fun encode(data: ReplicaMessage.Data): DataMessage {
         val encoded = DataMessage.newBuilder()
             .setTransferId(data.transferId)
+            .setViewId(data.viewId)
             .setRangeId(data.part.rangeId)
             .setAppliedIndex(data.part.appliedIndex)
             .setStart(data.start.toByteString())
@@ -118,6 +119,6 @@ internal object PeerMessageCodec {
         val entries = data.entriesList.map { Entry(it.key.toBytes(), it.value.toBytes()) }
         val nextKey = if (data.hasNextKey()) data.nextKey.toBytes() else null
 
-        return ReplicaMessage.Data(data.transferId, data.start.toBytes(), StatePart(data.rangeId, data.appliedIndex, entries, nextKey))
+        return ReplicaMessage.Data(data.transferId, data.viewId, data.start.toBytes(), StatePart(data.rangeId, data.appliedIndex, entries, nextKey))
     }
 }

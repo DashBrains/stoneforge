@@ -66,7 +66,7 @@ internal class Replica private constructor(
 
     private val router = CallRouter(config.nodeId, LocalRaft(node), OwnData(state, ::isServing), runtime.executor, runtime.random, runtime.transport::send)
 
-    private val dataSender = DataSender(state, config.maxDataPartBytes, ::send, ::runAfterSeconds)
+    private val dataSender = DataSender(state, config.maxDataPartBytes, runtime.random, ::send, ::runAfterSeconds)
 
     private val dataReceiver = DataReceiver(
         state = state,

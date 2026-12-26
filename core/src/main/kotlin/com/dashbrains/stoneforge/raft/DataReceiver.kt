@@ -63,9 +63,11 @@ internal class DataReceiver(
     fun onData(sender: String, data: ReplicaMessage.Data) {
         val current = transfer?.takeIf { it.source == sender && it.id == data.transferId && it.nextKey == data.start } ?: return
 
-        // A sender that restarted can answer a late copy of the first request with newer data.
-        val newest = current.pieces.lastOrNull()
-        if (newest != null && newest.rangeId == data.part.rangeId && newest.appliedIndex != data.part.appliedIndex) return abandon(current)
+        val isFromOtherView = current.viewId.let { it != null && it != data.viewId }
+        val hasCaughtUp = current.offer.snapshotIndex <= state.appliedIndex
+        if (isFromOtherView || hasCaughtUp) return abandon(current)
+
+        current.viewId = data.viewId
 
         try {
             requireInside(current, data)
@@ -200,6 +202,9 @@ internal class DataReceiver(
     /** The [range] is what this node had when the transfer began. */
     private class Transfer(val id: Long, val range: KeyRange, val source: String, var offer: InstallSnapshotRequest) {
         var nextKey = Bytes.EMPTY
+
+        /** Which view of its data the source sends. Parts of two views do not fit together. Unknown until the first part arrives. */
+        var viewId: Long? = null
         var retries = 0
 
         /** The data of the range itself, and then of the ranges that the source has cut off it. */

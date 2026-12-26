@@ -47,7 +47,7 @@ Each range elects its own leader, so different nodes can lead different ranges. 
 | `write` | Needs all its keys in one range, also those of its conditions. It otherwise fails with `CrossesRanges` and has no effect. |
 | `split` | Goes to the range that holds the key. If a range starts there already, it succeeds at once. |
 
-`CrossesRanges` names a split key that separates the keys, so a caller can cut the write there and send two. Another split key can still separate the keys of one half.
+`CrossesRanges` names a split key that separates the keys, so a caller can cut the write there and send two. Another split key can still separate the keys of one half. A write whose condition and mutation are on different sides cannot be cut without losing the condition.
 
 ### Splitting a range
 
@@ -156,6 +156,8 @@ If the leader stops answering, the node deletes the file and starts over with th
 
 The leader may have split the range since the node went offline. Its own data then ends before the end that the node knows. In its first request, the node therefore names the end of its range. The leader sends its own range and all the ranges after it up to that end. All of it comes from one RocksDB snapshot. Each range comes with its ID and its own applied index, and the node writes one file for each.
 
+The leader names the snapshot with a random number in every part. If it restarts during the transfer, a repeated first request can make it send parts of a newer snapshot. The node sees the other number and starts over.
+
 The node installs all files in one step. The batch that moves the applied index of the old range also holds its new end, the records of the new ranges and what their Raft groups start with. The node thus never gives up keys without holding their new data. If it crashes before that batch is on the disk, it still has the old end and repeats the step.
 
 A new range on this node starts from the same marker as after a normal split, but its data can hold later entries. That is safe. The data holds only committed entries, and the node has told nobody that it holds later ones in its log. Its replay skips what the data already has.
@@ -197,7 +199,7 @@ Servers and clients must run the same version.
 ## Failures
 
 - Another node takes over a range three to six seconds after its leader disappears. Calls for that range on the other nodes wait for it. A write already sent to the old leader fails with `OutcomeUnknown` after eight seconds.
-- Before a real election, a node asks the others whether it could win. MicroRaft calls this a pre-vote. If another node refuses because it is in a later term, the node starts the election anyway, loses it and takes over that term. MicroRaft alone ignores the later term. A node with the longer log and one in the later term would then refuse each other until a third node comes back.
+- Before a real election, a node asks the others whether it could win. MicroRaft calls this a pre-vote. If another node refuses because it is in a later term, the node starts the election anyway, loses it and takes over that term. MicroRaft alone ignores the later term. A node with the longer log and one in the later term would then refuse each other until a third node comes back. The price is that a node which returns over a bad connection can force an extra election, and again as long as the connection stays bad.
 - If a node's storage fails, its server process exits with code 1. A supervisor can start it again.
 - A node that loses power keeps everything it synced. It asks the others for the rest.
 - With one of three nodes down, the other two continue. With two down, writes and strong reads fail. The last node still answers `BEST_EFFORT` and `EVENTUAL` reads.

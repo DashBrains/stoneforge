@@ -3,6 +3,7 @@ package com.dashbrains.stoneforge.raft
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.storage.AppliedState
 import com.dashbrains.stoneforge.storage.StateView
+import java.util.Random
 
 private const val IDLE_CHECK_SECONDS = 10L
 
@@ -10,6 +11,7 @@ private const val IDLE_CHECK_SECONDS = 10L
 internal class DataSender(
     private val state: AppliedState,
     private val maxPartBytes: Int,
+    private val random: Random,
     private val send: (target: String, message: ReplicaMessage) -> Unit,
     private val runAfterSeconds: (seconds: Long, task: () -> Unit) -> Unit,
 ) : AutoCloseable {
@@ -26,7 +28,7 @@ internal class DataSender(
         transfer.isIdle = false
 
         val part = transfer.view.read(request.start, maxPartBytes)
-        send(requester, ReplicaMessage.Data(transfer.id, request.start, part))
+        send(requester, ReplicaMessage.Data(transfer.id, transfer.viewId, request.start, part))
     }
 
     override fun close() {
@@ -38,7 +40,7 @@ internal class DataSender(
     private fun start(requester: String, request: ReplicaMessage.DataRequest): Transfer? {
         transfers.remove(requester)?.view?.close()
 
-        val transfer = Transfer(request.transferId, state.openView(request.end) ?: return null)
+        val transfer = Transfer(request.transferId, state.openView(request.end) ?: return null, viewId = random.nextLong())
         transfers[requester] = transfer
         closeWhenIdle(requester, transfer)
 
@@ -58,7 +60,7 @@ internal class DataSender(
         }
     }
 
-    private class Transfer(val id: Long, val view: StateView) {
+    private class Transfer(val id: Long, val view: StateView, val viewId: Long) {
         var isIdle = false
     }
 }

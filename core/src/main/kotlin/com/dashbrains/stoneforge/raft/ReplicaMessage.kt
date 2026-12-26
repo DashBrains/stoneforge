@@ -14,8 +14,11 @@ internal sealed interface ReplicaMessage {
      */
     data class DataRequest(val transferId: Long, val start: Bytes, val end: Bytes?) : ReplicaMessage
 
-    /** All parts of one transfer show the data as it was at one moment. */
-    data class Data(val transferId: Long, val start: Bytes, val part: StatePart) : ReplicaMessage
+    /**
+     * All parts with the same [viewId] show the data as it was at one moment. A sender that restarted
+     * can answer a repeated request for the same transfer with newer data. The [viewId] is then another one.
+     */
+    data class Data(val transferId: Long, val viewId: Long, val start: Bytes, val part: StatePart) : ReplicaMessage
 
     /** The sender does not have the data of this transfer, so the receiver has to start over. */
     data class DataExpired(val transferId: Long) : ReplicaMessage

@@ -106,8 +106,8 @@ class PeerMessageCodecTest {
         val messages = listOf(
             ReplicaMessage.DataRequest(-1, key, end = key),
             ReplicaMessage.DataRequest(-1, Bytes.EMPTY, end = null),
-            ReplicaMessage.Data(-1, key, StatePart(-1, 5, entries, nextKey = key)),
-            ReplicaMessage.Data(1, Bytes.EMPTY, StatePart(1, 5, emptyList(), nextKey = null)),
+            ReplicaMessage.Data(-1, viewId = -2, key, StatePart(-1, 5, entries, nextKey = key)),
+            ReplicaMessage.Data(1, viewId = 2, Bytes.EMPTY, StatePart(1, 5, emptyList(), nextKey = null)),
             ReplicaMessage.DataExpired(Long.MIN_VALUE),
         )
 
@@ -138,7 +138,7 @@ class PeerMessageCodecTest {
         val almostFull = List(1024) { Entry(key, Bytes.of(ByteArray(1024 - 40))) }
         val part = StatePart(-1, Long.MAX_VALUE, almostFull + Entry(largest, Bytes.EMPTY), nextKey = largest)
 
-        val encoded = PeerMessageCodec.encode(1, ReplicaMessage.Data(-1, largest, part)).build()
+        val encoded = PeerMessageCodec.encode(1, ReplicaMessage.Data(-1, viewId = -1, largest, part)).build()
 
         assertTrue(encoded.serializedSize < MAX_MESSAGE_BYTES, "${encoded.serializedSize} bytes")
     }

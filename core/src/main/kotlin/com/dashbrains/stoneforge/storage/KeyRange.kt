@@ -10,7 +10,7 @@ import java.security.MessageDigest
  * The keys from [start], inclusive, to [end], exclusive. A `null` [end] means up to the last key.
  * Each range has its own Raft group and its own copy of everything that Raft stores.
  *
- * A split moves the end of a range forward. Its ID and its start never change.
+ * A split moves the end of a range to an earlier key. Its ID and its start never change.
  */
 internal data class KeyRange(val id: Long, val start: Bytes, val end: Bytes?) {
 

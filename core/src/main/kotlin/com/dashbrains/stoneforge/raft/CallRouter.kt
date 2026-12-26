@@ -174,7 +174,8 @@ internal class CallRouter(
         }
 
         fun onAnswer(answer: ChangeResult) {
-            requestId = null
+            // This node can have become the leader and replicated the change itself, with the ID of a request that was never sent.
+            closeRequest()
             isInDoubt = false
 
             when (answer) {
@@ -187,7 +188,7 @@ internal class CallRouter(
         }
 
         fun onRefusal(hadNoEffect: Boolean) {
-            requestId = null
+            closeRequest()
             onFailure(if (hadNoEffect) StoreException.Unavailable() else StoreException.OutcomeUnknown())
         }
 
@@ -195,7 +196,7 @@ internal class CallRouter(
 
         override fun forget() {
             super.forget()
-            requestId?.let(sentChanges::remove)
+            closeRequest()
         }
 
         /** Until this node has applied the split, it would only find the same range again. */
@@ -223,6 +224,11 @@ internal class CallRouter(
         private fun openRequest(): Long = requestId ?: random.nextLong().also {
             requestId = it
             sentChanges[it] = this
+        }
+
+        private fun closeRequest() {
+            requestId?.let(sentChanges::remove)
+            requestId = null
         }
 
         private fun onFailure(failure: StoreException) {
