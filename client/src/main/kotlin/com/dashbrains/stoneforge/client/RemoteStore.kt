@@ -45,7 +45,7 @@ class RemoteStore(
         require(servers.isNotEmpty()) { "a store needs at least one server" }
     }
 
-    private val connections = servers.mapValues { (_, address) -> ServerConnection(address) }
+    internal val connections = servers.mapValues { (_, address) -> ServerConnection(address) }
     private val nodeIds = servers.keys.toList()
     private val timer = Executors.newSingleThreadScheduledExecutor { task ->
         Thread(task, "stoneforge-client").apply { isDaemon = true }

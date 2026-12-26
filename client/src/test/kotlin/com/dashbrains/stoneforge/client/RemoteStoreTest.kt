@@ -33,13 +33,13 @@ class RemoteStoreTest {
     private val key = Bytes.ofUtf8("key")
     private val value = Bytes.ofUtf8("value")
     private val addresses = localAddresses(listOf("n1", "n2", "n3"))
-    private val servers = mutableListOf<Server>()
+    private val servers = mutableMapOf<String, Server>()
     private val store = RemoteStore(addresses, timeout = Duration.ofSeconds(3))
 
     @AfterTest
     fun close() {
         store.close()
-        servers.forEach { it.shutdownNow().awaitTermination(5, TimeUnit.SECONDS) }
+        servers.values.forEach { it.shutdownNow().awaitTermination(5, TimeUnit.SECONDS) }
     }
 
     @Test
@@ -47,6 +47,7 @@ class RemoteStoreTest {
         val failing = start("n1", ScriptedStore(StoreException.Unavailable()))
         val working = start("n2", ScriptedStore())
         val unused = start("n3", ScriptedStore())
+        store.awaitConnections()
 
         assertEquals(WriteResult.Applied, store.put(key, value).await())
         val failures = failing.calls.get()
@@ -89,6 +90,7 @@ class RemoteStoreTest {
     @Test
     fun `passes on a write outcome that the server does not know and asks another server next`() {
         val nodes = listOf("n1", "n2", "n3").map { start(it, ScriptedStore(StoreException.OutcomeUnknown())) }
+        store.awaitConnections()
 
         assertIs<StoreException.OutcomeUnknown>(failureOf(store.put(key, value)))
         assertEquals(1, nodes.sumOf { it.calls.get() })
@@ -110,7 +112,10 @@ class RemoteStoreTest {
     fun `a short timeout still leaves a server time to answer from its own data`() {
         start("n1", ScriptedStore(delayMillis = 1_200))
 
-        RemoteStore(addresses, timeout = Duration.ofSeconds(2)).use { assertEquals(value, it.get(key, Consistency.BEST_EFFORT).await()) }
+        RemoteStore(addresses, timeout = Duration.ofSeconds(2)).use {
+            it.awaitConnections()
+            assertEquals(value, it.get(key, Consistency.BEST_EFFORT).await())
+        }
     }
 
     @Test
@@ -124,6 +129,7 @@ class RemoteStoreTest {
     fun `asks another server when one does not answer`() {
         val frozen = start("n1", ScriptedStore(answers = false))
         listOf("n2", "n3").forEach { start(it, ScriptedStore()) }
+        store.awaitConnections()
 
         assertEquals(value, store.get(key).await())
         assertEquals(1, frozen.calls.get())
@@ -132,6 +138,7 @@ class RemoteStoreTest {
     @Test
     fun `asks another server first after a write got no answer`() {
         val nodes = listOf("n1", "n2", "n3").map { start(it, ScriptedStore(answers = false)) }
+        store.awaitConnections()
 
         repeat(3) { assertIs<StoreException.OutcomeUnknown>(failureOf(store.put(key, value))) }
 
@@ -203,9 +210,19 @@ class RemoteStoreTest {
     }
 
     private fun start(id: String, service: ScriptedStore): ScriptedStore {
-        servers += NettyServerBuilder.forAddress(addresses.getValue(id)).addService(service).build().start()
+        servers[id] = NettyServerBuilder.forAddress(addresses.getValue(id)).addService(service).build().start()
 
         return service
+    }
+
+    /** A store passes over a server while it still connects to it, so the order of servers is certain only after this. */
+    private fun RemoteStore.awaitConnections() {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+
+        while (servers.keys.any { connections.getValue(it).openStub() == null }) {
+            check(System.nanoTime() < deadline) { "the store did not connect to every server" }
+            Thread.sleep(10)
+        }
     }
 
     private fun <T> CompletableFuture<T>.await(): T = get(10, TimeUnit.SECONDS)
