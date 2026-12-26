@@ -22,7 +22,7 @@ class AppliedStateTest {
     lateinit var directory: Path
 
     private val database by lazy { NodeDatabase.open(directory) }
-    private val state by lazy { AppliedState(database) }
+    private val state by lazy { AppliedState(database, KeyRange.ALL) }
     private var nextIndex = 1L
 
     @AfterTest

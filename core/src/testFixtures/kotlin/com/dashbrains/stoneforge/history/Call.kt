@@ -4,6 +4,7 @@ import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Consistency
 import com.dashbrains.stoneforge.KeyValueStore
 import com.dashbrains.stoneforge.Scan
+import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.Write
 import java.util.concurrent.CompletableFuture
 
@@ -24,9 +25,22 @@ sealed interface Request {
     data class Apply(val write: Write) : Request
 }
 
+/** The answer to a write with keys in more than one range. It had no effect. */
+data class CrossedRanges(val splitKey: Bytes)
+
 /** Only reads use [consistency]. */
 fun KeyValueStore.execute(request: Request, consistency: Consistency = Consistency.STRONG): CompletableFuture<out Any?> = when (request) {
     is Request.Get -> get(request.key, consistency)
     is Request.ReadPage -> scan(request.scan, consistency)
-    is Request.Apply -> write(request.write)
+    is Request.Apply -> {
+        val answer = CompletableFuture<Any?>()
+        write(request.write).whenComplete { result, failure ->
+            when (failure) {
+                null -> answer.complete(result)
+                is StoreException.CrossesRanges -> answer.complete(CrossedRanges(failure.splitKey))
+                else -> answer.completeExceptionally(failure)
+            }
+        }
+        answer
+    }
 }

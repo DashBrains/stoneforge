@@ -16,12 +16,11 @@ import java.util.TreeMap
  *
  * It is the Wing and Gong search with Lowe's memoization, also used by Knossos and Porcupine.
  * Those tools would add a Clojure or Go toolchain, and this one covers the whole store,
- * including batches and scans, in one model.
+ * including batches, scans and ranges, in one model.
  */
-object LinearizabilityChecker {
+class LinearizabilityChecker(splitKeys: List<Bytes> = emptyList()) {
 
-    /** Far above what a passing history needs, so reaching it points to a problem worth reading. */
-    private const val MAX_STEPS = 500_000
+    private val ranges = RangeModel(splitKeys)
 
     fun isLinearizable(history: List<Call>): Boolean {
         val calls = withoutUnseenValues(history.sortedBy { it.start })
@@ -160,14 +159,12 @@ object LinearizabilityChecker {
         is Request.Apply -> apply(state, request.write)
     }
 
-    private fun readPage(state: Map<Bytes, Bytes>, scan: Scan): ScanPage {
-        val matching = TreeMap(state).filterKeys { it >= scan.start && (scan.end == null || it < scan.end) }
-            .map { (key, value) -> Entry(key, value) }
+    private fun readPage(state: Map<Bytes, Bytes>, scan: Scan): ScanPage =
+        ranges.page(TreeMap(state).map { (key, value) -> Entry(key, value) }, scan)
 
-        return ScanPage(matching.take(scan.limit), matching.getOrNull(scan.limit)?.key)
-    }
+    private fun apply(state: Map<Bytes, Bytes>, write: Write): Pair<Map<Bytes, Bytes>, Any> {
+        ranges.refusal(write)?.let { return state to it }
 
-    private fun apply(state: Map<Bytes, Bytes>, write: Write): Pair<Map<Bytes, Bytes>, WriteResult> {
         val failed = write.conditions.firstOrNull { state[it.key] != it.expectedValue }
         if (failed != null) return state to WriteResult.ConditionFailed(failed.key)
 
@@ -180,5 +177,10 @@ object LinearizabilityChecker {
         }
 
         return changed to WriteResult.Applied
+    }
+
+    private companion object {
+        /** Far above what a passing history needs, so reaching it points to a problem worth reading. */
+        const val MAX_STEPS = 500_000
     }
 }

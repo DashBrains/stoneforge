@@ -8,6 +8,7 @@ import com.dashbrains.stoneforge.ScanPage
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.storage.AppliedState
+import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.ReceivedFile
 import io.microraft.RaftConfig
@@ -37,12 +38,13 @@ import java.util.concurrent.TimeUnit
 
 private val logger = LoggerFactory.getLogger(Replica::class.java)
 
-/** MicroRaft names each Raft group. There is one until ranges can split. */
-internal const val GROUP_ID = "stoneforge"
+/** The name that MicroRaft gives the Raft group of a range, also in its logs. */
+internal fun raftGroupId(rangeId: Int): String = "range-$rangeId"
 
 internal data class ReplicaConfig(
     val nodeId: String,
     val members: Set<String>,
+    val range: KeyRange,
     val raft: RaftConfig = RaftConfig.newBuilder().setTransferSnapshotsFromFollowersEnabled(false).build(),
     /** A message to a node that is too far behind ends with the entry that brings its data to this size. */
     val maxDataPartBytes: Int = 1024 * 1024,
@@ -71,13 +73,16 @@ internal class ReplicaRuntime(
     val openTelemetry: OpenTelemetry = OpenTelemetry.noop(),
 )
 
-/** One node's copy of the store, kept in step with the other members through Raft. */
+/**
+ * One node's copy of one range, kept in step with the other members through Raft. All keys of a call
+ * must lie in the range, and the caller must not change the lists in it later.
+ */
 internal class Replica private constructor(
     private val config: ReplicaConfig,
     private val state: AppliedState,
     database: NodeDatabase,
     store: RocksRaftStore,
-    restored: RestoredRaftState?,
+    restored: RestoredRaftState,
     private val runtime: ReplicaRuntime,
 ) : KeyValueStore {
 
@@ -87,7 +92,7 @@ internal class Replica private constructor(
     private val tracer = runtime.openTelemetry.getTracer("com.dashbrains.stoneforge")
 
     private val node: RaftNode = RaftNode.newBuilder()
-        .setGroupId(GROUP_ID)
+        .setGroupId(raftGroupId(config.range.id))
         .setConfig(config.raft)
         .setExecutor(runtime.executor)
         .setTransport(RaftTransport(runtime.transport, config.maxLogBatchBytes, onStopped = ::onStopped))
@@ -96,14 +101,7 @@ internal class Replica private constructor(
         .setStore(store)
         .setRaftNodeReportListener(::logLeadership)
         .setStateMachine(ReplicatedStateMachine(state, database.receivedDirectory, ::stopAfterFailedApply))
-        .apply {
-            if (restored != null) {
-                setRestoredState(restored)
-            } else {
-                setLocalEndpoint(NodeId(config.nodeId))
-                setInitialGroupMembers(config.members.map(::NodeId))
-            }
-        }
+        .setRestoredState(restored)
         .build()
 
     private val router = CallRouter(config.nodeId, LocalRaft(node), OwnData(state, ::isServing), runtime.executor, runtime.random, runtime.transport::send)
@@ -152,7 +150,7 @@ internal class Replica private constructor(
                 dataSender.close()
                 dataReceiver.close()
             } catch (failure: Exception) {
-                logger.error("node {} could not clean up its data transfers", config.nodeId, failure)
+                logger.error("node {} could not clean up the data transfers of range {}", config.nodeId, config.range.id, failure)
             }
             released.complete(Unit)
         }
@@ -167,6 +165,9 @@ internal class Replica private constructor(
         is ReplicaMessage.DataExpired -> runWhileActive { dataReceiver.onExpired(sender, message) }
         is ReplicaMessage.Call -> runWhileActive { router.receive(sender, message) }
     }
+
+    /** Runs [task] after everything that the replica had to do before, such as handling the messages it received. */
+    fun afterEarlierTasks(task: () -> Unit) = runtime.executor.execute(task)
 
     private fun receive(message: RaftMessage) {
         if (message is InstallSnapshotRequest && message.snapshotChunk != null) {
@@ -188,29 +189,20 @@ internal class Replica private constructor(
         try {
             task()
         } catch (failure: Exception) {
-            logger.error("node {} could not handle a message", config.nodeId, failure)
+            logger.error("node {} could not handle a message for range {}", config.nodeId, config.range.id, failure)
         }
     }
 
     override fun get(key: Bytes, consistency: Consistency): CompletableFuture<Bytes?> =
         traced("get", consistency) { router.read(consistency) { it.get(key) } }
 
-    override fun getMany(keys: List<Bytes>, consistency: Consistency): CompletableFuture<List<Bytes?>> {
-        require(keys.isNotEmpty()) { "a read needs at least one key" }
-        val owned = keys.toList()
-
-        return traced("getMany", consistency) { router.read(consistency) { it.getMany(owned) } }
-    }
+    override fun getMany(keys: List<Bytes>, consistency: Consistency): CompletableFuture<List<Bytes?>> =
+        traced("getMany", consistency) { router.read(consistency) { it.getMany(keys) } }
 
     override fun scan(scan: Scan, consistency: Consistency): CompletableFuture<ScanPage> =
         traced("scan", consistency) { router.read(consistency) { it.scan(scan) } }
 
-    override fun write(write: Write): CompletableFuture<WriteResult> {
-        // The log keeps this write after the call returns, so it must not share the caller's lists.
-        val owned = Write(write.mutations.toList(), write.conditions.toList())
-
-        return traced("write", consistency = null) { router.write(owned) }
-    }
+    override fun write(write: Write): CompletableFuture<WriteResult> = traced("write", consistency = null) { router.write(write) }
 
     /** The data transfer asks again for whatever gets no answer. */
     private fun send(target: String, message: ReplicaMessage) {
@@ -225,11 +217,11 @@ internal class Replica private constructor(
     private fun logLeadership(report: RaftNodeReport) {
         if (report.reason != RaftNodeReportReason.ROLE_CHANGE || report.role != RaftRole.LEADER) return
 
-        logger.info("node {} leads in term {}", config.nodeId, report.term.term)
+        logger.info("node {} leads range {} in term {}", config.nodeId, config.range.id, report.term.term)
     }
 
     private fun stopAfterFailedApply(cause: Throwable) {
-        logger.error("node {} is stopping because it could not apply a committed entry", config.nodeId, cause)
+        logger.error("node {} is stopping because it could not apply a committed entry of range {}", config.nodeId, config.range.id, cause)
         isStopping = true
         node.terminate()
     }
@@ -239,7 +231,10 @@ internal class Replica private constructor(
      * because a dependent stage would hand callers a [CompletionException] around the failure.
      */
     private fun <T> traced(name: String, consistency: Consistency?, call: () -> CompletableFuture<T>): CompletableFuture<T> {
-        val span = tracer.spanBuilder("stoneforge.$name").setAttribute("stoneforge.node", config.nodeId).startSpan()
+        val span = tracer.spanBuilder("stoneforge.$name")
+            .setAttribute("stoneforge.node", config.nodeId)
+            .setAttribute("stoneforge.range", config.range.id.toLong())
+            .startSpan()
         consistency?.let { span.setAttribute("stoneforge.consistency", it.name.lowercase()) }
         val result = CompletableFuture<T>()
 
@@ -255,15 +250,14 @@ internal class Replica private constructor(
     companion object {
         /** Creates the replica from what [database] holds. Call [start] to join the cluster. */
         fun open(config: ReplicaConfig, database: NodeDatabase, runtime: ReplicaRuntime): Replica {
-            val store = RocksRaftStore(database)
+            val store = RocksRaftStore(database, config.range, config.nodeId, config.members)
             val restored = store.restore()
-            restored?.requireMatches(config)
+            val state = AppliedState(database, config.range)
 
-            val state = AppliedState(database)
-            ReceivedFile.deleteOthers(database.receivedDirectory, keep = restored?.dataToInstall(state)?.fileName)
+            ReceivedFile.deleteOthers(database.receivedDirectory, config.range, keep = restored.dataToInstall(state)?.fileName)
             logger.info(
-                "opening replica {}, members={}, snapshotIndex={}, logEntries={}, appliedIndex={}",
-                config.nodeId, config.members, restored?.snapshotEntry?.index ?: 0, restored?.logEntries?.size ?: 0, state.appliedIndex,
+                "opening range {} on {}, members={}, snapshotIndex={}, logEntries={}, appliedIndex={}",
+                config.range.id, config.nodeId, config.members, restored.snapshotEntry?.index ?: 0, restored.logEntries.size, state.appliedIndex,
             )
 
             return Replica(config, state, database, store, restored, runtime)
@@ -293,15 +287,6 @@ private fun RestoredRaftState.dataToInstall(state: AppliedState): SnapshotConten
     val chunk = (snapshot.operation as List<*>).single() as SnapshotChunk
 
     return chunk.operation as? SnapshotContent.ReceivedData
-}
-
-/** Starting under another identity or member list could give one term two leaders. */
-private fun RestoredRaftState.requireMatches(config: ReplicaConfig) {
-    val storedId = localEndpointPersistentState.localEndpoint.nodeId
-    check(storedId == config.nodeId) { "this data belongs to node $storedId, not ${config.nodeId}" }
-
-    val storedMembers = initialGroupMembers.members.map { it.nodeId }.toSet()
-    check(storedMembers == config.members) { "this data belongs to a cluster of $storedMembers, not ${config.members}" }
 }
 
 private fun Span.finish(failure: Throwable?) {

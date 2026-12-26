@@ -4,6 +4,7 @@ import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.simulation.EventLoop
+import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import io.microraft.RaftConfig
 import io.microraft.executor.RaftNodeExecutor
@@ -58,7 +59,7 @@ internal abstract class FollowerTest {
         val raft = RaftConfig.newBuilder().setLeaderHeartbeatPeriodSecs(1).setLeaderHeartbeatTimeoutSecs(3)
             .setTransferSnapshotsFromFollowersEnabled(false).build()
 
-        Replica.open(ReplicaConfig("n1", setOf("n1", "n2", "n3"), raft), database, ReplicaRuntime(executor, transport, loop.clock, Random(1)))
+        Replica.open(ReplicaConfig("n1", setOf("n1", "n2", "n3"), KeyRange.ALL, raft), database, ReplicaRuntime(executor, transport, loop.clock, Random(1)))
     }
 
     @BeforeTest
@@ -88,7 +89,7 @@ internal abstract class FollowerTest {
             val operation = LogOperation.ApplyWrite(Write(listOf(Mutation.Put(key, value))))
             models.createLogEntryBuilder().setIndex(index).setTerm(1).setOperation(operation).build()
         }
-        val message = models.createAppendEntriesRequestBuilder().setGroupId(GROUP_ID).setSender(NodeId(leader)).setTerm(term)
+        val message = models.createAppendEntriesRequestBuilder().setGroupId(raftGroupId(1)).setSender(NodeId(leader)).setTerm(term)
             .setPreviousLogTerm(if (commitIndex > 0) 1 else 0).setPreviousLogIndex(commitIndex).setCommitIndex(commitIndex).setLogEntries(entries)
             .setQuerySequenceNumber(0).setFlowControlSequenceNumber(0).build()
 

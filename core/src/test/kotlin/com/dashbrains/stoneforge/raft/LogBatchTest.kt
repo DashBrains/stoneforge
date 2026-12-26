@@ -45,7 +45,7 @@ class LogBatchTest {
             models.createLogEntryBuilder().setIndex(position + 1L).setTerm(1).setOperation(LogOperation.ApplyWrite(writeOf(size))).build()
         }
 
-        return models.createAppendEntriesRequestBuilder().setGroupId(GROUP_ID).setSender(NodeId("n1")).setTerm(1)
+        return models.createAppendEntriesRequestBuilder().setGroupId(raftGroupId(1)).setSender(NodeId("n1")).setTerm(1)
             .setPreviousLogTerm(0).setPreviousLogIndex(0).setCommitIndex(0).setLogEntries(entries)
             .setQuerySequenceNumber(0).setFlowControlSequenceNumber(0).build()
     }

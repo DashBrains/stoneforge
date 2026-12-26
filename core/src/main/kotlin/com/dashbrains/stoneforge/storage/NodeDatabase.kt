@@ -12,6 +12,7 @@ import org.rocksdb.WriteBatch
 import org.rocksdb.WriteOptions
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
@@ -20,9 +21,9 @@ import kotlin.concurrent.write
  * One node's RocksDB database. RocksDB locks the directory, so a second open fails, whether it
  * comes from this process or another one.
  *
- * User data, the Raft log and node metadata share one write-ahead log. RocksDB buffers that log
- * in memory until [sync], and recovery keeps a prefix of it, so a crash can lose the newest
- * unsynced writes but never reorder them.
+ * All ranges share the database. User data, the Raft logs and the metadata have one write-ahead log.
+ * RocksDB buffers that log in memory until [sync], and recovery keeps a prefix of it, so a crash can
+ * lose the newest unsynced writes but never reorder them.
  */
 class NodeDatabase private constructor(
     internal val rocks: RocksDB,
@@ -36,32 +37,33 @@ class NodeDatabase private constructor(
 ) : AutoCloseable {
 
     private val writeOptions = WriteOptions()
-    private val openSnapshots = mutableSetOf<Snapshot>()
+    private val openSnapshots: MutableSet<Snapshot> = ConcurrentHashMap.newKeySet()
+    private val sharedSync = SharedSync { rocks.flushWal(true) }
 
-    /** Many reads run at once. A replacement of all data and [close] each run alone. */
+    /** Everything that uses the database holds this together, and only [close] holds it alone. */
     private val access = ReentrantReadWriteLock()
+
+    /** By the ID of the range. Reads of a range hold its lock together, and a replacement of its data holds it alone. */
+    private val rangeAccess = ConcurrentHashMap<Int, ReentrantReadWriteLock>()
     private var isClosed = false
 
     /**
-     * Runs [operation], which any thread may do at any time. It fails once the database is closed,
-     * because touching a closed database crashes the JVM.
+     * Runs [operation] on the data of [range], which any thread may do at any time. It fails once the
+     * database is closed, because touching a closed database crashes the JVM.
      */
-    internal fun <T> read(operation: () -> T): T = access.read {
-        check(!isClosed) { "the database is closed" }
-        operation()
-    }
+    internal fun <T> read(range: KeyRange, operation: () -> T): T = whileOpen { accessTo(range).read(operation) }
 
-    /** Runs [change] while no [read] runs. Other work on the database is not held back, so the caller must not overlap it. */
-    internal fun <T> exclusively(change: () -> T): T = access.write {
-        check(!isClosed) { "the database is closed" }
-        change()
-    }
+    /**
+     * Runs [change] while no [read] of the same [range] runs. Reads of other ranges continue. Other
+     * work on this range is not held back, so the caller must not overlap it.
+     */
+    internal fun <T> exclusively(range: KeyRange, change: () -> T): T = whileOpen { accessTo(range).write(change) }
 
     /** Writes [batch] atomically. It becomes durable at the next [sync]. */
     internal fun write(batch: WriteBatch) = rocks.write(writeOptions, batch)
 
-    /** Makes every earlier write durable. */
-    internal fun sync() = rocks.flushWal(true)
+    /** Makes every earlier write durable. Several threads can share the work of one sync. */
+    internal fun sync() = sharedSync.awaitDurable()
 
     /** Pins the current contents for reading. RocksDB keeps all replaced data until [releaseSnapshot]. */
     internal fun openSnapshot(): Snapshot = rocks.snapshot.also(openSnapshots::add)
@@ -70,7 +72,14 @@ class NodeDatabase private constructor(
         if (openSnapshots.remove(snapshot)) rocks.releaseSnapshot(snapshot)
     }
 
-    /** Waits for each running [read]. The caller must have ended all other work on the database. */
+    private fun accessTo(range: KeyRange) = rangeAccess.computeIfAbsent(range.id) { ReentrantReadWriteLock() }
+
+    private fun <T> whileOpen(operation: () -> T): T = access.read {
+        check(!isClosed) { "the database is closed" }
+        operation()
+    }
+
+    /** Waits for each running [read] and [exclusively]. The caller must have ended all other work on the database. */
     override fun close(): Unit = access.write {
         if (isClosed) return
 

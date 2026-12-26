@@ -15,7 +15,7 @@ class RecordingClient(private val store: KeyValueStore, private val requests: Ra
     fun issueRandomCall(): Boolean = issue(synchronized(requests) { requests.next(seenValue) })
 
     /** Reads every key the clients use. Returns whether the store answered. */
-    fun readEverything(): Boolean = issue(requests.readEverything)
+    fun readEverything(): Boolean = requests.readEverything.all(::issue)
 
     private fun issue(request: Request): Boolean {
         // Recorded first, because the write may take effect even if this process ends before it gets an answer.

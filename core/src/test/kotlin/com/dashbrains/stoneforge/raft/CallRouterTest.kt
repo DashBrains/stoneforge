@@ -5,6 +5,7 @@ import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
+import com.dashbrains.stoneforge.storage.KeyRange
 import io.microraft.model.message.PreVoteRequest
 import io.microraft.model.message.VoteRequest
 import java.util.concurrent.CompletableFuture
@@ -190,9 +191,9 @@ internal class CallRouterTest : FollowerTest() {
     private fun elect() {
         val builders = { term: Int, isPreVote: Boolean ->
             if (isPreVote) {
-                models.createPreVoteResponseBuilder().setGroupId(GROUP_ID).setSender(NodeId("n3")).setTerm(term).setGranted(true).build()
+                models.createPreVoteResponseBuilder().setGroupId(raftGroupId(1)).setSender(NodeId("n3")).setTerm(term).setGranted(true).build()
             } else {
-                models.createVoteResponseBuilder().setGroupId(GROUP_ID).setSender(NodeId("n3")).setTerm(term).setGranted(true).build()
+                models.createVoteResponseBuilder().setGroupId(raftGroupId(1)).setSender(NodeId("n3")).setTerm(term).setGranted(true).build()
             }
         }
         raftMessages.clear()
@@ -202,7 +203,7 @@ internal class CallRouterTest : FollowerTest() {
         replica.receive("n3", ReplicaMessage.Raft(builders(raftMessages.last { it is VoteRequest }.term, false)))
     }
 
-    private fun loggedWrites(): List<Long> = checkNotNull(RocksRaftStore(database).restore()).logEntries
+    private fun loggedWrites(): List<Long> = RocksRaftStore(database, KeyRange.ALL, "n1", setOf("n1", "n2", "n3")).restore().logEntries
         .filter { it.operation is LogOperation.ApplyWrite }.map { it.index }
 
     private fun failureOf(call: CompletableFuture<*>): Throwable? = call.handle { _, failure -> failure }.getNow(null)

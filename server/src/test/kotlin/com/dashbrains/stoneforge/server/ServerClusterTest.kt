@@ -34,7 +34,7 @@ class ServerClusterTest : ProcessClusterTest() {
     private val random = Random()
     private val clients by lazy {
         val history = HistoryFile(newHistoryPath("clients"))
-        val requests = RandomRequests(random)
+        val requests = RandomRequests(random, splitKeys = splitKeys)
         stores.map { RecordingClient(it, requests, history) }
     }
     private val threads = Executors.newFixedThreadPool(CLIENT_COUNT)
@@ -49,7 +49,7 @@ class ServerClusterTest : ProcessClusterTest() {
     }
 
     override fun launchProcess(id: String): NodeProcess =
-        ServerSettings(id, directory, addresses.filterKeys { it in ids }, clientAddresses.getValue(id), snapshotEntryCount = snapshotEntryCount).launch()
+        ServerSettings(id, directory, addresses.filterKeys { it in ids }, clientAddresses.getValue(id), snapshotEntryCount = snapshotEntryCount, splitKeys = splitKeys).launch()
 
     override fun startClients() {
         load = clients.map { client ->

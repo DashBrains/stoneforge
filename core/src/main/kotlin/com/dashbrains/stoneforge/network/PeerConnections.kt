@@ -4,7 +4,6 @@ import com.dashbrains.stoneforge.network.proto.PeerGrpc
 import com.dashbrains.stoneforge.network.proto.PeerMessage
 import com.dashbrains.stoneforge.network.proto.SendResponse
 import com.dashbrains.stoneforge.raft.ReplicaMessage
-import com.dashbrains.stoneforge.raft.ReplicaTransport
 import io.grpc.ConnectivityState
 import io.grpc.ManagedChannel
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder
@@ -30,14 +29,20 @@ private const val KEEP_ALIVE_SECONDS = 10L
 private const val KEEP_ALIVE_TIMEOUT_SECONDS = 5L
 
 /**
- * Sends messages to the other nodes, one stream to each. It drops a message to a node that is not
+ * Sends the messages of all ranges to the other nodes, one stream to each node. It drops a message to a node that is not
  * connected or too slow, because the sender learns of it or repeats what gets no answer.
  */
-internal class PeerConnections(private val nodeId: String, addresses: Map<String, InetSocketAddress>) : ReplicaTransport, AutoCloseable {
+internal class PeerConnections(
+    private val nodeId: String,
+    addresses: Map<String, InetSocketAddress>,
+    /** See [PeerMessage.getSplitKeysHash]. */
+    private val splitKeysHash: Long,
+) : AutoCloseable {
 
     private val connections = (addresses - nodeId).mapValues { (peerId, address) -> Connection(peerId, address) }
 
-    override fun send(target: String, message: ReplicaMessage): Boolean = connections.getValue(target).send(message)
+    /** Returns false if the message will certainly not arrive. */
+    fun send(target: String, rangeId: Int, message: ReplicaMessage): Boolean = connections.getValue(target).send(rangeId, message)
 
     override fun close() = connections.values.forEach { it.channel.shutdownNow() }
 
@@ -52,11 +57,13 @@ internal class PeerConnections(private val nodeId: String, addresses: Map<String
         private var lastReconnect = System.nanoTime()
 
         @Synchronized
-        fun send(message: ReplicaMessage): Boolean {
+        fun send(rangeId: Int, message: ReplicaMessage): Boolean {
             val open = stream
             val requests = (if (open == null) openStream() else open.requests?.takeIf { it.isReady }) ?: return false
 
-            requests.onNext(PeerMessageCodec.encode(nodeId, peerId, message))
+            requests.onNext(
+                PeerMessageCodec.encode(rangeId, message).setFrom(nodeId).setTo(peerId).setSplitKeysHash(splitKeysHash).build(),
+            )
 
             return true
         }
@@ -70,7 +77,7 @@ internal class PeerConnections(private val nodeId: String, addresses: Map<String
             // Stored before the call starts, because the call can fail at once.
             val opened = OpenStream()
             stream = opened
-            opened.requests = PeerGrpc.newStub(channel).withOnReadyThreshold(MAX_WAITING_BYTES).send(opened)
+            opened.requests = PeerGrpc.newStub(channel).withOnReadyThreshold(MAX_WAITING_BYTES).sendToRanges(opened)
                 as ClientCallStreamObserver<PeerMessage>
 
             return opened.requests.takeIf { stream === opened }

@@ -33,6 +33,15 @@ class LoadTest {
     }
 
     @Test
+    fun `fills every key of a store with several ranges`() {
+        val store = MemoryStore(splitKeys = listOf(700, 1_300, 1_301).map(data::key))
+
+        load(store).fill()
+
+        assertEquals((0 until 2_500).map(data::key).toSet(), store.values.keys.toSet())
+    }
+
+    @Test
     fun `measures how long and how many calls the store takes`() {
         val store = MemoryStore(delayMillis = 20)
 
@@ -94,7 +103,7 @@ class LoadTest {
 
     private fun load(store: KeyValueStore) = Load(listOf(store), data, warmup = Duration.ofMillis(100), duration = Duration.ofMillis(500))
 
-    private class MemoryStore(private val delayMillis: Long = 0, private val isFailing: Boolean = false) : KeyValueStore {
+    private class MemoryStore(private val delayMillis: Long = 0, private val isFailing: Boolean = false, private val splitKeys: List<Bytes> = emptyList()) : KeyValueStore {
         val values = ConcurrentHashMap<Bytes, Bytes>()
         val largestWrite = AtomicInteger()
         val consistencies: MutableSet<Consistency> = ConcurrentHashMap.newKeySet()
@@ -109,6 +118,9 @@ class LoadTest {
         override fun scan(scan: Scan, consistency: Consistency): CompletableFuture<ScanPage> = answer { ScanPage(emptyList(), null) }
 
         override fun write(write: Write): CompletableFuture<WriteResult> = answer {
+            val keys = write.mutations.map { it.key }
+            splitKeys.firstOrNull { keys.min() < it && it <= keys.max() }?.let { throw StoreException.CrossesRanges(it) }
+
             largestWrite.accumulateAndGet(write.mutations.sumOf { (it as Mutation.Put).value.size }, ::maxOf)
             for (mutation in write.mutations) values[mutation.key] = (mutation as Mutation.Put).value
             WriteResult.Applied

@@ -1,6 +1,7 @@
 package com.dashbrains.stoneforge.benchmark
 
 import com.dashbrains.stoneforge.KeyValueStore
+import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.Write
 import java.time.Duration
@@ -34,8 +35,19 @@ internal class Load(
         onClients(FILL_CLIENTS) { client ->
             val random = SplittableRandom(client.toLong())
             for (batch in batches.indices.filter { it % FILL_CLIENTS == client }) {
-                stores[client % stores.size].write(Write(batches[batch].map { data.put(it, random) })).get()
+                write(stores[client % stores.size], batches[batch].map { data.put(it, random) })
             }
+        }
+    }
+
+    /** Cuts the write wherever a range ends, because the tool does not know the ranges of the cluster. */
+    private fun write(store: KeyValueStore, puts: List<Mutation.Put>) {
+        try {
+            store.write(Write(puts)).get()
+        } catch (failure: ExecutionException) {
+            val splitKey = (failure.cause as? StoreException.CrossesRanges)?.splitKey ?: throw failure
+
+            puts.partition { it.key < splitKey }.toList().forEach { write(store, it) }
         }
     }
 

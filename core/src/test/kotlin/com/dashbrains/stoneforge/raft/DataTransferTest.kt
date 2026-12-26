@@ -6,6 +6,7 @@ import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.simulation.EventLoop
 import com.dashbrains.stoneforge.storage.AppliedState
+import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.StatePart
 import io.microraft.model.message.InstallSnapshotRequest
@@ -32,7 +33,7 @@ class DataTransferTest {
     private val targets = mutableListOf<String>()
     private val passedOn = mutableListOf<InstallSnapshotRequest>()
     private val database by lazy { NodeDatabase.open(directory) }
-    private val state by lazy { AppliedState(database) }
+    private val state by lazy { AppliedState(database, KeyRange.ALL) }
     private val sender by lazy { DataSender(state, maxPartBytes = 1, ::send, ::runAfterSeconds) }
     private val receiver by lazy { DataReceiver(state, database.receivedDirectory, Random(1), { term }, ::send, ::runAfterSeconds, passedOn::add) }
 
@@ -147,6 +148,18 @@ class DataTransferTest {
         receiver.onData("n1", data(id, 7, start = "", "a", next = "b"))
 
         receiver.onData("n1", data(id, 9, start = "b", "b", next = null))
+
+        assertEquals(emptyList(), passedOn)
+        assertEquals(emptyList(), database.receivedDirectory.listDirectoryEntries())
+    }
+
+    @Test
+    fun `the receiver refuses data with a key of another range`() {
+        val ownRange = AppliedState(database, KeyRange(id = 1, Bytes.EMPTY, end = bytes("b")))
+        val receiver = DataReceiver(ownRange, database.receivedDirectory, Random(1), { term }, ::send, ::runAfterSeconds, passedOn::add)
+        receiver.onOffer(offer(snapshotIndex = 5))
+
+        receiver.onData("n1", data(lastRequest().transferId, 7, start = "", "b", next = null))
 
         assertEquals(emptyList(), passedOn)
         assertEquals(emptyList(), database.receivedDirectory.listDirectoryEntries())

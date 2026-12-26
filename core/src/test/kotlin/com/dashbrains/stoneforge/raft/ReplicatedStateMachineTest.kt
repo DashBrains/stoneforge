@@ -5,6 +5,7 @@ import com.dashbrains.stoneforge.Entry
 import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.storage.AppliedState
+import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.ReceivedFile
 import com.dashbrains.stoneforge.storage.copyAfterPowerLoss
@@ -35,7 +36,7 @@ class ReplicatedStateMachineTest {
             val machine = stateMachine(database)
             machine.runOperation(1, put("old"))
 
-            assertEquals(Bytes.ofUtf8("new"), AppliedState(database).get(key))
+            assertEquals(Bytes.ofUtf8("new"), AppliedState(database, KeyRange.ALL).get(key))
         }
     }
 
@@ -67,9 +68,9 @@ class ReplicatedStateMachineTest {
             machine.runOperation(6, put("from entry 6"))
             machine.runOperation(7, put("from entry 7"))
 
-            assertEquals(Bytes.ofUtf8("from entry 7"), AppliedState(database).get(key))
+            assertEquals(Bytes.ofUtf8("from entry 7"), AppliedState(database, KeyRange.ALL).get(key))
             machine.runOperation(8, put("from entry 8"))
-            assertEquals(Bytes.ofUtf8("from entry 8"), AppliedState(database).get(key))
+            assertEquals(Bytes.ofUtf8("from entry 8"), AppliedState(database, KeyRange.ALL).get(key))
             assertEquals(emptyList(), database.receivedDirectory.listDirectoryEntries())
         }
     }
@@ -89,7 +90,7 @@ class ReplicatedStateMachineTest {
             val machine = stateMachine(database)
             machine.installSnapshot(5, received)
 
-            assertEquals(Bytes.ofUtf8("from entry 7"), AppliedState(database).get(key))
+            assertEquals(Bytes.ofUtf8("from entry 7"), AppliedState(database, KeyRange.ALL).get(key))
         }
     }
 
@@ -102,7 +103,7 @@ class ReplicatedStateMachineTest {
 
             stateMachine(database).installSnapshot(5, listOf(received))
 
-            assertEquals(Bytes.ofUtf8("new"), AppliedState(database).get(key))
+            assertEquals(Bytes.ofUtf8("new"), AppliedState(database, KeyRange.ALL).get(key))
         }
     }
 
@@ -125,7 +126,7 @@ class ReplicatedStateMachineTest {
     }
 
     private fun stateMachine(database: NodeDatabase, onFailure: (Throwable) -> Unit = { throw it }) =
-        ReplicatedStateMachine(AppliedState(database), database.receivedDirectory, onFailure)
+        ReplicatedStateMachine(AppliedState(database, KeyRange.ALL), database.receivedDirectory, onFailure)
 
     private fun put(value: String) = LogOperation.ApplyWrite(Write(listOf(Mutation.Put(key, Bytes.ofUtf8(value)))))
 }

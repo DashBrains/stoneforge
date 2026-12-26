@@ -32,7 +32,7 @@ internal class SimulatedClients(private val cluster: SimulatedCluster, clientCou
 
     private val loop = cluster.loop
     private val random = cluster.random
-    private val requests = RandomRequests(random)
+    private val requests = RandomRequests(random, splitKeys = cluster.ranges.drop(1).map { it.start })
     private var stepCount = 0L
     private var stopping = false
 
@@ -47,8 +47,12 @@ internal class SimulatedClients(private val cluster: SimulatedCluster, clientCou
      */
     private fun storeFiller() {
         val filler = (100 until 100 + FILLER_COUNT).map { Mutation.Put(Bytes.ofUtf8("$it"), Bytes.ofUtf8("filler")) }
-        cluster.awaitLeader()
-        cluster.await(cluster.runningNodes.random().replica.write(Write(filler)))
+
+        for (range in cluster.ranges) {
+            cluster.awaitLeader(range)
+            val own = filler.filter { it.key in range }
+            if (own.isNotEmpty()) cluster.await(cluster.runningNodes.random().store.write(Write(own)))
+        }
     }
 
     fun stop() {
@@ -57,12 +61,13 @@ internal class SimulatedClients(private val cluster: SimulatedCluster, clientCou
 
     /** Records one last read of all keys the clients use, so that the checker sees the final data as well. */
     fun readEverything() {
-        val request = requests.readEverything
-        val call = Call(request, start = stepCount++)
+        for (request in requests.readEverything) {
+            val call = Call(request, start = stepCount++)
 
-        call.response = cluster.await(cluster.runningNodes.random().replica.scan(request.scan))
-        call.end = stepCount++
-        history += call
+            call.response = cluster.await(cluster.runningNodes.random().store.scan(request.scan))
+            call.end = stepCount++
+            history += call
+        }
     }
 
     private fun issueNext() {
@@ -89,9 +94,9 @@ internal class SimulatedClients(private val cluster: SimulatedCluster, clientCou
     /** Sends [requests] as one call, and gives [onEnd] the answer to each of them or the failure of the call. */
     private fun SimulatedCluster.Node.execute(requests: List<Request>, consistency: Consistency, onEnd: (List<Any?>?, Throwable?) -> Unit) {
         if (requests.size == 1) {
-            replica.execute(requests.single(), consistency).whenComplete { answer, failure -> onEnd(if (failure == null) listOf(answer) else null, failure) }
+            store.execute(requests.single(), consistency).whenComplete { answer, failure -> onEnd(if (failure == null) listOf(answer) else null, failure) }
         } else {
-            replica.getMany(requests.map { (it as Request.Get).key }, consistency).whenComplete(onEnd)
+            store.getMany(requests.map { (it as Request.Get).key }, consistency).whenComplete(onEnd)
         }
     }
 
@@ -129,8 +134,9 @@ internal class SimulatedClients(private val cluster: SimulatedCluster, clientCou
                     call.response = answer
                     call.end = stepCount++
                 }
-                // A call without an answer would look like one that still runs, and the checker would skip it.
-                if (answers.size == calls.size) issueNext() else fail("got ${answers.size} answers to $requests")
+                // The answer ends before the first range that has none. A single range answers these few keys together.
+                val isComplete = answers.size == calls.size || cluster.ranges.size > 1 && answers.isNotEmpty()
+                if (isComplete) giveUp(calls.drop(answers.size)) else fail("got ${answers.size} answers to $requests")
             }
         }
 
@@ -143,7 +149,7 @@ internal class SimulatedClients(private val cluster: SimulatedCluster, clientCou
         }
     }
 
-    private val SimulatedCluster.Node.isServing: Boolean get() = alive && replica.isRunning
+    private val SimulatedCluster.Node.isServing: Boolean get() = alive && isRunning
 
     private fun afterFailure(calls: List<Call>, consistency: Consistency, failure: Throwable) = when (failure) {
         is StoreException.Unavailable -> {

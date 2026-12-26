@@ -1,10 +1,9 @@
 package com.dashbrains.stoneforge.raft
 
-import com.dashbrains.stoneforge.raft.proto.EndpointRecord
-import com.dashbrains.stoneforge.raft.proto.MembersRecord
 import com.dashbrains.stoneforge.raft.proto.ReceivedDataRecord
 import com.dashbrains.stoneforge.raft.proto.SnapshotRecord
 import com.dashbrains.stoneforge.raft.proto.TermRecord
+import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import io.microraft.model.impl.DefaultRaftModelFactory
 import io.microraft.model.log.LogEntry
@@ -19,29 +18,35 @@ import org.rocksdb.WriteBatch
 import java.io.IOException
 import java.nio.ByteBuffer
 
-private val ENDPOINT_KEY = "raft_endpoint".encodeToByteArray()
-private val MEMBERS_KEY = "raft_members".encodeToByteArray()
-private val TERM_KEY = "raft_term".encodeToByteArray()
-private val SNAPSHOT_PREFIX = "raft_snapshot/".encodeToByteArray()
+private val TERM_NAME = "raft_term".encodeToByteArray()
+private val SNAPSHOT_NAME = "raft_snapshot/".encodeToByteArray()
 
-/** Keeps MicroRaft's log, term, vote and snapshot markers in the node's database. */
-internal class RocksRaftStore(private val database: NodeDatabase) : RaftStore {
+/** Keeps MicroRaft's log, term, vote and snapshot markers of one [range] in the node's database. */
+internal class RocksRaftStore(
+    private val database: NodeDatabase,
+    private val range: KeyRange,
+    private val nodeId: String,
+    private val members: Set<String>,
+) : RaftStore {
 
     private val models = DefaultRaftModelFactory()
+    private val termKey = range.storageKey(TERM_NAME)
+    private val snapshotPrefix = range.storageKey(SNAPSHOT_NAME)
 
+    /** All ranges have the same nodes. The node stores its ID and theirs before it opens a range. */
     override fun persistAndFlushLocalEndpoint(state: RaftEndpointPersistentState) {
-        val record = EndpointRecord.newBuilder().setId(state.localEndpoint.nodeId).setVoting(state.isVoting).build()
-        putMetadataAndSync(ENDPOINT_KEY, record.toByteArray())
+        if (state.localEndpoint.nodeId != nodeId || !state.isVoting) throw IOException("the identity of a node cannot change")
     }
 
     override fun persistAndFlushInitialGroupMembers(members: RaftGroupMembersView) {
-        putMetadataAndSync(MEMBERS_KEY, members.toRecord().toByteArray())
+        if (members.members.map { it.nodeId }.toSet() != this.members) throw IOException("the members of a cluster cannot change")
     }
 
     override fun persistAndFlushTerm(state: RaftTermPersistentState) {
         val record = TermRecord.newBuilder().setTerm(state.term)
         state.votedFor?.let { record.setVotedFor(it.nodeId) }
-        putMetadataAndSync(TERM_KEY, record.build().toByteArray())
+        write { batch -> batch.put(database.metadata, termKey, record.build().toByteArray()) }
+        flush()
     }
 
     override fun persistLogEntries(entries: List<LogEntry>) = write { batch ->
@@ -87,20 +92,19 @@ internal class RocksRaftStore(private val database: NodeDatabase) : RaftStore {
 
     override fun flush() = wrapFailure { database.sync() }
 
-    /** Returns what this node knew before it stopped, or `null` if it never finished its first start. */
-    fun restore(): RestoredRaftState? {
-        val endpoint = metadata(ENDPOINT_KEY)?.let(EndpointRecord::parseFrom) ?: return null
-        val members = metadata(MEMBERS_KEY)?.let(MembersRecord::parseFrom) ?: return null
+    /** Returns what this node knew about the range before it stopped. Before the first start, that is only the members. */
+    fun restore(): RestoredRaftState {
+        val nodeIds = members.map(::NodeId)
         // The term is first stored when the node joins or starts an election.
-        val term = metadata(TERM_KEY)?.let(TermRecord::parseFrom) ?: TermRecord.getDefaultInstance()
+        val term = metadata(termKey)?.let(TermRecord::parseFrom) ?: TermRecord.getDefaultInstance()
         val snapshot = readSnapshot()
 
         return RestoredRaftState(
             models.createRaftEndpointPersistentStateBuilder()
-                .setLocalEndpoint(NodeId(endpoint.id))
-                .setVoting(endpoint.voting)
+                .setLocalEndpoint(NodeId(nodeId))
+                .setVoting(true)
                 .build(),
-            members.toView(logIndex = 0),
+            models.createRaftGroupMembersViewBuilder().setLogIndex(0).setMembers(nodeIds).setVotingMembers(nodeIds).build(),
             models.createRaftTermPersistentStateBuilder()
                 .setTerm(term.term)
                 .setVotedFor(if (term.hasVotedFor()) NodeId(term.votedFor) else null)
@@ -163,10 +167,10 @@ internal class RocksRaftStore(private val database: NodeDatabase) : RaftStore {
         val indexes = mutableListOf<Long>()
 
         database.rocks.newIterator(database.metadata).use { iterator ->
-            iterator.seek(SNAPSHOT_PREFIX)
+            iterator.seek(snapshotPrefix)
 
-            while (iterator.isValid && iterator.key().startsWith(SNAPSHOT_PREFIX)) {
-                indexes += ByteBuffer.wrap(iterator.key(), SNAPSHOT_PREFIX.size, Long.SIZE_BYTES).getLong()
+            while (iterator.isValid && iterator.key().startsWith(snapshotPrefix)) {
+                indexes += ByteBuffer.wrap(iterator.key(), snapshotPrefix.size, Long.SIZE_BYTES).getLong()
                 iterator.next()
             }
 
@@ -178,12 +182,13 @@ internal class RocksRaftStore(private val database: NodeDatabase) : RaftStore {
 
     private fun readLog(): List<LogEntry> {
         val entries = mutableListOf<LogEntry>()
+        val prefix = range.storageKey(ByteArray(0))
 
         database.rocks.newIterator(database.raftLog).use { iterator ->
-            iterator.seekToFirst()
+            iterator.seek(prefix)
 
-            while (iterator.isValid) {
-                val index = ByteBuffer.wrap(iterator.key()).getLong()
+            while (iterator.isValid && iterator.key().startsWith(prefix)) {
+                val index = ByteBuffer.wrap(iterator.key(), prefix.size, Long.SIZE_BYTES).getLong()
                 val previous = entries.lastOrNull()?.index
                 check(previous == null || index == previous + 1) { "the log is damaged: entry $index follows entry $previous" }
 
@@ -204,11 +209,6 @@ internal class RocksRaftStore(private val database: NodeDatabase) : RaftStore {
 
     private fun metadata(key: ByteArray): ByteArray? = database.rocks.get(database.metadata, key)
 
-    private fun putMetadataAndSync(key: ByteArray, value: ByteArray) {
-        write { batch -> batch.put(database.metadata, key, value) }
-        flush()
-    }
-
     private fun write(fill: (WriteBatch) -> Unit) = wrapFailure {
         WriteBatch().use { batch ->
             fill(batch)
@@ -216,9 +216,11 @@ internal class RocksRaftStore(private val database: NodeDatabase) : RaftStore {
         }
     }
 
-    private fun logKey(index: Long): ByteArray = ByteBuffer.allocate(Long.SIZE_BYTES).putLong(index).array()
+    private fun logKey(index: Long): ByteArray = range.storageKey(encode(index))
 
-    private fun snapshotKey(index: Long): ByteArray = SNAPSHOT_PREFIX + logKey(index)
+    private fun snapshotKey(index: Long): ByteArray = snapshotPrefix + encode(index)
+
+    private fun encode(index: Long): ByteArray = ByteBuffer.allocate(Long.SIZE_BYTES).putLong(index).array()
 
     private fun ByteArray.startsWith(prefix: ByteArray): Boolean =
         size >= prefix.size && prefix.indices.all { this[it] == prefix[it] }

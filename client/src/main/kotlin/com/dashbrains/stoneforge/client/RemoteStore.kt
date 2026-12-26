@@ -172,6 +172,8 @@ class RemoteStore(
                     preferredNode = nodeAfter(nodeId)
                     fail(failure)
                 }
+                // Every server would refuse the write.
+                is StoreException.CrossesRanges -> fail(failure)
             }
         }
 

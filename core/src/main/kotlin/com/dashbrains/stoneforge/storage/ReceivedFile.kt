@@ -56,9 +56,14 @@ internal class ReceivedFile(private val path: Path) : AutoCloseable {
     }
 
     companion object {
-        /** Deletes what earlier transfers left in [directory], except the file named [keep]. */
-        fun deleteOthers(directory: Path, keep: String?) = directory.listDirectoryEntries()
-            .filter { it.name != keep }
+        /** All ranges share one directory, so the name says whose file it is. */
+        fun nameOf(range: KeyRange, transferId: Long) = "${prefixOf(range)}${java.lang.Long.toHexString(transferId)}.sst"
+
+        /** Deletes what earlier transfers of [range] left in [directory], except the file named [keep]. */
+        fun deleteOthers(directory: Path, range: KeyRange, keep: String?) = directory.listDirectoryEntries()
+            .filter { it.name.startsWith(prefixOf(range)) && it.name != keep }
             .forEach(Files::delete)
+
+        private fun prefixOf(range: KeyRange) = "${range.id}-"
     }
 }

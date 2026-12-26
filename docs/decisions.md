@@ -30,7 +30,7 @@ Stoneforge stores log entries and metadata as Protocol Buffers messages defined 
 
 ## 6. Atomic writes stop at one range
 
-A write is atomic across all keys today because there is one range. When ranges can split, a write will have to stay within one range. Databases built on Stoneforge provide wider transactions.
+All keys of a write must lie in one range, also those of its conditions. A write over a boundary fails and has no effect. The error names a split key at which the caller can cut the write. Stoneforge does not cut it, because the caller would no longer know which part took effect. Databases built on Stoneforge provide wider transactions.
 
 ## 7. Send live data instead of stored snapshots
 
@@ -76,7 +76,7 @@ A client sends one request with reads of the same consistency to each server at 
 
 ## 12. One Raft group and one virtual thread per range
 
-This is planned for range splitting. Today there is one range. An [experiment](https://github.com/DashBrains/stoneforge/tree/b9e313c4bbfd7281fa272f46c684ed8398bcc204/experiments/ranges) ran three nodes on one laptop, each with 1,000 mostly empty ranges in one RocksDB database. It answered whether a MicroRaft node per range is cheap enough.
+Each range has its own Raft group with the same members, and its own virtual thread. An [experiment](https://github.com/DashBrains/stoneforge/tree/b9e313c4bbfd7281fa272f46c684ed8398bcc204/experiments/ranges) ran three nodes on one laptop, each with 1,000 mostly empty ranges in one RocksDB database. It answered whether a MicroRaft node per range is cheap enough.
 
 | Threads | All three nodes restart together | One node dies | CPU while idle |
 | --- | --- | --- | --- |
@@ -88,8 +88,16 @@ A range waits for the disk whenever it votes or stores log entries. In a pool, 1
 
 Three things follow for the design.
 
-- One place on the node syncs the write-ahead log for all ranges. A range whose write a finished sync already covers must not wait for the next one.
-- A range must keep a shorter log than 50,000 entries. MicroRaft reserves memory for the whole log, which took 250 KB for each empty range. With 1,000 entries, a node with 1,000 ranges held 46 MB of heap instead of about 250 MB.
+- One place on the node syncs the write-ahead log for all ranges. A range whose write a finished sync already covers does not wait for the next one.
+- With many ranges, each must keep a shorter log than 50,000 entries. That is still the default and a setting. MicroRaft reserves memory for the whole log, which took 250 KB for each empty range. With 1,000 entries, a node with 1,000 ranges held 46 MB of heap instead of about 250 MB.
 - MicroRaft can stay as it is. CockroachDB [combines the heartbeats of many ranges](https://www.cockroachlabs.com/blog/scaling-raft/) and TiKV [lets idle ranges sleep](https://docs.pingcap.com/best-practices/massive-regions-best-practices/), but at this size heartbeats cost little. MicroRaft 0.9 cannot let a range sleep.
 
 The experiment says nothing about ranges with much data, slow networks or several disks.
+
+## 13. Ranges are fixed when the cluster is created
+
+The split keys are a setting of the cluster, like the member list. Every node stores them and refuses to start with others. Splitting a range while the cluster runs has no design yet, and nothing in the code prepares for it.
+
+The ID of a range is its position, so it means the same on every node only if all have the same split keys. Every message between nodes therefore carries a hash of them. Without it, two nodes with different settings could both accept a write of the same key in different ranges, and no single node could notice.
+
+User keys have no range prefix. A range that is split later would then not have to rewrite its data. The log and the metadata of a range do start with its ID, because all ranges use the same log indexes.
