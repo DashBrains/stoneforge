@@ -9,8 +9,8 @@ import java.util.concurrent.CompletableFuture
  * asks for less. Failed calls complete with a [StoreException]. Cancelling a future does not stop
  * its call.
  *
- * The keys are divided into ranges, whose limits are set when the cluster is created. By default,
- * one range holds all keys.
+ * The keys are divided into ranges. By default, one range holds all keys. [split] cuts a range in two
+ * while the cluster runs. Calls that run meanwhile go on in the range that then holds their keys.
  *
  * On a node inside this process, an [Consistency.EVENTUAL] read runs on the calling thread and can
  * block it for a disk read. Its future is complete when the call returns. All other futures complete
@@ -50,6 +50,19 @@ interface KeyValueStore {
      */
     fun write(write: Write): CompletableFuture<WriteResult>
 
+    /**
+     * Cuts the range that holds [key]. A new range with a leader of its own starts at [key], so from
+     * then on no write can have keys on both sides of it. This cannot be undone.
+     *
+     * The call returns once the split is done on the leader of the range. If a range starts at [key]
+     * already, it succeeds and changes nothing, so repeating it is harmless. If it fails with
+     * [StoreException.OutcomeUnknown], the split may or may not take effect. For a moment after the
+     * split, calls for keys from [key] on wait until the new range has a leader.
+     *
+     * [key] must not be empty and must fit into a write.
+     */
+    fun split(key: Bytes): CompletableFuture<Unit>
+
     fun put(key: Bytes, value: Bytes): CompletableFuture<WriteResult> = write(Write(listOf(Mutation.Put(key, value))))
 
     fun delete(key: Bytes): CompletableFuture<WriteResult> = write(Write(listOf(Mutation.Delete(key))))
@@ -66,6 +79,9 @@ data class Write(val mutations: List<Mutation>, val conditions: List<Condition> 
         require(mutations.isNotEmpty()) { "a write needs at least one mutation" }
         require(sizeInBytes <= MAX_BYTES) { "a write can hold up to $MAX_BYTES bytes, got $sizeInBytes" }
     }
+
+    /** Every key that the write changes or has a condition on. */
+    internal val keys: List<Bytes> get() = mutations.map { it.key } + conditions.map { it.key }
 
     /** All keys and values, and a fixed amount for each mutation and condition. */
     internal val sizeInBytes: Long

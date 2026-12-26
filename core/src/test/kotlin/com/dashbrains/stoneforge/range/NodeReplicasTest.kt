@@ -2,11 +2,7 @@ package com.dashbrains.stoneforge.range
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Scan
-import com.dashbrains.stoneforge.raft.Replica
-import com.dashbrains.stoneforge.raft.ReplicaConfig
 import com.dashbrains.stoneforge.raft.ReplicaMessage
-import com.dashbrains.stoneforge.raft.ReplicaRuntime
-import com.dashbrains.stoneforge.raft.ReplicaTransport
 import com.dashbrains.stoneforge.storage.AppliedState
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
@@ -14,8 +10,6 @@ import com.dashbrains.stoneforge.storage.NodeIdentity
 import com.dashbrains.stoneforge.storage.copyAfterPowerLoss
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
-import java.time.Clock
-import java.util.Random
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -103,7 +97,7 @@ class NodeReplicasTest {
 
         NodeDatabase.open(directory.resolve("data")).use { database ->
             val other = identity.copy(splitKeys = identity.splitKeys.drop(1))
-            assertFailsWith<IllegalStateException> { NodeReplicas.open(other, database) { error("it opened range ${it.id}") } }
+            assertFailsWith<IllegalStateException> { NodeReplicas.open(other, database) { range, _ -> error("it opened range ${range.id}") } }
         }
     }
 
@@ -111,7 +105,7 @@ class NodeReplicasTest {
     fun `drops a message for a range that the node does not have`() = runNode(directory.resolve("data")) { _, replicas ->
         val handled = AtomicInteger()
 
-        for (unknown in listOf(0, ranges.size + 1)) replicas.receive("n2", unknown, ReplicaMessage.DataExpired(1), handled::incrementAndGet)
+        for (unknown in listOf(0L, ranges.size + 1L)) replicas.receive("n2", unknown, ReplicaMessage.DataExpired(1), handled::incrementAndGet)
 
         assertEquals(2, handled.get(), "the messages would take up memory forever")
         assertEquals(false, replicas.stopped.isDone)
@@ -145,19 +139,5 @@ class NodeReplicasTest {
         return keys
     }
 
-    private fun runNode(data: Path, use: (NodeDatabase, NodeReplicas) -> Unit) = NodeDatabase.open(data).use { database ->
-        val executors = RangeExecutors("n1")
-        val replicas = NodeReplicas.open(identity, database) { range ->
-            val runtime = ReplicaRuntime(executors.forRange(range.id), ReplicaTransport { _, _ -> false }, Clock.systemUTC(), Random(1))
-            Replica.open(ReplicaConfig("n1", setOf("n1"), range), database, runtime)
-        }
-        replicas.start().get(10, TimeUnit.SECONDS)
-
-        try {
-            use(database, replicas)
-        } finally {
-            replicas.stop().get(10, TimeUnit.SECONDS)
-            check(executors.shutdown(timeoutSeconds = 10)) { "the node is still busy" }
-        }
-    }
+    private fun runNode(data: Path, use: (NodeDatabase, NodeReplicas) -> Unit) = runSingleNode(identity, data, use)
 }

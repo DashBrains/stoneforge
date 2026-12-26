@@ -8,6 +8,9 @@ import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.history.Call
 import com.dashbrains.stoneforge.history.LinearizabilityChecker
+import com.dashbrains.stoneforge.history.Request
+import com.dashbrains.stoneforge.raft.delete
+import com.dashbrains.stoneforge.raft.put
 import com.dashbrains.stoneforge.storage.AppliedState
 import com.dashbrains.stoneforge.storage.KeyRange
 import org.junit.jupiter.api.io.TempDir
@@ -51,11 +54,20 @@ class ClusterSimulationTest {
         val crashes = runs.sumOf { it.crashCount }
         val transfers = runs.sumOf { it.dataTransferCount }
         val weakReads = runs.sumOf { it.weakReadCount }
-        println("simulated $seedCount seeds: $acknowledged acknowledged calls, $unknown unknown outcomes, $weakReads weak reads, $crashes crashes, $transfers data transfers")
+        val splits = runs.sumOf { it.finalIndexes.first().size - 1 - it.splitKeys.size }
+        val repeatedSplits = runs.sumOf { run -> run.history.count { it.request is Request.Split && it.end != null } } - splits
+        val missedSplits = runs.sumOf { it.missedSplitTransferCount }
+        println("simulated $seedCount seeds: $acknowledged acknowledged calls, $unknown unknown outcomes, $weakReads weak reads, $crashes crashes, $transfers data transfers, $splits splits, $repeatedSplits repeated splits, $missedSplits transfers after a missed split")
         assertTrue(acknowledged > seedCount * 50, "too few calls succeeded to prove anything: $acknowledged")
         assertTrue(weakReads > seedCount * 10, "too few weak reads succeeded to prove anything: $weakReads")
         assertTrue(crashes > seedCount, "too few crashes to prove anything: $crashes")
         assertTrue(transfers >= seedCount, "too few data transfers to prove anything: $transfers")
+        // A few seeds can lack these. One in five has no splits at all.
+        if (seedCount >= 20) {
+            assertTrue(splits >= seedCount, "too few splits to prove anything: $splits")
+            assertTrue(repeatedSplits >= seedCount, "too few splits at a key where a range starts already: $repeatedSplits")
+            assertTrue(missedSplits * 5 >= seedCount, "too few nodes fetched the data of a range that was split meanwhile: $missedSplits")
+        }
     }
 
     @Test
@@ -174,11 +186,12 @@ class ClusterSimulationTest {
         val nodeCount: Int,
         val splitKeys: List<Bytes>,
         val history: List<Call>,
-        val finalIndexes: List<List<Long>>,
+        val finalIndexes: List<Map<KeyRange, Long>>,
         val finalStates: List<List<Entry>>,
         val crashCount: Int,
         val dataTransferCount: Int,
         val weakReadCount: Int,
+        val missedSplitTransferCount: Int,
     ) {
         var isLinearizable = false
     }
@@ -187,6 +200,7 @@ class ClusterSimulationTest {
      * Every fourth seed runs five nodes, where a minority of two can agree on writes that are later
      * overwritten. Every third seed has a single range. The others have a split key between the keys of
      * the clients, and some also have a range that starts between the filler entries and an empty one.
+     * In every fifth seed, the ranges stay as they are. In the others, the clients split them.
      */
     private fun runWithFaults(seed: Long): Run {
         val splitKeys = when (seed % 3) {
@@ -199,7 +213,8 @@ class ClusterSimulationTest {
     }
 
     private fun runWithFaults(seed: Long, splitKeys: List<Bytes>, cluster: SimulatedCluster): Run {
-        val clients = SimulatedClients(cluster, clientCount = 4)
+        val laterSplitKeys = if (seed % 5 == 0L) emptyList() else listOf("110", "a", "aa", "ab", "b", "ba", "bb", "c", "ca", "cb")
+        val clients = SimulatedClients(cluster, clientCount = 4, laterSplitKeys.map(Bytes::ofUtf8))
         val faults = SimulatedFaults(cluster)
         cluster.messageFaultRate = 0.02
         cluster.loop.runFor(FAULT_PHASE_MILLIS)
@@ -223,6 +238,7 @@ class ClusterSimulationTest {
             crashCount = faults.crashCount,
             dataTransferCount = cluster.dataTransferCount,
             weakReadCount = clients.weakReadCount,
+            missedSplitTransferCount = cluster.missedSplitTransferCount,
         )
     }
 

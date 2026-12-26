@@ -3,14 +3,16 @@ package com.dashbrains.stoneforge.range
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Condition
 import com.dashbrains.stoneforge.Consistency
-import com.dashbrains.stoneforge.KeyValueStore
 import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Scan
 import com.dashbrains.stoneforge.ScanPage
 import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
+import com.dashbrains.stoneforge.raft.CallTime
+import com.dashbrains.stoneforge.raft.RangeStore
 import com.dashbrains.stoneforge.storage.KeyRange
+import com.dashbrains.stoneforge.storage.OutsideRangeException
 import java.util.concurrent.CompletableFuture
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -21,8 +23,8 @@ import kotlin.test.assertIs
 class RangedStoreTest {
 
     private val ranges = KeyRange.cutAt(listOf("b", "m").map(::bytes))
-    private val stores = ranges.associateWith { FakeRange() }
-    private val store = RangedStore(stores)
+    private val stores = ranges.associateWith(::FakeRange)
+    private val store = RangedStore { key -> stores.values.last { it.range.start <= key } }
 
     @Test
     fun `each call goes to the range of its key`() {
@@ -103,14 +105,79 @@ class RangedStoreTest {
         assertEquals(2, stores.values.toList()[1].asked.size)
     }
 
+    /** The first range has lost "az" to a new range, and a call that began before still reaches it. */
+    @Test
+    fun `each call goes on in the new range if a split moves its key meanwhile`() {
+        val az = bytes("az")
+        val calls = listOf<(RangedStore) -> CompletableFuture<*>>(
+            { it.get(az) },
+            { it.get(az, Consistency.BEST_EFFORT) },
+            { it.scan(Scan(az, end = null, limit = 1)) },
+            { it.put(az, Bytes.EMPTY) },
+            { it.split(az) },
+            { it.getMany(listOf(az)) },
+        )
+
+        for ((number, call) in calls.withIndex()) {
+            val old = FakeRange(KeyRange(1, Bytes.EMPTY, bytes("b")))
+            val new = FakeRange(KeyRange(9, bytes("aa"), bytes("b")))
+            var current = listOf(old)
+            old.onCall = {
+                old.range = old.range.copy(end = bytes("aa"))
+                current = listOf(old, new)
+            }
+
+            val answer = call(RangedStore { key -> current.last { it.range.start <= key } })
+            if (new.hasWaiting) new.answerAll()
+
+            assertEquals(true, answer.isDone && !answer.isCompletedExceptionally, "call $number")
+            assertEquals(listOf(listOf(az), listOf(az)), listOf(old, new).map { it.asked }, "call $number")
+            assertEquals(1, (old.times + new.times).toSet().size, "call $number got new time")
+            // The leader of the old range said nothing about the new one, so a strong read has to stay one.
+            assertEquals(old.consistencies, new.consistencies, "call $number")
+        }
+    }
+
+    @Test
+    fun `a write that a split cuts fails and names the split`() {
+        val old = FakeRange(KeyRange(1, Bytes.EMPTY, end = null))
+        val new = FakeRange(KeyRange(9, bytes("m"), end = null))
+        var current = listOf(old)
+        old.onCall = {
+            old.range = old.range.copy(end = bytes("m"))
+            current = listOf(old, new)
+        }
+
+        val call = RangedStore { key -> current.last { it.range.start <= key } }.write(Write(listOf(put("z"), put("a"))))
+
+        assertEquals(bytes("m"), assertIs<StoreException.CrossesRanges>(call.exceptionNow()).splitKey)
+        assertEquals(emptyList(), new.asked)
+    }
+
+    @Test
+    fun `a split where a range starts asks nobody, and one at the empty key is refused`() {
+        assertEquals(Unit, store.split(bytes("m")).getNow(null))
+        assertEquals(emptyList(), stores.values.flatMap { it.asked })
+
+        assertFailsWith<IllegalArgumentException> { store.split(Bytes.EMPTY) }
+        assertFailsWith<IllegalArgumentException> { store.split(Bytes.of(ByteArray(Write.MAX_BYTES))) }
+    }
+
     private fun put(key: String) = Mutation.Put(bytes(key), Bytes.EMPTY)
 
     private fun bytes(text: String) = Bytes.ofUtf8(text)
 
     /** Answers a read of many keys when the test says so. By default, the value of a key is the key. */
-    private class FakeRange : KeyValueStore {
+    private class FakeRange(override var range: KeyRange) : RangeStore {
         val asked = mutableListOf<Bytes>()
+        val times = mutableListOf<CallTime>()
+        val consistencies = mutableListOf<Consistency>()
+
+        /** Runs once a call has arrived, before the range looks whether it holds the keys. */
+        var onCall = {}
         private val waiting = ArrayDeque<Pair<List<Bytes>, CompletableFuture<List<Bytes?>>>>()
+
+        val hasWaiting: Boolean get() = waiting.isNotEmpty()
 
         fun answerAll(value: Bytes? = null) = waiting.removeFirst().let { (keys, call) -> call.complete(keys.map { value ?: it }) }
 
@@ -118,24 +185,32 @@ class RangedStoreTest {
 
         fun fail() = waiting.removeFirst().second.completeExceptionally(StoreException.Unavailable())
 
-        override fun get(key: Bytes, consistency: Consistency): CompletableFuture<Bytes?> {
-            asked += key
-            return CompletableFuture.completedFuture(key)
+        override fun get(key: Bytes, consistency: Consistency, time: CallTime): CompletableFuture<Bytes?> =
+            read(listOf(key), consistency, time) { CompletableFuture.completedFuture(key) }
+
+        override fun getMany(keys: List<Bytes>, consistency: Consistency, time: CallTime): CompletableFuture<List<Bytes?>> =
+            read(keys, consistency, time) { CompletableFuture<List<Bytes?>>().also { waiting += keys to it } }
+
+        override fun scan(scan: Scan, consistency: Consistency, time: CallTime): CompletableFuture<ScanPage> =
+            read(listOf(scan.start), consistency, time) { CompletableFuture.completedFuture(ScanPage(emptyList(), null)) }
+
+        override fun write(write: Write, time: CallTime): CompletableFuture<WriteResult> =
+            answer(write.mutations.map { it.key }, time) { CompletableFuture.completedFuture(WriteResult.Applied) }
+
+        override fun split(key: Bytes, time: CallTime): CompletableFuture<Unit> = answer(listOf(key), time) { CompletableFuture.completedFuture(Unit) }
+
+        private fun <T> read(keys: List<Bytes>, consistency: Consistency, time: CallTime, whenHeld: () -> CompletableFuture<T>): CompletableFuture<T> {
+            consistencies += consistency
+
+            return answer(keys, time, whenHeld)
         }
 
-        override fun getMany(keys: List<Bytes>, consistency: Consistency): CompletableFuture<List<Bytes?>> {
+        private fun <T> answer(keys: List<Bytes>, time: CallTime, whenHeld: () -> CompletableFuture<T>): CompletableFuture<T> {
             asked += keys
-            return CompletableFuture<List<Bytes?>>().also { waiting += keys to it }
-        }
+            times += time
+            onCall()
 
-        override fun scan(scan: Scan, consistency: Consistency): CompletableFuture<ScanPage> {
-            asked += scan.start
-            return CompletableFuture.completedFuture(ScanPage(emptyList(), null))
-        }
-
-        override fun write(write: Write): CompletableFuture<WriteResult> {
-            asked += write.mutations.map { it.key }
-            return CompletableFuture.completedFuture(WriteResult.Applied)
+            return if (keys.all { it in range }) whenHeld() else CompletableFuture.failedFuture(OutsideRangeException())
         }
     }
 }

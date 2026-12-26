@@ -9,6 +9,7 @@ import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.network.proto.PeerMessage
 import com.dashbrains.stoneforge.raft.LogOperation
 import com.dashbrains.stoneforge.raft.NodeId
+import com.dashbrains.stoneforge.raft.ChangeResult
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.raft.raftGroupId
 import com.dashbrains.stoneforge.raft.snapshotOffer
@@ -103,9 +104,10 @@ class PeerMessageCodecTest {
     fun `keeps every field of a data transfer`() {
         val entries = listOf(Entry(Bytes.EMPTY, key), Entry(key, Bytes.EMPTY))
         val messages = listOf(
-            ReplicaMessage.DataRequest(-1, key),
-            ReplicaMessage.Data(-1, 5, key, StatePart(entries, nextKey = key)),
-            ReplicaMessage.Data(1, 5, Bytes.EMPTY, StatePart(emptyList(), nextKey = null)),
+            ReplicaMessage.DataRequest(-1, key, end = key),
+            ReplicaMessage.DataRequest(-1, Bytes.EMPTY, end = null),
+            ReplicaMessage.Data(-1, key, StatePart(-1, 5, entries, nextKey = key)),
+            ReplicaMessage.Data(1, Bytes.EMPTY, StatePart(1, 5, emptyList(), nextKey = null)),
             ReplicaMessage.DataExpired(Long.MIN_VALUE),
         )
 
@@ -114,10 +116,13 @@ class PeerMessageCodecTest {
 
     @Test
     fun `keeps every field of a call that is passed to the leader`() {
+        val write = Write(listOf(Mutation.Put(key, Bytes.EMPTY), Mutation.Delete(key)), listOf(Condition(key, null)))
         val messages = listOf(
-            ReplicaMessage.WriteRequest(-1, Write(listOf(Mutation.Put(key, Bytes.EMPTY), Mutation.Delete(key)), listOf(Condition(key, null)))),
-            ReplicaMessage.WriteAnswer(Long.MIN_VALUE, WriteResult.Applied),
-            ReplicaMessage.WriteAnswer(1, WriteResult.ConditionFailed(Bytes.EMPTY)),
+            ReplicaMessage.ChangeRequest(-1, LogOperation.ApplyWrite(write)),
+            ReplicaMessage.ChangeRequest(-1, LogOperation.Split(key, newRangeId = Long.MIN_VALUE)),
+            ReplicaMessage.ChangeAnswer(Long.MIN_VALUE, ChangeResult.Done(WriteResult.Applied)),
+            ReplicaMessage.ChangeAnswer(1, ChangeResult.Done(WriteResult.ConditionFailed(Bytes.EMPTY))),
+            ReplicaMessage.ChangeAnswer(-1, ChangeResult.KeysMoved),
             ReplicaMessage.ReadIndexRequest(-1),
             ReplicaMessage.ReadIndex(-1, Long.MAX_VALUE),
             ReplicaMessage.CallFailed(-1, hadNoEffect = true),
@@ -131,9 +136,9 @@ class PeerMessageCodecTest {
     fun `the largest part of a data transfer fits in a message`() {
         val largest = Bytes.of(ByteArray(Write.MAX_BYTES))
         val almostFull = List(1024) { Entry(key, Bytes.of(ByteArray(1024 - 40))) }
-        val part = StatePart(almostFull + Entry(largest, Bytes.EMPTY), nextKey = largest)
+        val part = StatePart(-1, Long.MAX_VALUE, almostFull + Entry(largest, Bytes.EMPTY), nextKey = largest)
 
-        val encoded = PeerMessageCodec.encode(1, ReplicaMessage.Data(-1, Long.MAX_VALUE, largest, part)).build()
+        val encoded = PeerMessageCodec.encode(1, ReplicaMessage.Data(-1, largest, part)).build()
 
         assertTrue(encoded.serializedSize < MAX_MESSAGE_BYTES, "${encoded.serializedSize} bytes")
     }

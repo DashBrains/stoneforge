@@ -18,7 +18,12 @@ private const val FILLER_COUNT = 20
 private const val MAX_THINK_TIME_MILLIS = 1_000L
 
 /** Clients that send random calls to random nodes and record what they observe. */
-internal class SimulatedClients(private val cluster: SimulatedCluster, clientCount: Int) {
+internal class SimulatedClients(
+    private val cluster: SimulatedCluster,
+    clientCount: Int,
+    /** Where the clients split ranges, at random moments. */
+    splitKeys: List<Bytes> = emptyList(),
+) {
 
     /** The calls that must be linearizable. */
     val history = mutableListOf<Call>()
@@ -32,7 +37,7 @@ internal class SimulatedClients(private val cluster: SimulatedCluster, clientCou
 
     private val loop = cluster.loop
     private val random = cluster.random
-    private val requests = RandomRequests(random, splitKeys = cluster.ranges.drop(1).map { it.start })
+    private val requests = RandomRequests(random, splitKeys = splitKeys)
     private var stepCount = 0L
     private var stopping = false
 
@@ -61,12 +66,17 @@ internal class SimulatedClients(private val cluster: SimulatedCluster, clientCou
 
     /** Records one last read of all keys the clients use, so that the checker sees the final data as well. */
     fun readEverything() {
-        for (request in requests.readEverything) {
-            val call = Call(request, start = stepCount++)
+        var start: Bytes? = requests.keys.first()
 
-            call.response = cluster.await(cluster.runningNodes.random().store.scan(request.scan))
+        while (start != null) {
+            val request = requests.readAll(start)
+            val call = Call(request, start = stepCount++)
+            val page = cluster.await(cluster.runningNodes.random().store.scan(request.scan))
+
+            call.response = page
             call.end = stepCount++
             history += call
+            start = page.nextKey
         }
     }
 
@@ -86,7 +96,7 @@ internal class SimulatedClients(private val cluster: SimulatedCluster, clientCou
 
     private fun attempt(requests: List<Request>, consistency: Consistency) {
         val node = cluster.node(cluster.nodeIds.random())?.takeIf { it.started.isDone } ?: return retry(requests, consistency)
-        val isStrong = requests.first() is Request.Apply || consistency == Consistency.STRONG || (consistency == Consistency.BEST_EFFORT && isBestEffortStrong)
+        val isStrong = !requests.first().isRead || consistency == Consistency.STRONG || (consistency == Consistency.BEST_EFFORT && isBestEffortStrong)
 
         if (isStrong) attemptStrong(node, requests, consistency) else attemptWeak(node, requests, consistency)
     }
@@ -135,7 +145,7 @@ internal class SimulatedClients(private val cluster: SimulatedCluster, clientCou
                     call.end = stepCount++
                 }
                 // The answer ends before the first range that has none. A single range answers these few keys together.
-                val isComplete = answers.size == calls.size || cluster.ranges.size > 1 && answers.isNotEmpty()
+                val isComplete = answers.size == calls.size || node.replicas.ranges.size > 1 && answers.isNotEmpty()
                 if (isComplete) giveUp(calls.drop(answers.size)) else fail("got ${answers.size} answers to $requests")
             }
         }
@@ -151,6 +161,8 @@ internal class SimulatedClients(private val cluster: SimulatedCluster, clientCou
 
     private val SimulatedCluster.Node.isServing: Boolean get() = alive && isRunning
 
+    private val Request.isRead: Boolean get() = this is Request.Get || this is Request.ReadPage
+
     private fun afterFailure(calls: List<Call>, consistency: Consistency, failure: Throwable) = when (failure) {
         is StoreException.Unavailable -> {
             history -= calls.toSet()
@@ -163,9 +175,9 @@ internal class SimulatedClients(private val cluster: SimulatedCluster, clientCou
     /** Throws from the event loop, because a future would swallow a failure in its callback. */
     private fun fail(message: String, cause: Throwable? = null) = loop.after(0) { throw AssertionError(message, cause) }
 
-    /** Leaves a write open in the history, because it may still take effect. A lost read has no effect. */
+    /** Leaves a write or split open in the history, because it may still take effect. A lost read has no effect. */
     private fun giveUp(calls: List<Call>) {
-        history -= calls.filter { it.request !is Request.Apply }.toSet()
+        history -= calls.filter { it.request.isRead }.toSet()
         issueNext()
     }
 

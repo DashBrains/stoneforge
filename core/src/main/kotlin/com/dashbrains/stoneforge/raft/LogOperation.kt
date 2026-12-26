@@ -1,13 +1,37 @@
 package com.dashbrains.stoneforge.raft
 
+import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Write
+import com.dashbrains.stoneforge.WriteResult
 
 /** An operation stored in the replicated log. */
 internal sealed interface LogOperation {
-    data class ApplyWrite(val write: Write) : LogOperation
+
+    /** What a caller asks for. It has no effect if the range no longer holds all [keys] when it is applied. */
+    sealed interface Change : LogOperation {
+        val keys: List<Bytes>
+    }
+
+    data class ApplyWrite(val write: Write) : Change {
+        override val keys: List<Bytes> get() = write.keys
+    }
+
+    /** Cuts the range at [key], unless it starts there. The new range [newRangeId] takes over the keys from there on. */
+    data class Split(val key: Bytes, val newRangeId: Long) : Change {
+        override val keys: List<Bytes> get() = listOf(key)
+    }
 
     /** Committed by each new leader so that it knows how far the log is committed. */
     data object NewTerm : LogOperation
+}
+
+/** What became of a [LogOperation.Change] in the log. It is the same on every node. */
+internal sealed interface ChangeResult {
+    /** A split that is done has the result [WriteResult.Applied]. */
+    data class Done(val result: WriteResult) : ChangeResult
+
+    /** The change had no effect, because the range no longer holds one of its keys. */
+    data object KeysMoved : ChangeResult
 }
 
 /** Shows only up to which entry the log is applied. MicroRaft adds that to every answer. It never enters the log. */

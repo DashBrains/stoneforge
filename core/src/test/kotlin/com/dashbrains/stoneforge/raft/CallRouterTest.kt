@@ -6,6 +6,7 @@ import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.storage.KeyRange
+import com.dashbrains.stoneforge.storage.OutsideRangeException
 import io.microraft.model.message.PreVoteRequest
 import io.microraft.model.message.VoteRequest
 import java.util.concurrent.CompletableFuture
@@ -18,18 +19,18 @@ internal class CallRouterTest : FollowerTest() {
     @Test
     fun `sends a write again only after an answer to the last attempt`() {
         val call = replica.put(key, value)
-        val first = awaitRequest<ReplicaMessage.WriteRequest>()
+        val first = awaitRequest<ReplicaMessage.ChangeRequest>()
 
         answer(ReplicaMessage.CallFailed(first.callId, hadNoEffect = true))
-        val second = awaitRequest<ReplicaMessage.WriteRequest>()
-        assertEquals(first.write, second.write)
+        val second = awaitRequest<ReplicaMessage.ChangeRequest>()
+        assertEquals(first.change, second.change)
 
         // The network can repeat an answer. The second write may be in the log of the leader by now.
         answer(ReplicaMessage.CallFailed(first.callId, hadNoEffect = true))
         loop.runFor(1_000)
         assertEquals(emptyList(), sent)
 
-        answer(ReplicaMessage.WriteAnswer(second.callId, WriteResult.Applied))
+        answer(ReplicaMessage.ChangeAnswer(second.callId, ChangeResult.Done(WriteResult.Applied)))
         assertEquals(WriteResult.Applied, call.getNow(null))
     }
 
@@ -37,7 +38,7 @@ internal class CallRouterTest : FollowerTest() {
     @Test
     fun `a new leader logs a write once although an old refusal is repeated`() {
         val call = replica.put(key, value)
-        val refusal = ReplicaMessage.CallFailed(awaitRequest<ReplicaMessage.WriteRequest>().callId, hadNoEffect = true)
+        val refusal = ReplicaMessage.CallFailed(awaitRequest<ReplicaMessage.ChangeRequest>().callId, hadNoEffect = true)
         answer(refusal)
         // Every other attempt fails as well until the test elects this node.
         isLeaderConnected = false
@@ -56,9 +57,9 @@ internal class CallRouterTest : FollowerTest() {
     @Test
     fun `never sends a write again that may take effect`() {
         val unanswered = replica.put(key, value)
-        awaitRequest<ReplicaMessage.WriteRequest>()
+        awaitRequest<ReplicaMessage.ChangeRequest>()
         val failed = replica.put(key, value)
-        answer(ReplicaMessage.CallFailed(awaitRequest<ReplicaMessage.WriteRequest>().callId, hadNoEffect = false))
+        answer(ReplicaMessage.CallFailed(awaitRequest<ReplicaMessage.ChangeRequest>().callId, hadNoEffect = false))
 
         assertIs<StoreException.OutcomeUnknown>(failureOf(failed))
         repeat(8) {
@@ -80,7 +81,7 @@ internal class CallRouterTest : FollowerTest() {
 
         isLeaderConnected = true
         replicate(commitIndex = 0)
-        answer(ReplicaMessage.WriteAnswer(awaitRequest<ReplicaMessage.WriteRequest>().callId, WriteResult.ConditionFailed(key)))
+        answer(ReplicaMessage.ChangeAnswer(awaitRequest<ReplicaMessage.ChangeRequest>().callId, ChangeResult.Done(WriteResult.ConditionFailed(key))))
         assertEquals(WriteResult.ConditionFailed(key), call.getNow(null))
 
         isLeaderConnected = false
@@ -167,8 +168,79 @@ internal class CallRouterTest : FollowerTest() {
     }
 
     @Test
+    fun `a write whose key moved leaves the range once this node has applied the split`() {
+        val call = replica.put(key, value)
+        answer(ReplicaMessage.ChangeAnswer(awaitRequest<ReplicaMessage.ChangeRequest>().callId, ChangeResult.KeysMoved))
+        loop.runFor(1_000)
+        assertEquals(false, call.isDone, "this node would only find the same range again")
+        assertEquals(emptyList(), sent)
+
+        replicateSplit()
+        loop.runFor(200)
+
+        assertIs<OutsideRangeException>(failureOf(call))
+    }
+
+    @Test
+    fun `a write whose key moved had no effect if this node never learns of the split`() {
+        val call = replica.put(key, value)
+        answer(ReplicaMessage.ChangeAnswer(awaitRequest<ReplicaMessage.ChangeRequest>().callId, ChangeResult.KeysMoved))
+
+        repeat(8) {
+            assertEquals(false, call.isDone)
+            replicate(commitIndex = 0)
+            loop.runFor(1_000)
+        }
+
+        assertIs<StoreException.Unavailable>(failureOf(call))
+    }
+
+    @Test
+    fun `a read that was already waiting leaves the range when a split moves its key`() {
+        val strong = replica.get(key)
+        answer(ReplicaMessage.ReadIndex(awaitRequest<ReplicaMessage.ReadIndexRequest>().callId, index = 1))
+        assertEquals(false, strong.isDone)
+
+        replicateSplit()
+        loop.runFor(200)
+
+        assertIs<OutsideRangeException>(failureOf(strong))
+        assertIs<OutsideRangeException>(failureOf(replica.get(key, Consistency.EVENTUAL)))
+    }
+
+    /** A call that comes from another range brings the rest of its time. */
+    @Test
+    fun `a call without any time left ends at once`() {
+        val write = replica.write(Write(listOf(Mutation.Delete(key))), CallTime(ticksLeft = 0))
+        val read = replica.get(key, Consistency.STRONG, CallTime(ticksLeft = 0))
+        loop.runFor(10)
+
+        assertEquals(emptyList(), sent)
+        for (call in listOf(write, read)) assertIs<StoreException.Unavailable>(failureOf(call))
+    }
+
+    @Test
+    fun `a split without an answer has an unknown outcome`() {
+        val call = replica.split(key)
+        assertEquals(key, assertIs<LogOperation.Split>(awaitRequest<ReplicaMessage.ChangeRequest>().change).key)
+
+        repeat(9) {
+            replicate(commitIndex = 0)
+            loop.runFor(1_000)
+        }
+
+        assertIs<StoreException.OutcomeUnknown>(failureOf(call))
+        assertEquals(emptyList(), sent)
+    }
+
+    private fun replicateSplit() {
+        replicate(commitIndex = 0, listOf(LogOperation.Split(key, newRangeId = 9)))
+        replicate(commitIndex = 1)
+    }
+
+    @Test
     fun `a node that does not lead refuses the calls of others`() {
-        replica.receive("n3", ReplicaMessage.WriteRequest(1, Write(listOf(Mutation.Delete(key)))))
+        replica.receive("n3", ReplicaMessage.ChangeRequest(1, LogOperation.ApplyWrite(Write(listOf(Mutation.Delete(key))))))
         replica.receive("n3", ReplicaMessage.ReadIndexRequest(2))
         loop.runFor(10)
 

@@ -1,14 +1,11 @@
 package com.dashbrains.stoneforge.history
 
 import com.dashbrains.stoneforge.Bytes
-import com.dashbrains.stoneforge.Entry
 import com.dashbrains.stoneforge.Mutation
-import com.dashbrains.stoneforge.Scan
 import com.dashbrains.stoneforge.ScanPage
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
 import java.util.BitSet
-import java.util.TreeMap
 
 /**
  * Checks that a history could have come from one store running one call at a time, where each
@@ -16,18 +13,16 @@ import java.util.TreeMap
  *
  * It is the Wing and Gong search with Lowe's memoization, also used by Knossos and Porcupine.
  * Those tools would add a Clojure or Go toolchain, and this one covers the whole store,
- * including batches, scans and ranges, in one model.
+ * including batches, scans, ranges and splits, in one model. A store starts with the [splitKeys].
  */
-class LinearizabilityChecker(splitKeys: List<Bytes> = emptyList()) {
-
-    private val ranges = RangeModel(splitKeys)
+class LinearizabilityChecker(private val splitKeys: List<Bytes> = emptyList()) {
 
     fun isLinearizable(history: List<Call>): Boolean {
         val calls = withoutUnseenValues(history.sortedBy { it.start })
         val completedCount = calls.count { it.end != null }
         val visited = VisitedSteps(calls)
         val stack = ArrayDeque<Step>()
-        stack += Step(BitSet(), emptyMap(), completed = 0)
+        stack += Step(BitSet(), StoreModel(splitKeys = splitKeys.toSet()), completed = 0)
 
         while (stack.isNotEmpty()) {
             val step = stack.removeLast()
@@ -67,13 +62,15 @@ class LinearizabilityChecker(splitKeys: List<Bytes> = emptyList()) {
         is Request.Get -> listOfNotNull(call.response as Bytes?)
         is Request.ReadPage -> (call.response as ScanPage?)?.entries.orEmpty().map { it.value }
         is Request.Apply -> request.write.conditions.mapNotNull { it.expectedValue }
+        is Request.Split -> emptyList()
     }
 
     /**
      * Returns the possible next steps, the most promising one last.
      *
      * A read or a failed conditional write changes nothing wherever it goes, so once it fits it
-     * can go first without trying alternatives. That is not true of an applied write: deleting a
+     * can go first without trying alternatives. The same goes for a split where a range starts
+     * already, because no range ever goes away. That is not true of an applied write: deleting a
      * missing key changes nothing now, but may belong after an overlapping write to that key.
      */
     private fun nextSteps(calls: List<Call>, step: Step): List<Step> {
@@ -87,7 +84,7 @@ class LinearizabilityChecker(splitKeys: List<Bytes> = emptyList()) {
             // Two equal writes without an answer can replace each other, so trying one is enough.
             if (end == null && !unansweredRequests.add(call.request)) continue
 
-            val (state, response) = execute(step.state, call.request)
+            val (state, response) = execute(step.state, call)
             val changed = state != step.state
             if (end == null && !changed) continue
             if (end != null && response != call.response) continue
@@ -99,14 +96,14 @@ class LinearizabilityChecker(splitKeys: List<Bytes> = emptyList()) {
             }
 
             val next = Step(done, state, step.completed + 1)
-            if (response != WriteResult.Applied) return listOf(next)
+            if (response != WriteResult.Applied || call.request is Request.Split && !changed) return listOf(next)
             answered += end to next
         }
 
         return unanswered + answered.sortedByDescending { it.first }.map { it.second }
     }
 
-    private class Step(val done: BitSet, val state: Map<Bytes, Bytes>, val completed: Int)
+    private class Step(val done: BitSet, val state: StoreModel, val completed: Int)
 
     /**
      * Remembers the steps already tried. A step is useless if an earlier one has the same data and
@@ -116,7 +113,7 @@ class LinearizabilityChecker(splitKeys: List<Bytes> = emptyList()) {
      */
     private class VisitedSteps(calls: List<Call>) {
         private val unanswered = BitSet().apply { calls.forEachIndexed { index, call -> set(index, call.end == null) } }
-        private val usedWrites = HashMap<Pair<BitSet, Map<Bytes, Bytes>>, MutableList<BitSet>>()
+        private val usedWrites = HashMap<Pair<BitSet, StoreModel>, MutableList<BitSet>>()
 
         var count = 0
             private set
@@ -153,30 +150,15 @@ class LinearizabilityChecker(splitKeys: List<Bytes> = emptyList()) {
         return candidates
     }
 
-    private fun execute(state: Map<Bytes, Bytes>, request: Request): Pair<Map<Bytes, Bytes>, Any?> = when (request) {
-        is Request.Get -> state to state[request.key]
-        is Request.ReadPage -> state to readPage(state, request.scan)
-        is Request.Apply -> apply(state, request.write)
-    }
-
-    private fun readPage(state: Map<Bytes, Bytes>, scan: Scan): ScanPage =
-        ranges.page(TreeMap(state).map { (key, value) -> Entry(key, value) }, scan)
-
-    private fun apply(state: Map<Bytes, Bytes>, write: Write): Pair<Map<Bytes, Bytes>, Any> {
-        ranges.refusal(write)?.let { return state to it }
-
-        val failed = write.conditions.firstOrNull { state[it.key] != it.expectedValue }
-        if (failed != null) return state to WriteResult.ConditionFailed(failed.key)
-
-        val changed = state.toMutableMap()
-        write.mutations.forEach { mutation ->
-            when (mutation) {
-                is Mutation.Put -> changed[mutation.key] = mutation.value
-                is Mutation.Delete -> changed.remove(mutation.key)
-            }
+    /** Returns the store after the [call] and an answer to it, which is the one it got if that is possible. */
+    private fun execute(state: StoreModel, call: Call): Pair<StoreModel, Any?> = when (val request = call.request) {
+        is Request.Get -> state to state.entries[request.key]
+        is Request.ReadPage -> state to state.page(request.scan)
+        is Request.Split -> state.split(request.key) to WriteResult.Applied
+        is Request.Apply -> {
+            val refusals = state.refusals(request.write)
+            if (refusals.isEmpty()) state.apply(request.write) else state to (refusals.find { it == call.response } ?: refusals.first())
         }
-
-        return changed to WriteResult.Applied
     }
 
     private companion object {

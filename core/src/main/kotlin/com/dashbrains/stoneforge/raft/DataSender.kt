@@ -22,11 +22,11 @@ internal class DataSender(
             return send(requester, ReplicaMessage.DataExpired(request.transferId))
         }
 
-        val transfer = known ?: start(requester, request.transferId)
+        val transfer = known ?: start(requester, request) ?: return send(requester, ReplicaMessage.DataExpired(request.transferId))
         transfer.isIdle = false
 
         val part = transfer.view.read(request.start, maxPartBytes)
-        send(requester, ReplicaMessage.Data(transfer.id, transfer.view.appliedIndex, request.start, part))
+        send(requester, ReplicaMessage.Data(transfer.id, request.start, part))
     }
 
     override fun close() {
@@ -34,10 +34,11 @@ internal class DataSender(
         transfers.clear()
     }
 
-    private fun start(requester: String, id: Long): Transfer {
+    /** Returns `null` if this node cannot tell the state of all keys that the [requester] needs. */
+    private fun start(requester: String, request: ReplicaMessage.DataRequest): Transfer? {
         transfers.remove(requester)?.view?.close()
 
-        val transfer = Transfer(id, state.openView())
+        val transfer = Transfer(request.transferId, state.openView(request.end) ?: return null)
         transfers[requester] = transfer
         closeWhenIdle(requester, transfer)
 

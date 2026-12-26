@@ -1,10 +1,11 @@
 package com.dashbrains.stoneforge.raft
 
-import com.dashbrains.stoneforge.raft.proto.ReceivedDataRecord
 import com.dashbrains.stoneforge.raft.proto.SnapshotRecord
 import com.dashbrains.stoneforge.raft.proto.TermRecord
+import com.dashbrains.stoneforge.storage.FIRST_SPLIT_INDEX
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
+import com.dashbrains.stoneforge.storage.startsWith
 import io.microraft.model.impl.DefaultRaftModelFactory
 import io.microraft.model.log.LogEntry
 import io.microraft.model.log.RaftGroupMembersView
@@ -21,6 +22,9 @@ import java.nio.ByteBuffer
 private val TERM_NAME = "raft_term".encodeToByteArray()
 private val SNAPSHOT_NAME = "raft_snapshot/".encodeToByteArray()
 
+/** The term of the entry up to which the data of a range that a split created counts. It is the same on every node. */
+private const val FIRST_SPLIT_TERM = 1
+
 /** Keeps MicroRaft's log, term, vote and snapshot markers of one [range] in the node's database. */
 internal class RocksRaftStore(
     private val database: NodeDatabase,
@@ -30,8 +34,8 @@ internal class RocksRaftStore(
 ) : RaftStore {
 
     private val models = DefaultRaftModelFactory()
-    private val termKey = range.storageKey(TERM_NAME)
-    private val snapshotPrefix = range.storageKey(SNAPSHOT_NAME)
+    private val termKey = termKeyOf(range)
+    private val snapshotPrefix = snapshotPrefixOf(range)
 
     /** All ranges have the same nodes. The node stores its ID and theirs before it opens a range. */
     override fun persistAndFlushLocalEndpoint(state: RaftEndpointPersistentState) {
@@ -77,9 +81,7 @@ internal class RocksRaftStore(
             .setMembersIndex(chunk.groupMembersView.logIndex)
         when (val content = chunk.operation as? SnapshotContent) {
             SnapshotContent.AppliedData -> {}
-            is SnapshotContent.ReceivedData -> record.setReceived(
-                ReceivedDataRecord.newBuilder().setAppliedIndex(content.appliedIndex).apply { content.fileName?.let(::setFile) },
-            )
+            is SnapshotContent.ReceivedData -> record.setReceived(ReceivedDataCodec.encode(content))
             null -> throw IOException("cannot store a ${chunk.operation.javaClass.name} as a snapshot")
         }
 
@@ -91,6 +93,20 @@ internal class RocksRaftStore(
     }
 
     override fun flush() = wrapFailure { database.sync() }
+
+    /**
+     * Adds what the Raft group of [newRange] starts with to the [batch] that creates the range. It is a
+     * snapshot of the state right after the split, which every node has in common. The data can hold
+     * later entries as well. This node has not confirmed those, so nobody relies on it for them.
+     */
+    fun putFirstState(batch: WriteBatch, newRange: KeyRange) {
+        val nodeIds = members.map(::NodeId)
+        val view = models.createRaftGroupMembersViewBuilder().setLogIndex(0).setMembers(nodeIds).setVotingMembers(nodeIds).build()
+        val snapshot = SnapshotRecord.newBuilder().setTerm(FIRST_SPLIT_TERM).setMembers(view.toRecord()).setMembersIndex(0).build()
+
+        batch.put(database.metadata, termKeyOf(newRange), TermRecord.newBuilder().setTerm(FIRST_SPLIT_TERM).build().toByteArray())
+        batch.put(database.metadata, snapshotPrefixOf(newRange) + encode(FIRST_SPLIT_INDEX), snapshot.toByteArray())
+    }
 
     /** Returns what this node knew about the range before it stopped. Before the first start, that is only the members. */
     fun restore(): RestoredRaftState {
@@ -119,7 +135,7 @@ internal class RocksRaftStore(
         val record = SnapshotRecord.parseFrom(metadata(snapshotKey(index)))
         val members = record.members.toView(record.membersIndex)
         val content = if (record.hasReceived()) {
-            record.received.run { SnapshotContent.ReceivedData(appliedIndex, if (hasFile()) file else null) }
+            ReceivedDataCodec.decode(record.received)
         } else {
             SnapshotContent.AppliedData
         }
@@ -222,8 +238,9 @@ internal class RocksRaftStore(
 
     private fun encode(index: Long): ByteArray = ByteBuffer.allocate(Long.SIZE_BYTES).putLong(index).array()
 
-    private fun ByteArray.startsWith(prefix: ByteArray): Boolean =
-        size >= prefix.size && prefix.indices.all { this[it] == prefix[it] }
+    private fun termKeyOf(range: KeyRange) = range.storageKey(TERM_NAME)
+
+    private fun snapshotPrefixOf(range: KeyRange) = range.storageKey(SNAPSHOT_NAME)
 }
 
 /** MicroRaft stops the node when its store throws an [IOException]. */

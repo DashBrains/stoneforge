@@ -34,7 +34,7 @@ class ServerClusterTest : ProcessClusterTest() {
     private val random = Random()
     private val clients by lazy {
         val history = HistoryFile(newHistoryPath("clients"))
-        val requests = RandomRequests(random, splitKeys = splitKeys)
+        val requests = RandomRequests(random, splitKeys = laterSplitKeys, splitInterval = splitInterval)
         stores.map { RecordingClient(it, requests, history) }
     }
     private val threads = Executors.newFixedThreadPool(CLIENT_COUNT)

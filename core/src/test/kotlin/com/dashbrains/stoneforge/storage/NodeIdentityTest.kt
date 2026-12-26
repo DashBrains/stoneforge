@@ -1,6 +1,7 @@
 package com.dashbrains.stoneforge.storage
 
 import com.dashbrains.stoneforge.Bytes
+import com.dashbrains.stoneforge.raft.proto.NodeIdentityRecord
 import org.junit.jupiter.api.io.TempDir
 import org.rocksdb.WriteBatch
 import java.nio.file.Path
@@ -54,6 +55,20 @@ class NodeIdentityTest {
         }
 
         assertRefused(database, identity, "older format")
+    }
+
+    /** The format before splits, whose keys held the ID of a range in 4 bytes. */
+    @Test
+    fun `refuses data from before ranges could be split`() = NodeDatabase.open(directory).use { database ->
+        identity.claim(database)
+        val key = "node_identity".encodeToByteArray()
+        val older = NodeIdentityRecord.parseFrom(database.rocks.get(database.metadata, key)).toBuilder().setFormatVersion(2).build()
+        WriteBatch().use { batch ->
+            batch.put(database.metadata, key, older.toByteArray())
+            database.write(batch)
+        }
+
+        assertRefused(database, identity, "this data has format 2, but this version reads only format 3")
     }
 
     @Test

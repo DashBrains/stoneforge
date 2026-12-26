@@ -9,6 +9,7 @@ import com.dashbrains.stoneforge.ScanPage
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -84,6 +85,40 @@ class LinearizabilityCheckerTest {
         assertTrue(accepts(put(one, 0, 1), call(page, 2, 3, ScanPage(listOf(Entry(key, one)), nextKey = Bytes.ofUtf8("m")))))
         assertFalse(accepts(put(one, 0, 1), call(page, 2, 3, ScanPage(listOf(Entry(key, one)), nextKey = null))), "the scan ended early")
         assertFalse(accepts(put(one, 0, 1), call(page, 2, 3, ScanPage(listOf(Entry(key, one), Entry(last, one)), nextKey = null))))
+    }
+
+    /** The answers of a range may change only once somebody can have split it. */
+    @Test
+    fun `accepts the bounds of a split only while it can have taken effect`() {
+        val middle = Bytes.ofUtf8("m")
+        val last = Bytes.ofUtf8("z")
+        val both = Request.Apply(Write(listOf(Mutation.Delete(key), Mutation.Delete(last))))
+        val page = Request.ReadPage(Scan(Bytes.EMPTY, end = null, limit = 5))
+        val whole = ScanPage(emptyList(), nextKey = null)
+        val cut = ScanPage(emptyList(), nextKey = middle)
+        fun split(start: Long, end: Long?) = call(Request.Split(middle), start, end, WriteResult.Applied)
+
+        assertTrue(isLinearizable(call(page, 0, 1, whole), split(2, 5), call(page, 3, 4, whole), call(page, 6, 7, cut)))
+        assertTrue(isLinearizable(split(2, 5), call(page, 3, 4, cut), call(both, 6, 7, CrossedRanges(middle)), split(8, 9)))
+        assertFalse(isLinearizable(call(page, 0, 1, cut), split(2, 3)), "the page ended before the split")
+        assertFalse(isLinearizable(split(2, 3), call(page, 4, 5, whole)), "the page ignored a finished split")
+        assertFalse(isLinearizable(split(2, 3), call(both, 4, 5, WriteResult.Applied)), "a write crossed a finished split")
+        assertFalse(isLinearizable(split(0, 9), call(page, 1, 2, cut), call(page, 3, 4, whole)), "a split was undone")
+
+        assertTrue(isLinearizable(split(0, null), call(page, 1, 2, whole), call(page, 3, 4, cut)))
+        assertTrue(isLinearizable(split(0, null), call(page, 1, 2, whole)))
+    }
+
+    /** A node can know a range and miss that it was cut again. */
+    @Test
+    fun `a refused write names any range that starts between its keys`() {
+        val keys = listOf("a", "h", "p", "z").map(Bytes::ofUtf8)
+        val checker = LinearizabilityChecker(splitKeys = keys.drop(1))
+        val crossing = Request.Apply(Write(listOf(Mutation.Delete(keys[0]), Mutation.Delete(Bytes.ofUtf8("q")))))
+
+        for ((named, isPossible) in listOf(keys[0] to false, keys[1] to true, keys[2] to true, keys[3] to false)) {
+            assertEquals(isPossible, checker.isLinearizable(listOf(call(crossing, 0, 1, CrossedRanges(named)))), "a refusal at $named")
+        }
     }
 
     private fun isLinearizable(vararg calls: Call) = LinearizabilityChecker().isLinearizable(calls.toList())

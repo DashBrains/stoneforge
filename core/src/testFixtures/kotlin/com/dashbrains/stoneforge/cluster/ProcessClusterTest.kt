@@ -32,9 +32,15 @@ abstract class ProcessClusterTest {
     protected val snapshotEntryCount = 200
     protected val ids = listOf("n1", "n2", "n3")
 
-    /** The clients use the first two ranges. A write can lie in one of them or cross both. */
+    /** Where the ranges start at first. A write of the clients can lie in one of them or cross both. */
     protected val splitKeys = listOf("b", "x").map(Bytes::ofUtf8)
-    private val usedRanges = listOf(1, 2)
+
+    /** Where the clients split ranges during the whole run. */
+    protected val laterSplitKeys = ((1..40).map { if (it % 2 == 0) "a%02d".format(it) else "b%02d".format(it) } + "c").map(Bytes::ofUtf8)
+    protected val splitInterval = 40
+
+    /** The first two ranges, each with a key that it keeps through all splits. */
+    private val usedRanges = mapOf(1 to Bytes.ofUtf8("a"), 2 to Bytes.ofUtf8("b"))
 
     @TempDir
     protected lateinit var directory: Path
@@ -90,8 +96,10 @@ abstract class ProcessClusterTest {
         val history = recordedCalls()
         val acknowledged = history.count { it.end != null }
         val applied = history.count(::isAppliedWrite)
-        println("$acknowledged acknowledged calls, $applied applied writes, ${history.size - acknowledged} unknown outcomes, $FAULT_COUNT faults")
+        val splits = history.filter { it.request is Request.Split && it.end != null }.map { it.request }.toSet().size
+        println("$acknowledged acknowledged calls, $applied applied writes, $splits splits, ${history.size - acknowledged} unknown outcomes, $FAULT_COUNT faults")
         assertTrue(applied > 250, "too few writes succeeded to prove anything: $applied")
+        assertTrue(splits > 5, "too few splits succeeded to prove anything: $splits")
         assertTrue(history.all { it.start in start..System.nanoTime() }, "the processes do not share a clock")
         assertTrue(LinearizabilityChecker(splitKeys).isLinearizable(history), "not linearizable:\n${history.sortedBy { it.start }.joinToString("\n")}")
     }
@@ -100,7 +108,7 @@ abstract class ProcessClusterTest {
     private fun causeFault(number: Int) {
         when (number % 5) {
             0, 1 -> restart(ids.random(), NodeProcess::kill)
-            2 -> restart(awaitLeader(usedRanges.random())) { it.stop(stoppedLine) }
+            2 -> restart(awaitLeader(usedRanges.keys.random())) { it.stop(stoppedLine) }
             3 -> freezeLeader()
             4 -> {
                 ids.forEach { end(it, NodeProcess::kill) }
@@ -117,14 +125,14 @@ abstract class ProcessClusterTest {
     }
 
     private fun freezeLeader() {
-        val rangeId = usedRanges.random()
+        val (rangeId, key) = usedRanges.entries.random()
         val leaderId = awaitLeader(rangeId)
         val leader = running.getValue(leaderId)
         leader.freeze()
         val freezeTime = System.nanoTime()
         // The clients stop waiting for the frozen leader within nine seconds.
         Thread.sleep(12_000)
-        val writes = recordedCalls().count { it.start > freezeTime && isAppliedWrite(it) && rangeOf(it) == rangeId }
+        val writes = recordedCalls().count { it.start > freezeTime && isAppliedWriteTo(key, it) }
         val resumeTime = System.nanoTime()
         leader.resume()
 
@@ -137,10 +145,10 @@ abstract class ProcessClusterTest {
         }
     }
 
-    private fun isAppliedWrite(call: Call): Boolean = call.response == WriteResult.Applied
+    private fun isAppliedWrite(call: Call): Boolean = call.request is Request.Apply && call.response == WriteResult.Applied
 
-    /** Only for a write that was applied, because its keys lie in one range. */
-    private fun rangeOf(call: Call): Int = 1 + (call.request as Request.Apply).write.mutations.first().key.let { key -> splitKeys.count { key >= it } }
+    private fun isAppliedWriteTo(key: Bytes, call: Call): Boolean =
+        isAppliedWrite(call) && (call.request as Request.Apply).write.mutations.any { it.key == key }
 
     private fun awaitLeader(rangeId: Int): String = await("no node leads range $rangeId") { findLeader(rangeId) }
 

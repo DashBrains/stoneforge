@@ -2,6 +2,7 @@ package com.dashbrains.stoneforge.history
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.KeyValueStore
+import com.dashbrains.stoneforge.ScanPage
 import com.dashbrains.stoneforge.StoreException
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
@@ -12,12 +13,20 @@ class RecordingClient(private val store: KeyValueStore, private val requests: Ra
     private var seenValue: Bytes? = null
 
     /** Returns whether the store answered. */
-    fun issueRandomCall(): Boolean = issue(synchronized(requests) { requests.next(seenValue) })
+    fun issueRandomCall(): Boolean = issue(synchronized(requests) { requests.next(seenValue) }) != null
 
     /** Reads every key the clients use. Returns whether the store answered. */
-    fun readEverything(): Boolean = requests.readEverything.all(::issue)
+    fun readEverything(): Boolean {
+        var request = requests.readAll()
 
-    private fun issue(request: Request): Boolean {
+        while (true) {
+            val page = issue(request)?.response as ScanPage? ?: return false
+            request = requests.readAll(page.nextKey ?: return true)
+        }
+    }
+
+    /** Returns `null` if the store did not answer. */
+    private fun issue(request: Request): Answer? {
         // Recorded first, because the write may take effect even if this process ends before it gets an answer.
         val call = history.started(request)
 
@@ -30,11 +39,13 @@ class RecordingClient(private val store: KeyValueStore, private val requests: Ra
                 else -> throw failure
             }
 
-            return false
+            return null
         }
         history.answered(call, response)
         if (request is Request.Get) seenValue = response as Bytes?
 
-        return true
+        return Answer(response)
     }
+
+    private class Answer(val response: Any?)
 }

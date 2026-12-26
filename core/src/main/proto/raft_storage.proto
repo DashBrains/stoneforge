@@ -12,11 +12,18 @@ message LogRecord {
   oneof operation {
     WriteRecord write = 2;
     NewTermRecord new_term = 3;
+    SplitRecord split = 4;
   }
 }
 
 // The entry a new leader commits so that it can serve linearizable reads.
 message NewTermRecord {}
+
+// Cuts the range whose log holds this entry. A new range takes over the keys from this one on.
+message SplitRecord {
+  bytes key = 1;
+  fixed64 new_range_id = 2;
+}
 
 message WriteRecord {
   repeated ConditionRecord conditions = 1;
@@ -46,8 +53,19 @@ message NodeIdentityRecord {
   uint32 format_version = 1;
   string node_id = 2;
   repeated string members = 3;
-  // Each of these keys starts a range. The first range starts before them.
+  // The split keys from the settings, which are those of the first ranges. RangeRecord lists the
+  // ranges of today.
   repeated bytes split_keys = 4;
+}
+
+// One range of this node. The key holds its ID. Together the ranges hold every key.
+message RangeRecord {
+  bytes start = 1;
+  // The first key after the range. Absent for the last range.
+  optional bytes end = 2;
+  // The data is a mixture of old and received data. A crash interrupted its replacement, which the
+  // next start repeats.
+  bool half_replaced = 3;
 }
 
 message MembersRecord {
@@ -66,6 +84,19 @@ message SnapshotRecord {
 
 message ReceivedDataRecord {
   uint64 applied_index = 1;
-  // Absent if the store was empty.
+  // Absent if the range was empty.
   optional string file = 2;
+  // The ranges that splits have cut off since this node last applied an entry of the range. The
+  // first one starts where the data above ends.
+  repeated ReceivedRangeRecord following = 3;
+}
+
+// A range that this node gets together with the data of the range it was cut from. It ends where the
+// next one starts.
+message ReceivedRangeRecord {
+  fixed64 id = 1;
+  bytes start = 2;
+  uint64 applied_index = 3;
+  // Absent if the range was empty.
+  optional string file = 4;
 }

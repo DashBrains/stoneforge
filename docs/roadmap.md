@@ -10,8 +10,9 @@ The first milestone is three nodes that hold the same data and keep every acknow
 | 4 | Library mode passes the same tests as server mode | Done, tested by `EmbeddedClusterTest` |
 | 5 | Every node accepts every call, and a read chooses its consistency | Done, tested by `ClusterSimulationTest`, `AnyNodeTest`, `CallRouterTest`, `ServerClusterTest` and `EmbeddedClusterTest` |
 | 6 | An experiment runs 1,000 idle ranges on one node before designing range splitting | Done, see [decision 12](decisions.md#12-one-raft-group-and-one-virtual-thread-per-range) |
-| 7 | A node runs several ranges, which are fixed when the cluster is created | Done, tested by `ClusterSimulationTest`, `RangeSimulationTest`, `RangeDataTest`, `NodeReplicasTest`, `SeveralRangesTest`, `ServerClusterTest` and `EmbeddedClusterTest` |
+| 7 | A node runs several ranges | Done, tested by `ClusterSimulationTest`, `RangeSimulationTest`, `RangeDataTest`, `NodeReplicasTest`, `SeveralRangesTest`, `ServerClusterTest` and `EmbeddedClusterTest` |
+| 8 | A caller splits a range while the cluster runs | Done, tested by `ClusterSimulationTest`, `SplitSimulationTest`, `SplitDataTest`, `SplitReplicasTest`, `SplitNodesTest`, `RemoteStoreTest`, `ServerClusterTest` and `EmbeddedClusterTest` |
 
 The `benchmark` module measures a running cluster. A comparison on rented machines is planned.
 
-Replacing a node, splitting a range while the cluster runs, placement, backup, authentication and rolling upgrades have no design yet. They come after the first milestone.
+Splits that happen by themselves, merging ranges, replacing a node, placement, backup, authentication and rolling upgrades have no design yet. They come after the first milestone.

@@ -39,6 +39,7 @@ class HistoryFileTest {
             Request.Apply(write) to WriteResult.Applied,
             Request.Apply(write) to WriteResult.ConditionFailed(b),
             Request.Apply(write) to CrossedRanges(b),
+            Request.Split(b) to WriteResult.Applied,
         )
 
         val history = HistoryFile(path)

@@ -11,19 +11,23 @@ import java.util.Random
 class RandomRequests(
     private val random: Random,
     private val valuePrefix: String = "v",
-    /** Where the store starts a new range. */
-    splitKeys: List<Bytes> = emptyList(),
+    /** Where to split ranges from time to time, also more than once at the same key. */
+    private val splitKeys: List<Bytes> = emptyList(),
+    /** One in this many requests is a split. Take a number that makes splits happen until the end of a run. */
+    private val splitInterval: Int = 25,
 ) {
 
     val keys = listOf("a", "b", "c").map(Bytes::ofUtf8)
     private var valueCount = 0
 
-    /** Together they read every key that [next] uses. A page ends with its range. */
-    val readEverything: List<Request.ReadPage> =
-        (listOf(keys.first()) + splitKeys.filter { it > keys.first() && it < END }).map { Request.ReadPage(Scan(it, END, limit = 1_000)) }
+    /** Reads every key that [next] uses, from [start] on. A page ends with its range, so read on from where it says. */
+    fun readAll(start: Bytes = keys.first()) = Request.ReadPage(Scan(start, END, limit = 1_000))
 
     /** Returns a request, which may require a key to hold [seenValue]. */
-    fun next(seenValue: Bytes?): Request = when (random.nextInt(10)) {
+    fun next(seenValue: Bytes?): Request =
+        if (splitKeys.isNotEmpty() && random.nextInt(splitInterval) == 0) Request.Split(splitKeys.random()) else nextCall(seenValue)
+
+    private fun nextCall(seenValue: Bytes?): Request = when (random.nextInt(10)) {
         0, 1, 2 -> Request.Get(keys.random())
         3 -> Request.ReadPage(Scan(keys.random(), END, limit = 1 + random.nextInt(keys.size)))
         4, 5, 6 -> Request.Apply(Write(listOf(Mutation.Put(keys.random(), newValue()))))

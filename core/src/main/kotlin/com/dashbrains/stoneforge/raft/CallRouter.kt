@@ -2,27 +2,23 @@ package com.dashbrains.stoneforge.raft
 
 import com.dashbrains.stoneforge.Consistency
 import com.dashbrains.stoneforge.StoreException
-import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.storage.AppliedState
+import com.dashbrains.stoneforge.storage.OutsideRangeException
 import io.microraft.executor.RaftNodeExecutor
 import java.util.Random
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 
-private const val TICK_MILLIS = 100L
-
-/** Long enough for a new leader to take over. That took 3 to 6 seconds in 400 simulated elections. */
-private const val CALL_TICKS = 80
-private const val BEST_EFFORT_TICKS = 10
-
 /**
- * Answers the calls made on this node, whichever node leads. It passes writes to the leader. All
+ * Answers the calls made on this node, whichever node leads. It passes writes and splits to the leader. All
  * reads use this node's own data. A strong read first waits until [LeaderChecks] calls that data
  * current. The router also serves the requests of other nodes while this node leads.
  *
- * Everything except [write] and [read] runs on [executor].
+ * Calls fail with [OutsideRangeException] once this node knows that the range does not hold their keys.
+ *
+ * Everything except [change] and [read] runs on [executor].
  */
 internal class CallRouter(
     private val nodeId: String,
@@ -36,30 +32,32 @@ internal class CallRouter(
     private val calls = mutableSetOf<RoutedCall<*>>()
     private val checks = LeaderChecks(nodeId, raft, random, ownData::appliedIndex, send)
 
-    /** The writes that the leader has not answered, by the ID of the request. */
-    private val sentWrites = mutableMapOf<Long, WriteCall>()
+    /** The changes that the leader has not answered, by the ID of the request. */
+    private val sentChanges = mutableMapOf<Long, ChangeCall>()
     private var isTicking = false
 
     @Volatile
     private var isClosed = false
 
-    fun write(write: Write): CompletableFuture<WriteResult> = start(WriteCall(write))
+    fun change(change: LogOperation.Change, time: CallTime): CompletableFuture<WriteResult> = start(ChangeCall(change, time))
 
-    fun <T> read(consistency: Consistency, operation: (AppliedState) -> T): CompletableFuture<T> = when (consistency) {
-        Consistency.STRONG -> start(StrongRead(operation))
-        Consistency.BEST_EFFORT -> start(BestEffortRead(operation))
+    fun <T> read(consistency: Consistency, time: CallTime, operation: (AppliedState) -> T): CompletableFuture<T> = when (consistency) {
+        Consistency.STRONG -> start(StrongRead(operation, time))
+        Consistency.BEST_EFFORT -> start(BestEffortRead(operation, time))
         Consistency.EVENTUAL -> try {
             CompletableFuture.completedFuture(ownData.read(operation))
         } catch (failure: StoreException) {
             CompletableFuture.failedFuture(failure)
+        } catch (moved: OutsideRangeException) {
+            CompletableFuture.failedFuture(moved)
         }
     }
 
     fun receive(sender: String, message: ReplicaMessage.Call) {
         when (message) {
-            is ReplicaMessage.WriteRequest -> raft.replicate(message.write).whenComplete { result, failure ->
+            is ReplicaMessage.ChangeRequest -> raft.replicate(message.change).whenComplete { result, failure ->
                 val answer = if (failure == null) {
-                    ReplicaMessage.WriteAnswer(message.callId, result)
+                    ReplicaMessage.ChangeAnswer(message.callId, result)
                 } else {
                     ReplicaMessage.CallFailed(message.callId, hadNoEffect = failure is StoreException.Unavailable)
                 }
@@ -73,12 +71,12 @@ internal class CallRouter(
                 }
                 send(sender, answer)
             }
-            // The network can repeat an answer. Only the first one counts, because the write may have moved on.
-            is ReplicaMessage.WriteAnswer -> sentWrites.remove(message.callId)?.onAnswer(message.result)
+            // The network can repeat an answer. Only the first one counts, because the call may have moved on.
+            is ReplicaMessage.ChangeAnswer -> sentChanges.remove(message.callId)?.onAnswer(message.result)
             is ReplicaMessage.ReadIndex -> checks.onIndex(message.callId, message.index)
             is ReplicaMessage.CallFailed -> {
-                val write = sentWrites.remove(message.callId) ?: return checks.onFailure(message.callId)
-                write.onRefusal(message.hadNoEffect)
+                val change = sentChanges.remove(message.callId) ?: return checks.onFailure(message.callId)
+                change.onRefusal(message.hadNoEffect)
             }
         }
     }
@@ -113,7 +111,7 @@ internal class CallRouter(
     }
 
     /** A call that this node has not answered yet. */
-    private abstract inner class RoutedCall<T>(private var ticksLeft: Int) {
+    private abstract inner class RoutedCall<T>(private val time: CallTime) {
         val result = CompletableFuture<T>()
 
         fun start() {
@@ -123,11 +121,12 @@ internal class CallRouter(
                 executor.schedule(::tick, TICK_MILLIS, TimeUnit.MILLISECONDS)
             }
 
-            begin()
+            // A call that comes from another range may have used up its time there.
+            if (time.ticksLeft > 0) begin() else onTimeout()
         }
 
         fun onTick() {
-            if (--ticksLeft <= 0) onTimeout() else onWait()
+            if (--time.ticksLeft <= 0) onTimeout() else onWait()
         }
 
         protected abstract fun begin()
@@ -145,7 +144,7 @@ internal class CallRouter(
             result.complete(value)
         }
 
-        protected fun fail(failure: StoreException) {
+        protected fun fail(failure: RuntimeException) {
             forget()
             result.completeExceptionally(failure)
         }
@@ -155,23 +154,37 @@ internal class CallRouter(
         }
     }
 
-    private inner class WriteCall(private val write: Write) : RoutedCall<WriteResult>(CALL_TICKS) {
+    private inner class ChangeCall(private val change: LogOperation.Change, time: CallTime) : RoutedCall<WriteResult>(time) {
 
         /** The ID of the request that has no answer yet. */
         private var requestId: Long? = null
 
-        /** Whether the write can still take effect. It is never sent again while that is so. */
+        /** Whether the change can still take effect. It is never sent again while that is so. */
         private var isInDoubt = false
         private var isAttemptDue = false
+
+        /** Whether the leader found that the range does not hold the keys, so that only this node still has to learn it. */
+        private var isMoved = false
         private var lastFailure: Throwable? = null
 
         override fun begin() = attempt()
 
         override fun onWait() {
-            if (isAttemptDue) attempt()
+            if (isMoved) moveOn() else if (isAttemptDue) attempt()
         }
 
-        fun onAnswer(answer: WriteResult) = finish(answer)
+        fun onAnswer(answer: ChangeResult) {
+            requestId = null
+            isInDoubt = false
+
+            when (answer) {
+                is ChangeResult.Done -> finish(answer.result)
+                ChangeResult.KeysMoved -> {
+                    isMoved = true
+                    moveOn()
+                }
+            }
+        }
 
         fun onRefusal(hadNoEffect: Boolean) {
             requestId = null
@@ -182,7 +195,12 @@ internal class CallRouter(
 
         override fun forget() {
             super.forget()
-            requestId?.let(sentWrites::remove)
+            requestId?.let(sentChanges::remove)
+        }
+
+        /** Until this node has applied the split, it would only find the same range again. */
+        private fun moveOn() {
+            if (!ownData.holds(change.keys)) fail(OutsideRangeException())
         }
 
         private fun attempt() {
@@ -192,10 +210,10 @@ internal class CallRouter(
                 null -> isAttemptDue = true
                 nodeId -> {
                     isInDoubt = true
-                    raft.replicate(write).whenComplete { result, failure -> if (failure == null) finish(result) else onFailure(failure as StoreException) }
+                    raft.replicate(change).whenComplete { result, failure -> if (failure == null) onAnswer(result) else onFailure(failure as StoreException) }
                 }
                 else -> {
-                    isInDoubt = send(leader, ReplicaMessage.WriteRequest(openRequest(), write))
+                    isInDoubt = send(leader, ReplicaMessage.ChangeRequest(openRequest(), change))
                     isAttemptDue = !isInDoubt
                 }
             }
@@ -204,7 +222,7 @@ internal class CallRouter(
         /** Returns the ID for the next request. It stays the same until an answer arrives. */
         private fun openRequest(): Long = requestId ?: random.nextLong().also {
             requestId = it
-            sentWrites[it] = this
+            sentChanges[it] = this
         }
 
         private fun onFailure(failure: StoreException) {
@@ -216,8 +234,8 @@ internal class CallRouter(
         }
     }
 
-    private open inner class StrongRead<T>(private val operation: (AppliedState) -> T, ticks: Int = CALL_TICKS) :
-        RoutedCall<T>(ticks), WaitingRead {
+    private open inner class StrongRead<T>(private val operation: (AppliedState) -> T, time: CallTime) :
+        RoutedCall<T>(time), WaitingRead {
 
         override fun begin() = checks.join(this)
 
@@ -237,13 +255,15 @@ internal class CallRouter(
                 ownData.read(operation)
             } catch (failure: StoreException) {
                 return fail(failure)
+            } catch (moved: OutsideRangeException) {
+                return fail(moved)
             }
 
             finish(value)
         }
     }
 
-    private inner class BestEffortRead<T>(operation: (AppliedState) -> T) : StrongRead<T>(operation, BEST_EFFORT_TICKS) {
+    private inner class BestEffortRead<T>(operation: (AppliedState) -> T, time: CallTime) : StrongRead<T>(operation, time) {
 
         /** No leader can confirm the read at the moment. */
         override fun onCheckFailed() = finishWithOwnData()

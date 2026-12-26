@@ -1,12 +1,16 @@
 package com.dashbrains.stoneforge.raft
 
 import com.dashbrains.stoneforge.Bytes
+import com.dashbrains.stoneforge.Condition
 import com.dashbrains.stoneforge.Entry
 import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Write
+import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.storage.AppliedState
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
+import com.dashbrains.stoneforge.storage.NodeIdentity
+import com.dashbrains.stoneforge.storage.RangeList
 import com.dashbrains.stoneforge.storage.ReceivedFile
 import com.dashbrains.stoneforge.storage.copyAfterPowerLoss
 import org.junit.jupiter.api.io.TempDir
@@ -119,6 +123,29 @@ class ReplicatedStateMachineTest {
         }
     }
 
+    @Test
+    fun `a change has no effect if an earlier split moved one of its keys`() {
+        NodeDatabase.open(directory).use { database ->
+            NodeIdentity("n1", setOf("n1"), splitKeys = emptyList()).claim(database)
+            val machine = stateMachine(database)
+            assertEquals(ChangeResult.Done(WriteResult.Applied), machine.runOperation(1, put("value")))
+            assertEquals(ChangeResult.Done(WriteResult.Applied), machine.runOperation(2, LogOperation.Split(key, newRangeId = 9)))
+
+            val lower = Bytes.ofUtf8("a")
+            val both = Write(listOf(Mutation.Put(lower, lower)), listOf(Condition(key, Bytes.ofUtf8("value"))))
+            assertEquals(ChangeResult.KeysMoved, machine.runOperation(3, put("late")))
+            assertEquals(ChangeResult.KeysMoved, machine.runOperation(4, LogOperation.ApplyWrite(both)))
+            assertEquals(ChangeResult.KeysMoved, machine.runOperation(5, LogOperation.Split(key, newRangeId = 10)))
+            assertEquals(ChangeResult.Done(WriteResult.Applied), machine.runOperation(6, LogOperation.Split(Bytes.EMPTY, newRangeId = 11)))
+
+            val (first, second) = RangeList.read(database).map { AppliedState(database, it.range) }
+            assertEquals(listOf(1L, 9L), listOf(first, second).map { it.range.id })
+            assertEquals(6, first.appliedIndex)
+            assertEquals(null, first.get(lower))
+            assertEquals(Bytes.ofUtf8("value"), second.get(key))
+        }
+    }
+
     private fun writeReceivedFile(database: NodeDatabase, name: String, value: String) {
         val file = ReceivedFile(database.receivedDirectory.resolve(name))
         file.append(listOf(Entry(key, Bytes.ofUtf8(value))))
@@ -126,7 +153,7 @@ class ReplicatedStateMachineTest {
     }
 
     private fun stateMachine(database: NodeDatabase, onFailure: (Throwable) -> Unit = { throw it }) =
-        ReplicatedStateMachine(AppliedState(database, KeyRange.ALL), database.receivedDirectory, onFailure)
+        ReplicatedStateMachine(AppliedState(database, KeyRange.ALL), database.receivedDirectory, addRaftState = { _, _ -> }, onFailure)
 
     private fun put(value: String) = LogOperation.ApplyWrite(Write(listOf(Mutation.Put(key, Bytes.ofUtf8(value)))))
 }

@@ -26,7 +26,10 @@ class RangeDataTest {
 
     private val database by lazy { NodeDatabase.open(directory.resolve("original")) }
     private val ranges = KeyRange.cutAt(listOf("b", "m").map(::bytes))
-    private val states by lazy { statesIn(database) }
+    private val states by lazy {
+        NodeIdentity("n1", setOf("n1"), ranges.drop(1).map { it.start }).claim(database)
+        statesIn(database)
+    }
     private val ownKeys = listOf(listOf("", "a", "azz"), listOf("b", "b0", "lzz"), listOf("m", "z"))
 
     @AfterTest
@@ -60,9 +63,10 @@ class RangeDataTest {
         fillAll()
 
         for ((number, state) in states.withIndex()) {
-            state.openView().use { view -> assertEquals(StatePart(entries(*ownKeys[number].toTypedArray()), null), view.read(Bytes.EMPTY, maxBytes = 10_000)) }
+            val expected = StatePart(ranges[number].id, appliedIndex = 1, entries(*ownKeys[number].toTypedArray()), nextKey = null)
+            checkNotNull(state.openView(ranges[number].end)).use { view -> assertEquals(expected, view.read(Bytes.EMPTY, maxBytes = 10_000)) }
         }
-        states[0].openView().use { view -> assertEquals(null, view.read(bytes("azz"), maxBytes = 1).nextKey) }
+        checkNotNull(states[0].openView(ranges[0].end)).use { view -> assertEquals(null, view.read(bytes("azz"), maxBytes = 1).nextKey) }
     }
 
     @Test
@@ -86,7 +90,7 @@ class RangeDataTest {
         fillAll()
         database.sync()
         val file = receivedFile(1, "c")
-        states[1].replaceEntries(file)
+        states[1].replaceEntries(listOf(file))
         states[0].apply(2, Write(listOf(Mutation.Put(bytes("a"), bytes("new")))))
         database.sync()
         val copy = directory.resolve("copy")
@@ -148,8 +152,8 @@ class RangeDataTest {
     fun `refuses a key of another range`() {
         fillAll()
 
-        assertFailsWith<IllegalStateException> { states[0].get(bytes("b")) }
-        assertFailsWith<IllegalStateException> { states[0].scan(Scan(bytes("m"), end = null, limit = 1)) }
+        assertFailsWith<OutsideRangeException> { states[0].get(bytes("b")) }
+        assertFailsWith<OutsideRangeException> { states[0].scan(Scan(bytes("m"), end = null, limit = 1)) }
         assertFailsWith<IllegalStateException> { states[1].apply(9, Write(listOf(Mutation.Put(bytes("c"), Bytes.EMPTY), Mutation.Put(bytes("m"), Bytes.EMPTY)))) }
 
         assertEquals(ownKeys, states.map(::keysOf))
@@ -162,7 +166,7 @@ class RangeDataTest {
     }
 
     private fun receivedFile(number: Int, key: String): Path {
-        val path = database.receivedDirectory.resolve(ReceivedFile.nameOf(ranges[number], transferId = 1))
+        val path = database.receivedDirectory.resolve(ReceivedFile.nameOf(ranges[number], transferId = 1, number = 0))
         ReceivedFile(path).run {
             append(entries(key))
             finish()

@@ -74,11 +74,11 @@ class PeerConnectionsTest {
         startServer("n2")
         awaitMessage()
 
-        for (rangeId in 1..3) connections.send("n2", rangeId, ReplicaMessage.DataExpired(100L + rangeId))
+        for (rangeId in 1L..3L) connections.send("n2", rangeId, ReplicaMessage.DataExpired(100L + rangeId))
         val arrived = generateSequence { received.poll(5, TimeUnit.SECONDS) }
             .filter { (it.message as ReplicaMessage.DataExpired).transferId > 100 }.take(3).toList()
 
-        assertEquals(listOf(1, 2, 3), arrived.map { it.rangeId })
+        assertEquals(listOf(1L, 2L, 3L), arrived.map { it.rangeId })
         assertEquals(listOf(101L, 102L, 103L), arrived.map { (it.message as ReplicaMessage.DataExpired).transferId })
     }
 
@@ -187,5 +187,5 @@ class PeerConnectionsTest {
         server?.shutdownNow()?.awaitTermination(5, TimeUnit.SECONDS)
     }
 
-    private data class Received(val sender: String, val rangeId: Int, val message: ReplicaMessage)
+    private data class Received(val sender: String, val rangeId: Long, val message: ReplicaMessage)
 }

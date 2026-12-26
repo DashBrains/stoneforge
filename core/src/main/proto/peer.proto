@@ -11,14 +11,16 @@ option java_multiple_files = true;
 
 service Peer {
   // Carries messages in one direction. The receiver answers on its own stream.
-  // Replaces Send, whose messages named no range. An older node would take the messages of all
-  // ranges for those of its only one.
-  rpc SendToRanges(stream PeerMessage) returns (SendResponse);
+  // Replaces SendToRanges, whose messages named a range in a shorter field. An older node would not
+  // find any range in these.
+  rpc Deliver(stream PeerMessage) returns (SendResponse);
 }
 
 message SendResponse {}
 
 message PeerMessage {
+  reserved 12;
+
   string from = 1;
   // Lets a node reject messages meant for another one, for example after a wrong address.
   string to = 2;
@@ -32,12 +34,15 @@ message PeerMessage {
     ReadIndexRequestMessage read_index_request = 9;
     ReadIndexMessage read_index = 10;
     CallFailedMessage call_failed = 11;
+    SplitRequestMessage split_request = 15;
+    KeysMovedMessage keys_moved = 16;
   }
-  // The range whose replica gets the message. The first range has the number 1.
-  uint32 range_id = 12;
   // Depends on all split keys in the settings of the sender. If they differ from those of the
   // receiver, the two nodes disagree about which range holds a key.
   fixed64 split_keys_hash = 13;
+  // The range whose replica gets the message. The ranges from the settings count from 1. The others
+  // have random IDs.
+  fixed64 range_id = 14;
 }
 
 message RaftContent {
@@ -113,15 +118,23 @@ message ElectionResponse {
 message DataRequestMessage {
   fixed64 transfer_id = 1;
   bytes start = 2;
+  // Where the range ends on the node that asks. Absent for the last range. The range can end earlier
+  // on the sender, which then adds the ranges that follow, so that the whole answer covers these keys.
+  optional bytes end = 3;
 }
 
+// A part of the data. It never holds entries of two ranges.
 message DataMessage {
   fixed64 transfer_id = 1;
+  // The last log entry of the range below that the data holds.
   uint64 applied_index = 2;
   bytes start = 3;
   repeated DataEntry entries = 4;
-  // Absent after the last entry.
+  // Where the next part starts. Absent in the last one.
   optional bytes next_key = 5;
+  // The range that holds the entries. The first part with another range than the one before starts
+  // where that range starts.
+  fixed64 range_id = 6;
 }
 
 message DataEntry {
@@ -137,6 +150,17 @@ message DataExpiredMessage {
 message WriteRequestMessage {
   fixed64 call_id = 1;
   com.dashbrains.stoneforge.raft.WriteRecord write = 2;
+}
+
+// Asks the leader to split its range at a key. A WriteAnswerMessage tells that it did.
+message SplitRequestMessage {
+  fixed64 call_id = 1;
+  com.dashbrains.stoneforge.raft.SplitRecord split = 2;
+}
+
+// The write or split had no effect, because the range no longer holds one of its keys.
+message KeysMovedMessage {
+  fixed64 call_id = 1;
 }
 
 message WriteAnswerMessage {

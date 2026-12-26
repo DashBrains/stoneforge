@@ -44,7 +44,7 @@ class NodeDatabase private constructor(
     private val access = ReentrantReadWriteLock()
 
     /** By the ID of the range. Reads of a range hold its lock together, and a replacement of its data holds it alone. */
-    private val rangeAccess = ConcurrentHashMap<Int, ReentrantReadWriteLock>()
+    private val rangeAccess = ConcurrentHashMap<Long, ReentrantReadWriteLock>()
     private var isClosed = false
 
     /**

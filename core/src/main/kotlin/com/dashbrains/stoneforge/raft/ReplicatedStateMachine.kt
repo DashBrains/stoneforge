@@ -1,7 +1,10 @@
 package com.dashbrains.stoneforge.raft
 
+import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.storage.AppliedState
+import com.dashbrains.stoneforge.storage.KeyRange
 import io.microraft.statemachine.StateMachine
+import org.rocksdb.WriteBatch
 import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.nio.file.Files
@@ -20,6 +23,8 @@ private val logger = LoggerFactory.getLogger(ReplicatedStateMachine::class.java)
 internal class ReplicatedStateMachine(
     private val state: AppliedState,
     private val receivedDirectory: Path,
+    /** Adds what the Raft group of a new range starts with. */
+    private val addRaftState: (WriteBatch, KeyRange) -> Unit,
     private val onApplyFailure: (Throwable) -> Unit,
 ) : StateMachine {
 
@@ -51,19 +56,20 @@ internal class ReplicatedStateMachine(
         requireNoFailure()
         if (commitIndex <= state.appliedIndex) return
 
-        val file = stopOnFailure {
+        val files = stopOnFailure {
             val received = snapshotChunks.single() as? SnapshotContent.ReceivedData
             check(received != null && received.appliedIndex >= commitIndex) {
                 "the data ends at entry ${state.appliedIndex}, before the snapshot at $commitIndex"
             }
 
-            received.fileName?.let(receivedDirectory::resolve).also { state.replaceWith(it, received.appliedIndex) }
+            state.replaceWith(received.fileName?.let(receivedDirectory::resolve), received.appliedIndex, received.following, addRaftState)
+            received.fileNames.map(receivedDirectory::resolve)
         }
 
         try {
-            file?.let(Files::deleteIfExists)
+            files.forEach(Files::deleteIfExists)
         } catch (cause: IOException) {
-            logger.warn("could not delete {}, the next transfer tries again", file, cause)
+            logger.warn("could not delete received files, the next transfer tries again", cause)
         }
     }
 
@@ -77,8 +83,24 @@ internal class ReplicatedStateMachine(
 
         return stopOnFailure {
             when (operation) {
-                is LogOperation.ApplyWrite -> state.apply(index, operation.write)
+                is LogOperation.Change -> applyChange(index, operation)
                 LogOperation.NewTerm -> state.applyEmpty(index)
+            }
+        }
+    }
+
+    /** The range can have lost a key of the change to a split that is earlier in the log. */
+    private fun applyChange(index: Long, change: LogOperation.Change): ChangeResult {
+        if (change.keys.any { it !in state.range }) {
+            state.applyEmpty(index)
+            return ChangeResult.KeysMoved
+        }
+
+        return when (change) {
+            is LogOperation.ApplyWrite -> ChangeResult.Done(state.apply(index, change.write))
+            is LogOperation.Split -> {
+                if (change.key == state.range.start) state.applyEmpty(index) else state.split(index, change.key, change.newRangeId, addRaftState)
+                ChangeResult.Done(WriteResult.Applied)
             }
         }
     }
