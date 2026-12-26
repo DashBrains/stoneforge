@@ -1,6 +1,11 @@
 {
   "schema": 1,
   "packs": {
+    "agent-workflow": {
+      "version": "1.0.0",
+      "sha256": "c7a84ac7a8a7a6d1d6d212ced8276b9224b88090d993745093d6ec8cdc1549d2",
+      "source": "atlas"
+    },
     "core": {
       "version": "1.2.0",
       "sha256": "fccc961e9005b4ee559c750916d415b0eb2a331ab6b91916d4eafe4d1e348b68",
