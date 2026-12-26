@@ -11,12 +11,13 @@ Stoneforge is a distributed RocksDB. It keeps an ordered key-value store on thre
 
 - The store supports `get`, `getMany`, `scan` and an atomic `write` that can require keys to hold expected values.
 - The cluster acknowledges a write after a majority of nodes has it on disk.
-- Every node accepts every read and write, whichever node leads.
+- A cluster can split its keys into fixed ranges, each with its own leader. See [ranges](#ranges).
+- Every node accepts every read and write, whichever node leads the range.
 - By default, a read sees every write acknowledged before the read started. A read can ask for less, see [read consistency](#read-consistency).
 - A node that crashes or loses power recovers from its own disk and catches up with the others.
-- The log stays short. A node that was offline too long to catch up from the log fetches the data from the leader.
+- Each range keeps its log short. A node that was offline too long to catch up from the log of a range fetches the data of that range from its leader.
 
-The tests run three replicas in one process, cut their power, drop their messages and split their network. Another test runs three nodes in separate processes and stops, kills or freezes them while clients use them. It runs once with servers and once with applications that have a node inside. All these tests check that the writes and strong reads of the clients fit one correct order of operations.
+The tests run three or five nodes with up to five ranges in one process, cut their power, drop their messages and split their network. Another test runs three nodes with three ranges in separate processes and stops, kills or freezes them while clients use them. It runs once with servers and once with applications that have a node inside. All these tests check that the writes and strong reads of the clients fit one correct order of operations.
 
 ## The API
 
@@ -31,7 +32,7 @@ interface KeyValueStore {
 
 `StoneforgeNode` implements it inside a JVM process that is itself a node of the cluster. `RemoteStore` in the `client` module implements it for clients of a server. It moves on to another server when one cannot answer, and it repeats calls that had no effect.
 
-`getMany` returns the values of the first keys and always at least one. An answer ends early at about 1 MiB of values, and one from a `RemoteStore` also at 1,024 keys or 4 MiB of keys. The values can come from different moments. `RemoteStore` already sends single `get` calls that wait for the same server together, so most applications need no change.
+`getMany` returns the values of the first keys and always at least one. An answer ends early at about 1 MiB of values, or before a key whose range does not answer. An answer from a `RemoteStore` also ends at 1,024 keys or 4 MiB of keys. The values can come from different moments. `RemoteStore` already sends single `get` calls that wait for the same server together, so most applications need no change.
 
 The interface also has `put` and `delete`, which call `write` with one item. SQL, tables and schemas are out of scope. They belong in databases built on top of Stoneforge.
 
@@ -47,6 +48,14 @@ The answer to a `BEST_EFFORT` read does not say whether it can be outdated. No k
 
 The conditions of a write are always checked against the latest data, whatever the caller read with. Stoneforge has no transactions beyond one write. A database that builds them on top must use `STRONG` for every read in a transaction.
 
+### Ranges
+
+A server divides the keys into ranges with `split.keys`, and an application with `NodeOptions.splitKeys`. Without split keys, one range holds all keys. Each range has its own leader, so different nodes can lead different ranges. Nothing spreads the leaders over the nodes yet.
+
+All keys of a write must lie in one range, also those of its conditions. Otherwise the write fails with `StoreException.CrossesRanges` and has no effect.
+
+A `scan` page ends with its range and can be empty. Continue from `nextKey` until it is `null`.
+
 ## Current limits
 
 | Limit | Reason |
@@ -56,7 +65,8 @@ The conditions of a write are always checked against the latest data, whatever t
 | A node can stay behind if the store is large and writes never slow down. | A node has to fetch all data between two snapshots. See the [design](docs/design.md#limits). |
 | The member list is fixed when the cluster is created. | Replacing a node has no design yet. |
 | Nodes and clients must all run the same version. | Rolling upgrades have no design yet. |
-| All keys live in one range. | Splitting comes after the first three-node milestone. |
+| The ranges are fixed when the cluster is created. | Splitting a range while the cluster runs has no design yet. |
+| A node refuses a data directory from an earlier version. Start with an empty one. | There is no migration between storage formats. |
 
 ## Run three servers
 
@@ -89,7 +99,8 @@ server/build/install/server/bin/server n1.properties
 | `data.dir` | Where this node keeps its data. |
 | `client.address` | Where this node serves clients. |
 | `member.<id>` | Where the node `<id>` listens for other nodes. |
-| `snapshot.entries` | How many log entries a node collects before it shortens its log. The default is 50,000. The node also keeps them in memory. |
+| `split.keys` | The keys at which a new range starts, in ascending order and separated by commas. Each is ASCII text, or hex after `0x`. Every node needs the same keys, and they cannot change once the cluster is created. Without this setting there is one range. |
+| `snapshot.entries` | How many log entries each range collects before it shortens its log. The default is 50,000. The node also keeps them in memory, so set a smaller number when there are many ranges. |
 
 Connect from Kotlin with the client addresses of the nodes. One is enough, but with more the client can move on when a server is down:
 
@@ -121,7 +132,7 @@ benchmark/build/install/benchmark/bin/benchmark workloads=write,read-strong seco
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `servers` | `127.0.0.1:7101`, `:7102` and `:7103` | The client addresses, as `host:port` separated by commas. |
-| `workloads` | all | Any of `write`, `write-batch`, `read-strong`, `read-best-effort`, `read-eventual` and `scan-strong`. |
+| `workloads` | all | Any of `write`, `write-batch`, `read-strong`, `read-best-effort`, `read-eventual` and `scan-strong`. `write-batch` writes random keys, so it needs a cluster with one range. |
 | `clients` | `1,100,1000` | How many clients call at the same time. The tool runs every workload once for each number. |
 | `connections` | `12` | How many `RemoteStore` instances the clients share. Each one uses a single server. |
 | `keys` | `100000` | How many keys the calls choose from. |
@@ -134,7 +145,7 @@ benchmark/build/install/benchmark/bin/benchmark workloads=write,read-strong seco
 
 ## Run a node inside an application
 
-Each of the three applications starts one node. Give every node the same members.
+Each of the three applications starts one node. Give every node the same members and the same split keys, if any.
 
 ```kotlin
 val members = mapOf(
@@ -149,7 +160,7 @@ node.put(Bytes.ofUtf8("key"), Bytes.ofUtf8("value")).whenComplete { result, fail
 }
 ```
 
-The nodes choose a leader within a few seconds after two of them have started. A write or a strong read waits up to eight seconds for a leader and then fails with `Unavailable`. Such a call had no effect, so the application can repeat it. A write whose answer got lost fails with `OutcomeUnknown`. It may or may not take effect.
+Each range gets a leader within a few seconds after two nodes have started. A write or a strong read waits up to eight seconds for a leader and then fails with `Unavailable`. Such a call had no effect, so the application can repeat it. A write whose answer got lost fails with `OutcomeUnknown`. It may or may not take effect.
 
 Close the node before the application ends. A node that is killed instead recovers on its next start. If `node.stopped` completes and you did not close the node, its storage failed. Close it and start a new one. Do not call `close` in a callback of the node, because the node cannot wait for its own thread.
 
