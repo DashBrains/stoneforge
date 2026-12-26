@@ -161,7 +161,14 @@ internal class DataReceiver(
     /** Gives up. MicroRaft's next offer, which may come from another leader, starts a new transfer. */
     private fun abandon(current: Transfer) {
         transfer = null
-        current.pieces.forEach { it.file.discard() }
+
+        for (piece in current.pieces) {
+            try {
+                piece.file.discard()
+            } catch (failure: IOException) {
+                logger.warn("could not delete a received file of range {}, the next transfer tries again", state.range.label, failure)
+            }
+        }
     }
 
     private fun InstallSnapshotRequest.with(content: SnapshotContent): InstallSnapshotRequest {

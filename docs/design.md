@@ -47,7 +47,7 @@ Each range elects its own leader, so different nodes can lead different ranges. 
 | `write` | Needs all its keys in one range, also those of its conditions. It otherwise fails with `CrossesRanges` and has no effect. |
 | `split` | Goes to the range that holds the key. If a range starts there already, it succeeds at once. |
 
-`CrossesRanges` names the first split key that separates the keys, so a caller can cut the write there and send two.
+`CrossesRanges` names a split key that separates the keys, so a caller can cut the write there and send two. Another split key can still separate the keys of one half.
 
 ### Splitting a range
 

@@ -98,7 +98,7 @@ The experiment says nothing about ranges with much data, slow networks or severa
 
 The split keys in the settings make the first ranges. After that, a caller splits a range at a key. The split goes through the log of that range, so every replica cuts it at the same point between two writes. The old range keeps its ID and the lower half, and the new one gets the rest without moving data.
 
-The node that proposes a split picks a random ID of 64 bits. A counter would need one range or node that hands out IDs. Every node holds every range, so there is no central list of ranges either. This has to change once a node can hold only some of them.
+The node that proposes a split picks a random ID of 64 bits. Nothing checks that the ID is new. With a million ranges, the chance that any two of them share an ID is about 3 in 100 million. A counter would need one range or node that hands out IDs. Every node holds every range, so there is no central list of ranges either. This has to change once a node can hold only some of them.
 
 The settings keep the first split keys, and every message between nodes carries a hash of them. Without it, two nodes with different settings could give one ID to different ranges, and no single node could notice.
 

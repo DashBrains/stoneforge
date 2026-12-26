@@ -14,6 +14,8 @@ import io.microraft.model.message.InstallSnapshotRequest
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
 import java.util.Random
+import kotlin.io.path.createDirectories
+import kotlin.io.path.deleteExisting
 import kotlin.io.path.fileSize
 import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.name
@@ -223,6 +225,23 @@ class DataTransferTest {
 
         assertEquals(emptyList(), passedOn)
         assertNotEquals(id, lastRequest().transferId)
+    }
+
+    @Test
+    fun `the receiver drops every file of a transfer even if one of them cannot be deleted`() {
+        receiver.onOffer(offer(snapshotIndex = 5))
+        val id = lastRequest().transferId
+        receiver.onData("n1", data(id, 7, start = "", "a", next = "m"))
+        val first = database.receivedDirectory.listDirectoryEntries().single()
+        receiver.onData("n1", data(id, 1, start = "m", "m", next = "z", rangeId = 7))
+        assertEquals(2, database.receivedDirectory.listDirectoryEntries().size)
+        // A directory that is not empty cannot be deleted like a file.
+        first.deleteExisting()
+        first.resolve("inside").createDirectories()
+
+        receiver.onExpired("n1", ReplicaMessage.DataExpired(id))
+
+        assertEquals(listOf(first), database.receivedDirectory.listDirectoryEntries())
     }
 
     @Test

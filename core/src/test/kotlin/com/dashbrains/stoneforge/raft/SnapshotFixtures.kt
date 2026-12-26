@@ -8,17 +8,24 @@ import io.microraft.model.message.InstallSnapshotRequest
 private val models = DefaultRaftModelFactory()
 private val nodes = listOf("n1", "n2", "n3").map(::NodeId)
 
-internal val testMembers: RaftGroupMembersView =
+internal val testMembers = membersView(nodes)
+
+internal fun membersView(nodes: List<NodeId>): RaftGroupMembersView =
     models.createRaftGroupMembersViewBuilder().setLogIndex(0).setMembers(nodes).setVotingMembers(nodes).build()
 
-internal fun snapshotChunk(index: Long, term: Int, content: SnapshotContent = SnapshotContent.AppliedData): SnapshotChunk =
+internal fun snapshotChunk(
+    index: Long,
+    term: Int,
+    content: SnapshotContent = SnapshotContent.AppliedData,
+    members: RaftGroupMembersView = testMembers,
+): SnapshotChunk =
     models.createSnapshotChunkBuilder()
         .setIndex(index)
         .setTerm(term)
         .setOperation(content)
         .setSnapshotChunkIndex(0)
         .setSnapshotChunkCount(1)
-        .setGroupMembersView(testMembers)
+        .setGroupMembersView(members)
         .build()
 
 /** The message with which the leader [sender] offers its snapshot. */

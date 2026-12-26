@@ -105,7 +105,7 @@ class SeveralRangesTest {
         for (other in listOf(emptyList(), splitKeys.take(1), splitKeys + Bytes.ofUtf8("x"))) {
             assertFailsWith<IllegalStateException> { StoneforgeNode.start(options.copy(splitKeys = other)) }
         }
-        for (invalid in listOf(splitKeys.reversed(), splitKeys + splitKeys.last(), listOf(Bytes.EMPTY))) {
+        for (invalid in listOf(splitKeys.reversed(), splitKeys + splitKeys.last(), listOf(Bytes.EMPTY), listOf(Bytes.of(ByteArray(Write.MAX_BYTES) { 1 })))) {
             assertFailsWith<IllegalArgumentException> { options.copy(splitKeys = invalid) }
         }
 

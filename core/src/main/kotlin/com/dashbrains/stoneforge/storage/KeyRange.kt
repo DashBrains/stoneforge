@@ -1,6 +1,8 @@
 package com.dashbrains.stoneforge.storage
 
 import com.dashbrains.stoneforge.Bytes
+import com.dashbrains.stoneforge.Write
+import com.dashbrains.stoneforge.entrySize
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 
@@ -42,10 +44,15 @@ internal data class KeyRange(val id: Long, val start: Bytes, val end: Bytes?) {
             var previous = Bytes.EMPTY
 
             for ((index, key) in splitKeys.withIndex()) {
+                requireShort(key)
                 require(key > previous) { "split keys must not be empty and must be in ascending order, but number ${index + 1} is not above the one before it" }
                 previous = key
             }
         }
+
+        /** The nodes send each other the ends of a range, so a split key has the same limit as a write. */
+        fun requireShort(splitKey: Bytes) =
+            require(entrySize(splitKey, null) <= Write.MAX_BYTES) { "a split key can hold up to ${Write.MAX_BYTES} bytes, got ${splitKey.size}" }
 
         /** Tells lists of split keys apart, so that nodes can compare theirs in every message. */
         fun fingerprint(splitKeys: List<Bytes>): Long {

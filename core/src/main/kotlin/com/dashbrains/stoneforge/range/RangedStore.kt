@@ -11,6 +11,7 @@ import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.entrySize
 import com.dashbrains.stoneforge.raft.CallTime
 import com.dashbrains.stoneforge.raft.RangeStore
+import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.MAX_ANSWER_BYTES
 import com.dashbrains.stoneforge.storage.OutsideRangeException
 import java.util.concurrent.CompletableFuture
@@ -100,7 +101,7 @@ internal class RangedStore(private val rangeOf: (Bytes) -> RangeStore) : KeyValu
 
     override fun split(key: Bytes): CompletableFuture<Unit> {
         require(key != Bytes.EMPTY) { "a split needs a key that is not empty, because the first range starts there" }
-        require(entrySize(key, null) <= Write.MAX_BYTES) { "a split key can hold up to ${Write.MAX_BYTES} bytes, got ${key.size}" }
+        KeyRange.requireShort(key)
         val time = CallTime()
 
         return untilHeld {
