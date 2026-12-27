@@ -38,7 +38,6 @@ internal class SimulatedClients(
     private val loop = cluster.loop
     private val random = cluster.random
     private val requests = RandomRequests(random, splitKeys = splitKeys)
-    private var stepCount = 0L
     private var stopping = false
 
     init {
@@ -70,11 +69,11 @@ internal class SimulatedClients(
 
         while (start != null) {
             val request = requests.readAll(start)
-            val call = Call(request, start = stepCount++)
+            val call = Call(request, start = loop.historyStep())
             val page = cluster.await(cluster.runningNodes.random().store.scan(request.scan))
 
             call.response = page
-            call.end = stepCount++
+            call.end = loop.historyStep()
             history += call
             start = page.nextKey
         }
@@ -129,7 +128,7 @@ internal class SimulatedClients(
     }
 
     private fun attemptStrong(node: SimulatedCluster.Node, requests: List<Request>, consistency: Consistency) {
-        val calls = requests.map { Call(it, start = stepCount++) }
+        val calls = requests.map { Call(it, start = loop.historyStep()) }
         history += calls
         var settled = false
 
@@ -142,7 +141,7 @@ internal class SimulatedClients(
             } else {
                 calls.zip(answers) { call, answer ->
                     call.response = answer
-                    call.end = stepCount++
+                    call.end = loop.historyStep()
                 }
                 // The answer ends before the first range that has none. A single range answers these few keys together.
                 val isComplete = answers.size == calls.size || node.replicas.ranges.size > 1 && answers.isNotEmpty()

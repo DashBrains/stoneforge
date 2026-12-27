@@ -53,9 +53,11 @@ The conditions of a write are always checked against the latest data, whatever t
 
 The setting `split.keys` of a server, or `NodeOptions.splitKeys` in an application, defines the first ranges. Without it, one range holds all keys. Each range has its own leader, and the nodes share the ranges out so that each leads about as many as the others.
 
-Call `split(key)` on any node or through `RemoteStore` to split a range while the cluster runs. The new range starts at `key`. If a range already starts there, the call succeeds and changes nothing, so you can repeat it safely. No range is split by itself, and ranges cannot be merged.
+Call `split(key)` on any node or through `RemoteStore` to split a range while the cluster runs. The new range starts at `key`. If a range already starts there, the call succeeds and changes nothing, so you can repeat it safely. By default, only callers split ranges. Ranges cannot be merged.
 
 All keys of a write must lie in one range, also those of its conditions. Otherwise the write fails with `StoreException.CrossesRanges` and has no effect. That also happens after a split between keys that you write together, so choose the split key with care.
+
+A range can also split by itself once it grows too large. Set `split.auto.max.bytes` on every server, or `NodeOptions.autoSplit` in every application. By default, such a split can fall between any two keys. If you write several keys together, also set a rule that keeps them in one range, either a prefix length or a delimiter. With the delimiter `/`, for example, all keys that start with `user1/` stay together. Use the same settings on every node. The first split keys and calls of `split` do not follow this rule.
 
 A `scan` page ends with its range and can be empty. Continue from `nextKey` until it is `null`.
 
@@ -68,7 +70,7 @@ A `scan` page ends with its range and can be empty. Continue from `nextKey` unti
 | A node can stay behind if the store is large and writes never slow down. | A node has to fetch all data between two snapshots. See the [design](docs/design.md#limits). |
 | The member list is fixed when the cluster is created. | Replacing a node has no design yet. |
 | Nodes and clients must all run the same version. | Rolling upgrades have no design yet. |
-| No range is split by itself, and ranges cannot be merged. | Both have no design yet. |
+| Ranges cannot be merged. If old keys are deleted and new ones always sort after them, automatic splits leave more and more empty ranges behind. | Merging has no design yet. |
 | A node refuses a data directory from an earlier version. Start with an empty one. | There is no migration between storage formats. |
 
 ## Run three servers
@@ -103,6 +105,9 @@ server/build/install/server/bin/server n1.properties
 | `client.address` | Where this node serves clients. |
 | `member.<id>` | Where the node `<id>` listens for other nodes. |
 | `split.keys` | The keys at which the first ranges are cut, in ascending order and separated by commas. Each is ASCII text, or hex after `0x`. Every node needs the same keys. Never change them, also not after a later split. Without this setting, the cluster starts with one range. |
+| `split.auto.max.bytes` | Splits a range once its keys and values take more bytes than this. A node checks a range only when it takes more than that in memory and in files. The files are compressed, so a range with repetitive data can first hold several times as much. Without this setting, only callers split ranges. With it, set a smaller `snapshot.entries`, because every new range keeps its own log entries in memory. |
+| `split.auto.prefix.bytes` | Keeps keys together that start with the same bytes, as many as this number says. A shorter key stands alone. |
+| `split.auto.delimiter` | Keeps keys together that are the same up to and including the first delimiter. A key without one stands alone. The delimiter is ASCII text, or hex after `0x`. Write a space at its start or end as hex. Set this or `split.auto.prefix.bytes`, not both. |
 | `snapshot.entries` | How many log entries each range collects before it shortens its log. The default is 50,000. The node also keeps them in memory, so set a smaller number when there are many ranges. |
 
 Connect from Kotlin with the client addresses of the nodes. One is enough, but with more the client can move on when a server is down:

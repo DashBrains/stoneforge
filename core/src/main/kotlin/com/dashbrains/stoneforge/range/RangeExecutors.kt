@@ -15,6 +15,7 @@ private val logger = LoggerFactory.getLogger(RangeExecutors::class.java)
 /**
  * Gives each range of a node a virtual thread, which runs the tasks of the range in order. While a
  * range waits for the disk, the others continue. All ranges share one timer for delayed tasks.
+ * Upkeep of the whole node has a thread of its own.
  *
  * MicroRaft's own executor keeps running delayed tasks after its shutdown, when the database may be
  * closed. This one does not.
@@ -26,15 +27,17 @@ internal class RangeExecutors(private val nodeId: String) {
         .apply { executeExistingDelayedTasksAfterShutdownPolicy = false }
 
     private val executors = CopyOnWriteArrayList<RangeExecutor>()
-    private val upkeep by lazy { RangeExecutor("stoneforge-$nodeId-upkeep").also(executors::add) }
 
-    /** Whether the caller is a range or upkeep task, or a callback that one of them completed. */
+    /** A platform thread, because upkeep can read much data. A virtual thread does not make room for the ranges meanwhile. */
+    private val upkeep by lazy { RangeExecutor("stoneforge-$nodeId-upkeep", Thread.ofPlatform().daemon()).also(executors::add) }
+
+    /** Whether the caller is a task of this node, or a callback that one of its tasks completed. */
     val isCurrentThread: Boolean get() = executors.any { it.isCurrentThread }
 
     /** Returns a new executor. Call this once for each range. */
     fun forRange(range: KeyRange): RaftNodeExecutor = RangeExecutor("stoneforge-$nodeId-range-${range.label}").also(executors::add)
 
-    /** Upkeep tasks share one virtual thread on the node. */
+    /** Returns the one executor for work that belongs to no single range. */
     fun forUpkeep(): RaftNodeExecutor = upkeep
 
     /** Runs the tasks already queued and returns whether they finished in time. */
@@ -46,14 +49,14 @@ internal class RangeExecutors(private val nodeId: String) {
         return (executors.map { it.thread } + timer).all { it.awaitTermination(deadline - System.nanoTime(), TimeUnit.NANOSECONDS) }
     }
 
-    private inner class RangeExecutor(name: String) : RaftNodeExecutor {
+    private inner class RangeExecutor(name: String, threads: Thread.Builder = Thread.ofVirtual()) : RaftNodeExecutor {
 
         /** The thread that runs the tasks now. The pool replaces it only if it dies. */
         @Volatile
         private var worker: Thread? = null
 
         val thread = ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, LinkedBlockingQueue()) { task ->
-            Thread.ofVirtual().name(name).unstarted(task).also { worker = it }
+            threads.name(name).unstarted(task).also { worker = it }
         }
 
         val isCurrentThread: Boolean get() = Thread.currentThread() === worker

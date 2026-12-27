@@ -1,7 +1,14 @@
 package com.dashbrains.stoneforge.simulation
 
+import com.dashbrains.stoneforge.AutoSplit
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.KeyValueStore
+import com.dashbrains.stoneforge.Scan
+import com.dashbrains.stoneforge.StoreException
+import com.dashbrains.stoneforge.WriteResult
+import com.dashbrains.stoneforge.history.Call
+import com.dashbrains.stoneforge.history.Request
+import com.dashbrains.stoneforge.raft.CallTime
 import com.dashbrains.stoneforge.raft.Replica
 import com.dashbrains.stoneforge.raft.ReplicaConfig
 import com.dashbrains.stoneforge.raft.ReplicaMessage
@@ -9,9 +16,13 @@ import com.dashbrains.stoneforge.raft.ReplicaRuntime
 import com.dashbrains.stoneforge.raft.ReplicaTransport
 import com.dashbrains.stoneforge.range.LeaderBalancer
 import com.dashbrains.stoneforge.range.NodeReplicas
+import com.dashbrains.stoneforge.range.RangeSplitter
+import com.dashbrains.stoneforge.range.SplitData
+import com.dashbrains.stoneforge.storage.AppliedState
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.NodeIdentity
+import com.dashbrains.stoneforge.storage.OutsideRangeException
 import com.dashbrains.stoneforge.storage.copyAfterPowerLoss
 import io.microraft.RaftConfig
 import io.microraft.executor.RaftNodeExecutor
@@ -22,6 +33,7 @@ import java.nio.file.Path
 import java.util.Random
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
+import kotlin.test.assertEquals
 
 /**
  * Nodes with real RocksDB databases, a virtual clock and an unreliable network.
@@ -38,6 +50,7 @@ internal class SimulatedCluster(
     /** Small, so that a node which is behind needs several messages to catch up. */
     private val maxLogBatchBytes: Int = 100,
     private val balanceLeaders: Boolean = false,
+    private val autoSplit: AutoSplit? = null,
 ) : AutoCloseable {
 
     val loop = EventLoop()
@@ -82,6 +95,7 @@ internal class SimulatedCluster(
     private val transferElections = mutableMapOf<Long, Leader>()
 
     val agreement = ReplicaAgreement()
+    val automaticSplits = mutableListOf<Call>()
 
     val runningNodes: List<Node> get() = nodeIds.mapNotNull(running::get)
 
@@ -157,6 +171,41 @@ internal class SimulatedCluster(
             node.balancer = balancer
             node.started.thenRun(balancer::start)
         }
+        autoSplit?.let { settings ->
+            // RocksDB's own estimate depends on when it compacts its files, so a seed would not replay exactly.
+            val estimate = { range: KeyRange -> AppliedState(node.database, range).scan(Scan(range.start, range.end, limit = 1_000)).entries.sumOf { it.key.size + it.value.size.toLong() } }
+            RangeSplitter(
+                maxRangeBytes = settings.maxRangeBytes,
+                replicas = node.replicas,
+                executor = node.executor,
+                clock = loop.clock,
+                estimate = estimate,
+                findSplit = { range, isWorthwhile -> SplitData(node.database).findSplit(range, settings, isWorthwhile) },
+                split = { replica, key -> recordSplit(settings, replica, key) },
+            ).start()
+        }
+    }
+
+    /** Records the proposal and its answer before the checker sees any client evidence of the split. */
+    private fun recordSplit(settings: AutoSplit, replica: Replica, key: Bytes): CompletableFuture<Unit> {
+        assertEquals(key, settings.keyGrouping.startOf(key), "the split key lies inside a group")
+        val call = Call(Request.Split(key), loop.historyStep())
+        automaticSplits += call
+
+        val split = replica.split(key, CallTime())
+        split.whenComplete { _, failure ->
+            when (failure) {
+                null -> {
+                    call.response = WriteResult.Applied
+                    call.end = loop.historyStep()
+                }
+                is StoreException.Unavailable, is OutsideRangeException -> automaticSplits -= call
+                is StoreException.OutcomeUnknown -> call.isOutcomeUnknown = true
+                else -> loop.after(0) { throw AssertionError("automatic split failed", failure) }
+            }
+        }
+
+        return split
     }
 
     fun crash(id: String) {

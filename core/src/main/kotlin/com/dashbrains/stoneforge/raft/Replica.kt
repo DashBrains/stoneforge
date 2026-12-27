@@ -100,6 +100,9 @@ internal class Replica private constructor(
 
     val leaderId: String? get() = local.leaderId
 
+    /** Whether this node believes that it leads the range. Another one can have taken over already. */
+    val isLeading: Boolean get() = hasStarted && isServing && leaderId == config.nodeId
+
     /** Whether this node leads and [target] could take over soon. */
     private fun canTransferLeadershipTo(target: String): CompletableFuture<Boolean> =
         node.report.thenApply { isServing && it.result.canTransferLeadershipTo(NodeId(target), runtime.clock.millis()) }

@@ -103,7 +103,7 @@ class RangeExecutorsTest {
     }
 
     @Test
-    fun `the node shares one virtual thread for upkeep and waits for it at shutdown`() {
+    fun `the node shares one platform thread for upkeep and waits for it at shutdown`() {
         val upkeep = executors.forUpkeep()
         assertSame(upkeep, executors.forUpkeep())
         val thread = CompletableFuture<Pair<Thread, Boolean>>()
@@ -118,7 +118,7 @@ class RangeExecutorsTest {
         assertTrue(executors.shutdown(timeoutSeconds = 10))
         val (worker, isKnown) = thread.get(10, TimeUnit.SECONDS)
         assertEquals("stoneforge-n1-upkeep", worker.name)
-        assertTrue(worker.isVirtual)
+        assertFalse(worker.isVirtual)
         assertTrue(isKnown)
     }
 }

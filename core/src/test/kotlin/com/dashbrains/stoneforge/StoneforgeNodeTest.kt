@@ -74,6 +74,30 @@ class StoneforgeNodeTest {
     }
 
     @Test
+    fun `an enabled node splits between groups on its upkeep thread`() {
+        val options = NodeOptions(
+            "a", localAddresses(listOf("a")), directory.resolve("a"),
+            autoSplit = AutoSplit(100, KeyGrouping.FixedPrefix(1)),
+        )
+        val node = StoneforgeNode.start(options).also { running["a"] = it }
+        val value = Bytes.of(ByteArray(55))
+        val write = Write(listOf("a1", "b1").map { Mutation.Put(Bytes.ofUtf8(it), value) })
+        assertEquals(WriteResult.Applied, node.write(write).get(10, TimeUnit.SECONDS))
+
+        val scan = Scan(Bytes.EMPTY, end = null, limit = 100)
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        var page: ScanPage
+        do {
+            page = node.scan(scan, Consistency.EVENTUAL).join()
+            if (page.nextKey != null) break
+            Thread.sleep(10)
+        } while (System.nanoTime() < deadline)
+
+        assertEquals(Bytes.ofUtf8("b"), page.nextKey)
+        assertEquals(listOf(Entry(Bytes.ofUtf8("a1"), value)), page.entries)
+    }
+
+    @Test
     fun `a closed node refuses calls and reports that it stopped`() {
         val node = start("n1")
         assertEquals(false, node.stopped.isDone)

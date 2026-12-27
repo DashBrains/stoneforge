@@ -1,7 +1,9 @@
 package com.dashbrains.stoneforge.simulation
 
+import com.dashbrains.stoneforge.AutoSplit
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Entry
+import com.dashbrains.stoneforge.KeyGrouping
 import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Scan
 import com.dashbrains.stoneforge.Write
@@ -56,17 +58,22 @@ class ClusterSimulationTest {
         val leadershipTransfers = runs.sumOf { it.leadershipTransferCount }
         val weakReads = runs.sumOf { it.weakReadCount }
         val splits = runs.sumOf { it.finalIndexes.first().size - 1 - it.splitKeys.size }
-        val repeatedSplits = runs.sumOf { run -> run.history.count { it.request is Request.Split && it.end != null } } - splits
+        val repeatedSplits = runs.sumOf { run ->
+            val acknowledged = run.manualSplits.filter { it.end != null }.map { (it.request as Request.Split).key }
+            acknowledged.size - (acknowledged.toSet() - run.splitKeys.toSet()).size
+        }
+        val automaticSplits = runs.sumOf { run -> run.automaticSplits.count { it.end != null } }
         val missedSplits = runs.sumOf { it.missedSplitTransferCount }
-        println("simulated $seedCount seeds: $acknowledged acknowledged calls, $unknown unknown outcomes, $weakReads weak reads, $crashes crashes, $transfers data transfers, $splits splits, $repeatedSplits repeated splits, $missedSplits transfers after a missed split, $leadershipTransfers leadership transfers during faults")
+        println("simulated $seedCount seeds: $acknowledged acknowledged calls, $unknown unknown outcomes, $weakReads weak reads, $crashes crashes, $transfers data transfers, $splits splits ($automaticSplits acknowledged automatic proposals), $repeatedSplits repeated splits, $missedSplits transfers after a missed split, $leadershipTransfers leadership transfers during faults")
         assertTrue(acknowledged > seedCount * 50, "too few calls succeeded to prove anything: $acknowledged")
         assertTrue(weakReads > seedCount * 10, "too few weak reads succeeded to prove anything: $weakReads")
         assertTrue(crashes > seedCount, "too few crashes to prove anything: $crashes")
         assertTrue(transfers >= seedCount, "too few data transfers to prove anything: $transfers")
-        // A few seeds can lack these. One in five has no splits at all.
+        // A few seeds can lack these. One in five has no manual splits.
         if (seedCount >= 20) {
             assertTrue(leadershipTransfers >= seedCount, "too few leadership transfers during faults to prove anything: $leadershipTransfers")
-            assertTrue(splits >= seedCount, "too few splits to prove anything: $splits")
+            assertTrue(automaticSplits * 10 >= seedCount, "too few automatic splits to prove anything: $automaticSplits")
+            assertTrue(splits - automaticSplits >= seedCount, "too few splits by clients to prove anything: $splits")
             assertTrue(repeatedSplits >= seedCount, "too few splits at a key where a range starts already: $repeatedSplits")
             assertTrue(missedSplits * 5 >= seedCount, "too few nodes fetched the data of a range that was split meanwhile: $missedSplits")
         }
@@ -74,8 +81,9 @@ class ClusterSimulationTest {
 
     @Test
     fun `replays a seed exactly`() {
-        val (first, second) = listOf(7L, 7L).parallelStream().map(::runWithFaults).toList()
+        val (first, second) = listOf(16L, 16L).parallelStream().map(::runWithFaults).toList()
 
+        assertTrue(first.automaticSplits.any { it.end != null }, "no range split by itself, so take another seed")
         assertEquals(first.history.map(Call::toString), second.history.map(Call::toString))
         assertEquals(first.finalStates, second.finalStates)
     }
@@ -187,7 +195,8 @@ class ClusterSimulationTest {
         val seed: Long,
         val nodeCount: Int,
         val splitKeys: List<Bytes>,
-        val history: List<Call>,
+        private val clientHistory: List<Call>,
+        val automaticSplits: List<Call>,
         val finalIndexes: List<Map<KeyRange, Long>>,
         val finalStates: List<List<Entry>>,
         val crashCount: Int,
@@ -196,6 +205,8 @@ class ClusterSimulationTest {
         val missedSplitTransferCount: Int,
         val leadershipTransferCount: Int,
     ) {
+        val manualSplits = clientHistory.filter { it.request is Request.Split }
+        val history = (clientHistory + automaticSplits).sortedBy(Call::start)
         var isLinearizable = false
     }
 
@@ -203,7 +214,7 @@ class ClusterSimulationTest {
      * Every fourth seed runs five nodes, where a minority of two can agree on writes that are later
      * overwritten. Every third seed has a single range. The others have a split key between the keys of
      * the clients, and some also have a range that starts between the filler entries and an empty one.
-     * In every fifth seed, the ranges stay as they are. In the others, the clients split them.
+     * In every fifth seed, the clients split no ranges. In every seventh, the ranges split by themselves.
      */
     private fun runWithFaults(seed: Long): Run {
         val splitKeys = when (seed % 3) {
@@ -212,8 +223,11 @@ class ClusterSimulationTest {
             else -> listOf("110", "b", "bb", "c")
         }.map(Bytes::ofUtf8)
 
-        return newCluster(seed, nodeCount = if (seed % 4 == 0L) 5 else 3, splitKeys, balanceLeaders = true)
-            .use { cluster -> runWithFaults(seed, splitKeys, cluster) }
+        val autoSplit = if (seed % 7 == 2L) AutoSplit(7, KeyGrouping.FixedPrefix(2)) else null
+
+        return newCluster(seed, nodeCount = if (seed % 4 == 0L) 5 else 3, splitKeys, balanceLeaders = true, autoSplit).use { cluster ->
+            runWithFaults(seed, splitKeys, cluster)
+        }
     }
 
     private fun runWithFaults(seed: Long, splitKeys: List<Bytes>, cluster: SimulatedCluster): Run {
@@ -237,7 +251,8 @@ class ClusterSimulationTest {
             seed = seed,
             splitKeys = splitKeys,
             nodeCount = cluster.nodeIds.size,
-            history = clients.history.toList(),
+            clientHistory = clients.history.toList(),
+            automaticSplits = cluster.automaticSplits.toList(),
             finalIndexes = cluster.runningNodes.filter { it.isRunning }.map { it.appliedIndexes },
             finalStates = cluster.runningNodes.map(::contents),
             crashCount = faults.crashCount,
@@ -252,6 +267,11 @@ class ClusterSimulationTest {
     private fun contents(node: SimulatedCluster.Node): List<Entry> =
         AppliedState(node.database, KeyRange.ALL).scan(Scan(Bytes.EMPTY, end = null, limit = 1_000)).entries
 
-    private fun newCluster(seed: Long, nodeCount: Int = 3, splitKeys: List<Bytes> = emptyList(), balanceLeaders: Boolean = false) =
-        SimulatedCluster(seed, Files.createTempDirectory(directory, "seed$seed-"), nodeCount, splitKeys, balanceLeaders = balanceLeaders)
+    private fun newCluster(
+        seed: Long,
+        nodeCount: Int = 3,
+        splitKeys: List<Bytes> = emptyList(),
+        balanceLeaders: Boolean = false,
+        autoSplit: AutoSplit? = null,
+    ) = SimulatedCluster(seed, Files.createTempDirectory(directory, "seed$seed-"), nodeCount, splitKeys, balanceLeaders = balanceLeaders, autoSplit = autoSplit)
 }

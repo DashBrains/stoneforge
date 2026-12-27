@@ -104,7 +104,7 @@ The settings keep the first split keys, and every message between nodes carries 
 
 User keys have no range prefix, so a split does not rewrite them. The log and the metadata of a range do start with its ID, because all ranges use the same log indexes.
 
-Splits happen only when a caller asks. Ranges cannot be merged.
+Ranges cannot be merged. [Decision 17](#17-the-leader-of-a-range-splits-it-by-size) adds splits that no caller asks for.
 
 ## 14. A node that missed a split gets all of its old range at once
 
@@ -131,3 +131,13 @@ A node that leads at least two ranges more than another hands one to it. Every n
 In CockroachDB, [each leaseholder also decides itself](https://docs.cockroachlabs.com/docs/stable/architecture/replication-layer) whether another replica should take over. In TiKV, [a scheduler in the separate Placement Driver](https://github.com/tikv/pd/blob/master/pkg/schedule/schedulers/balance_leader.go) decides, which would be another process to run.
 
 The nodes can act on slightly different views. Two of them can then give a range each to the same third node, and it hands one on. A random wait between checks makes that rare. The nodes count ranges and not load, so one busy range among many idle ones still weighs as much as the others. This has to change once a node can hold only some of the ranges, because a node then no longer knows all leaders.
+
+## 17. The leader of a range splits it by size
+
+The leader of a range counts its bytes once it takes more than a limit in memory and in files, and proposes a split through the log like a caller. In CockroachDB, [the node that serves a range also splits it](https://github.com/cockroachdb/cockroach/blob/master/pkg/kv/kvserver/split_queue.go) once it is larger than the limit. The leader has the data at hand, and no other process has to run.
+
+All keys of one write must lie in one range, so a split at a bad place breaks an application that worked before. Automatic splits are therefore off by default, and `KeyGrouping` lets the application say which keys belong together. HBase offers the same two rules, [a prefix of fixed length](https://hbase.apache.org/2.6/devapidocs/org/apache/hadoop/hbase/regionserver/KeyPrefixRegionSplitPolicy.html) and [a prefix up to a delimiter](https://hbase.apache.org/2.6/devapidocs/org/apache/hadoop/hbase/regionserver/DelimitedKeyPrefixRegionSplitPolicy.html). A function from the application would allow any rule, but a server has no place to load one from.
+
+The nodes do not compare these settings with each other. With different ones, the rule of the node that leads a range at that moment decides where it is cut. No data is lost then, but a write can fail with `CrossesRanges`.
+
+Load does not count. A small range that gets most of the calls is not split.

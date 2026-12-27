@@ -139,5 +139,5 @@ class NodeReplicasTest {
         return keys
     }
 
-    private fun runNode(data: Path, use: (NodeDatabase, NodeReplicas) -> Unit) = runSingleNode(identity, data, use)
+    private fun runNode(data: Path, use: (NodeDatabase, NodeReplicas) -> Unit) = runSingleNode(identity, data, use = use)
 }
