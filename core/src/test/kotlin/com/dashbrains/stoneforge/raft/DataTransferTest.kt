@@ -247,6 +247,22 @@ class DataTransferTest {
         assertEquals("n1", targets.last(), "it forgot what the leader could not do after the data had arrived")
     }
 
+    /** Asking the leader again would lead back to the same outdated voter each time. */
+    @Test
+    fun `the receiver asks the next voter when the data of one is too old`() {
+        val offer = snapshotOffer("n1", snapshotIndex = 10, term = 1, membersView(listOf("n1", "n2", "n3", "n4").map(::NodeId)))
+        receiver.onOffer(offer)
+        receiver.onExpired("n1", ReplicaMessage.DataExpired(lastRequest().transferId))
+        receiver.onOffer(offer)
+        assertEquals("n3", targets.last())
+
+        receiver.onData("n3", data(lastRequest().transferId, 9, start = "", "a", next = null))
+
+        assertEquals("n4", targets.last())
+        receiver.onData("n4", data(lastRequest().transferId, 10, start = "", "a", next = null))
+        assertEquals(10, assertIs<SnapshotContent.ReceivedData>(passedOn.single().snapshotChunk?.operation).appliedIndex)
+    }
+
     /** The network delivers the first request again after the sender has lost the transfer and applied a split. */
     @Test
     fun `the receiver never mixes data from before and after a split`() = NodeDatabase.open(directory.resolve("behind")).use { behind ->

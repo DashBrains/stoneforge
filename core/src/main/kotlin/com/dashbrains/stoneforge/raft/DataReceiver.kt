@@ -49,7 +49,7 @@ internal class DataReceiver(
     /** The last data given to MicroRaft, which may not have installed it yet. */
     private var handedOver: SnapshotContent.ReceivedData? = null
 
-    /** The nodes that did not have the data or stopped sending it since the last transfer that worked. */
+    /** The nodes that could not help since the last transfer that worked. Their data was missing or too old, or they went silent. */
     private val unableSources = mutableSetOf<String>()
 
     /** Handles the message that would carry the snapshot's content. MicroRaft repeats it until it is answered. */
@@ -181,12 +181,17 @@ internal class DataReceiver(
         val own = current.pieces.first()
         val following = current.pieces.drop(1).map { it.toReceivedRange() }
         val received = SnapshotContent.ReceivedData(own.appliedIndex, own.storedFileName, following)
+        val latest = current.offer
         transfer = null
-        unableSources.clear()
         handedOver = received
+        when {
+            received.appliedIndex >= latest.snapshotIndex -> unableSources.clear()
+            // Unlike the leader, this one may stay behind, so the next request goes to another voter.
+            current.source != latest.sender.nodeId -> unableSources += current.source
+        }
         logger.info("received data of range {} as of entry {} from {}", state.range.label, received.appliedIndex, current.source)
 
-        onOffer(current.offer)
+        onOffer(latest)
     }
 
     /** Gives up. MicroRaft's next offer, which may come from another leader, starts a new transfer. */

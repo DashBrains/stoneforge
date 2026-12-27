@@ -29,7 +29,7 @@ internal fun snapshotChunk(
         .build()
 
 /** The message with which the leader [sender] offers its snapshot. */
-internal fun snapshotOffer(sender: String, snapshotIndex: Long, term: Int): InstallSnapshotRequest =
+internal fun snapshotOffer(sender: String, snapshotIndex: Long, term: Int, members: RaftGroupMembersView = testMembers): InstallSnapshotRequest =
     models.createInstallSnapshotRequestBuilder()
         .setGroupId(raftGroupId(1))
         .setSender(NodeId(sender))
@@ -40,7 +40,7 @@ internal fun snapshotOffer(sender: String, snapshotIndex: Long, term: Int): Inst
         .setTotalSnapshotChunkCount(1)
         .setSnapshotChunk(snapshotChunk(snapshotIndex, term = 1))
         .setSnapshottedMembers(emptyList())
-        .setGroupMembersView(testMembers)
+        .setGroupMembersView(members)
         .setQuerySequenceNumber(0)
         .setFlowControlSequenceNumber(0)
         .build()
