@@ -12,8 +12,12 @@ import java.util.Random
 import java.util.concurrent.TimeUnit
 
 /** Runs the only node of a cluster with real threads on the files in [data], and stops it after [use]. */
-internal fun runSingleNode(identity: NodeIdentity, data: Path, use: (NodeDatabase, NodeReplicas) -> Unit) = NodeDatabase.open(data).use { database ->
-    val executors = RangeExecutors("n1")
+internal fun runSingleNode(
+    identity: NodeIdentity,
+    data: Path,
+    executors: RangeExecutors = RangeExecutors("n1"),
+    use: (NodeDatabase, NodeReplicas) -> Unit,
+) = NodeDatabase.open(data).use { database ->
     val replicas = NodeReplicas.open(identity, database) { range, onRangesAdded ->
         val runtime = ReplicaRuntime(executors.forRange(range), ReplicaTransport { _, _ -> false }, Clock.systemUTC(), Random())
         Replica.open(ReplicaConfig("n1", setOf("n1"), range), database, runtime, onRangesAdded)

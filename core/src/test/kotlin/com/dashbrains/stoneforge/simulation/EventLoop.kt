@@ -13,6 +13,7 @@ internal class EventLoop {
 
     private val events = PriorityQueue(compareBy(Event::timeMillis, Event::sequence))
     private var nextSequence = 0L
+    private var nextHistoryStep = 0L
 
     var nowMillis = 1_000_000L
         private set
@@ -22,6 +23,9 @@ internal class EventLoop {
         override fun getZone(): ZoneId = ZoneOffset.UTC
         override fun withZone(zone: ZoneId): Clock = this
     }
+
+    /** Puts client calls and automatic split proposals in the same history order. */
+    fun historyStep(): Long = nextHistoryStep++
 
     fun after(delayMillis: Long, action: () -> Unit) {
         events += Event(nowMillis + delayMillis, nextSequence++, action)

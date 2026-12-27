@@ -4,7 +4,7 @@ This page describes what the code does today. The [roadmap](roadmap.md) lists wh
 
 ## Overview
 
-The keys are cut into ranges. A caller can split a range while the cluster runs. Each node holds a copy of every range. A `Replica` is the copy of one range on one node. It has its own MicroRaft node, which agrees with the other nodes on an ordered log of the writes to that range. All replicas of a node share one RocksDB database, which stores the logs and the resulting data.
+The keys are cut into ranges. A range can be split while the cluster runs. Each node holds a copy of every range. A `Replica` is the copy of one range on one node. It has its own MicroRaft node, which agrees with the other nodes on an ordered log of the writes to that range. All replicas of a node share one RocksDB database, which stores the logs and the resulting data.
 
 ```text
 KeyValueStore (get, scan, write, split)
@@ -51,7 +51,7 @@ Each range elects its own leader, so different nodes can lead different ranges. 
 
 ### Splitting a range
 
-`split(key)` cuts the range that holds `key`. The old range keeps its ID, its log and the keys below `key`. A new range starts at `key`. Nothing splits a range by itself, and no split can be undone.
+`split(key)` cuts the range that holds `key`. The old range keeps its ID, its log and the keys below `key`. A new range starts at `key`. No split can be undone.
 
 1. The node that the caller asked picks a random ID of 64 bits for the new range. It sends the split to the leader, as it would send a write.
 2. The split is an entry in the log of the old range. It holds the key and the new ID.
@@ -83,9 +83,21 @@ A target that is down or far behind would make writes wait until MicroRaft gives
 
 A target can still stall for a second or more after it was asked. It can then win its election late, after the old leader has accepted writes again. Such a write can end with `OutcomeUnknown`, as after any other change of leader. If a third node is copying the data of the range from the old leader, it starts again with the new one.
 
+### Automatic splits
+
+With `NodeOptions.autoSplit`, the nodes also split ranges that grow too large. `RangeSplitter` runs on every node and looks only at the ranges that this node leads. It proposes a split in the same way as a caller, so nothing else in the cluster has to know about it.
+
+Once a second, it asks RocksDB how many bytes each of its ranges takes in memory and in files. That reads no user data. If a range takes more than the limit, `SplitData` reads its keys and the sizes of its values in order, about 1 MiB at a time. Stored bytes can also be old versions and deleted keys, so only this count decides. RocksDB compresses the files, so a range with repetitive data can grow to several times the limit before anyone counts.
+
+`SplitSearch` picks the place. It cuts where the first part holds about half of the limit, and stops reading soon after it has passed the limit. A range that is far too large therefore loses one part after the other, and a search that finds a place does not read all of it. Each part must hold at least a tenth of the limit.
+
+`KeyGrouping` says which keys belong together. An automatic split falls only between two groups. A range that holds one large group stays as it is, and its leader logs a warning.
+
+A search that leads to no split can have read a lot for nothing. The next one in that range waits 30 seconds, then twice as long each time, up to an hour. It also waits until the range has changed, unless the search failed because RocksDB could not read. A node searches one range at a time and starts no other search while a split is running. If the leader changes during a split, the new leader finds the range as large as before.
+
 ### Threads
 
-Each range runs its tasks in order on a virtual thread of its own. While one range waits for the disk, the others continue. Raft, all writes and all strong and best-effort reads of a range run on its thread. An eventual read runs on the thread of its caller. One more virtual thread per node shares out the leaders. One timer thread per node starts the delayed tasks.
+Each range runs its tasks in order on a virtual thread of its own. While one range waits for the disk, the others continue. Raft, all writes and all strong and best-effort reads of a range run on its thread. An eventual read runs on the thread of its caller. One more thread per node shares out the leaders and looks for ranges to split. It is a platform thread, because a long read on a virtual one can hold up the ranges of a node with few processors. While it reads a range, it hands over no leaders. One timer thread per node starts the delayed tasks.
 
 The ranges of a node start together, and the node is ready once all have recovered. If one range stops because its storage failed or it could not apply an entry, the node stops all of them. That includes ranges that a split has just added.
 
@@ -224,18 +236,18 @@ Servers and clients must run the same version.
 - A node must finish fetching the data of a range before its leader takes the next snapshot. Otherwise it starts over. A large range under constant heavy writes can therefore keep a node behind. If the range was split meanwhile, the node fetches the data of the new ranges in the same transfer.
 - Each node also holds the log entries since the last snapshot of each range in memory, up to 50,000 for every range by default. With many ranges, set a smaller number.
 - The member list is fixed when the cluster is created.
-- Ranges can be split but not merged, and no range is split by itself.
+- Ranges can be split but not merged. If old keys are deleted and new ones always sort after them, automatic splits leave more and more empty ranges behind. Each still costs memory, a log and heartbeats.
 - The nodes share out the leaders by number. They do not look at how much load a range has.
 
 ## How it is tested
 
 `ClusterSimulationTest` runs three or five nodes with one, two or five ranges on real RocksDB files with simulated time and network. Each seed produces one repeatable run. Clients read and write a few keys on random nodes while nodes lose power and the network splits, and drops, repeats or delays messages. To simulate power loss, the test copies the database files without unsynced bytes.
 
-The test checks that the recorded writes and strong reads are linearizable. One order of operations must explain every answer. A read of several keys counts as one read for each key, because its values can come from different moments. Clients also split ranges, some of them twice at the same key. A split is a call in the recorded history like any other. A page must end where its range ends at that moment, and a write over a boundary must be refused and have no effect. The checker therefore accepts an old boundary only until the split has been answered, and a new one only after it has started. Some runs have no splits. Best-effort reads must pass the same check once the faults are over. Before that, they and eventual reads must be answered in time and show data that some node held. The test also checks that the replicas of a range hold the same data whenever they reach the same log entry.
+The test checks that the recorded writes and strong reads are linearizable. One order of operations must explain every answer. A read of several keys counts as one read for each key, because its values can come from different moments. Clients also split ranges, some of them twice at the same key. A split is a call in the recorded history like any other. A page must end where its range ends at that moment, and a write over a boundary must be refused and have no effect. The checker therefore accepts an old boundary only until the split has been answered, and a new one only after it has started. Some runs have no splits. In one of seven, ranges also split by themselves, and the test records each of these splits as a call. Best-effort reads must pass the same check once the faults are over. Before that, they and eventual reads must be answered in time and show data that some node held. The test also checks that the replicas of a range hold the same data whenever they reach the same log entry.
 
 The simulated cluster takes a snapshot every 20 entries and sends one key per message. Nodes therefore fetch data often. Other writes land while they do.
 
-`RangeSimulationTest` uses the same cluster for single cases with several ranges, such as a node that fell behind in only one of them. `SplitSimulationTest` does the same for splits. It crashes a node that missed one or two splits at many moments while it catches up, and it loses the only node that had applied a split.
+`RangeSimulationTest` uses the same cluster for single cases with several ranges, such as a node that fell behind in only one of them. `AutomaticSplitTest` fills a range until it splits by itself. `SplitSimulationTest` does the same for splits that a caller asks for. It crashes a node that missed one or two splits at many moments while it catches up, and it loses the only node that had applied a split.
 
 `ProcessClusterTest` runs three nodes with three ranges in separate processes with real clocks and connections. The clients split these ranges while they read and write. It ends them with SIGKILL, one at a time or all together, stops the leader with SIGTERM and freezes the leader with SIGSTOP while clients read and write. The test fails if no other node takes over from the frozen leader, or if a process stops by itself. The same check then decides whether the answers are linearizable. A killed process does not lose what it handed to the operating system, so this test says nothing about power loss.
 

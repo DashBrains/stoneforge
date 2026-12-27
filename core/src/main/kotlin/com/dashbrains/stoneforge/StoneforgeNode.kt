@@ -10,6 +10,8 @@ import com.dashbrains.stoneforge.raft.ReplicaTransport
 import com.dashbrains.stoneforge.range.LeaderBalancer
 import com.dashbrains.stoneforge.range.NodeReplicas
 import com.dashbrains.stoneforge.range.RangeExecutors
+import com.dashbrains.stoneforge.range.RangeSplitter
+import com.dashbrains.stoneforge.range.SplitData
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.NodeIdentity
@@ -30,7 +32,7 @@ private val logger = LoggerFactory.getLogger(StoneforgeNode::class.java)
 
 private const val STOP_TIMEOUT_SECONDS = 30L
 
-/** The settings of one node. Every node of a cluster needs the same [members] and [splitKeys]. */
+/** The settings of one node. Every node of a cluster needs the same [members], [splitKeys] and [autoSplit]. */
 data class NodeOptions(
     val nodeId: String,
     /** The address of every node, this one included. Only the nodes themselves connect to it. */
@@ -45,6 +47,8 @@ data class NodeOptions(
      * cut ranges later. All keys of one write must lie in one range.
      */
     val splitKeys: List<Bytes> = emptyList(),
+    /** Splits ranges that grow too large. Without it, only a caller splits a range. */
+    val autoSplit: AutoSplit? = null,
 ) {
     init {
         require(nodeId in members) { "node $nodeId is not one of the members ${members.keys}" }
@@ -144,6 +148,18 @@ class StoneforgeNode private constructor(
                 )
                 replicas.stopped.thenRun(balancer::close)
                 balancer.start()
+
+                options.autoSplit?.let { settings ->
+                    val data = SplitData(database)
+                    RangeSplitter(
+                        maxRangeBytes = settings.maxRangeBytes,
+                        replicas = replicas,
+                        executor = executors.forUpkeep(),
+                        clock = clock,
+                        estimate = data::estimate,
+                        findSplit = { range, isWorthwhile -> data.findSplit(range, settings, isWorthwhile) },
+                    ).start()
+                }
 
                 return StoneforgeNode(database, executors, connections, replicas, balancer, server)
             } catch (failure: Throwable) {

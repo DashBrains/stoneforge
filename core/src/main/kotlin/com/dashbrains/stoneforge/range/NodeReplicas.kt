@@ -27,7 +27,10 @@ internal class NodeReplicas private constructor(private val nodeId: String, rang
 
     /** Guards the change of [table] together with [isStopping]. */
     private val lock = Any()
-    private var isStopping = false
+
+    @Volatile
+    var isStopping = false
+        private set
 
     @Volatile
     private var table = ReplicaTable(ranges.map { opener.open(it, ::add) })
@@ -39,10 +42,13 @@ internal class NodeReplicas private constructor(private val nodeId: String, rang
     val stopped = CompletableFuture<Unit>()
 
     /** In the order of their keys. */
-    val ranges: List<KeyRange> get() = table.replicas.map(Replica::range)
+    val ranges: List<KeyRange> get() = all.map(Replica::range)
+
+    /** In the order of their keys. */
+    val all: List<Replica> get() = table.replicas
 
     /** A snapshot for upkeep. It includes ranges added by splits. */
-    fun activeReplicas(): List<Replica> = synchronized(lock) { if (isStopping) emptyList() else table.replicas }
+    fun activeReplicas(): List<Replica> = if (isStopping) emptyList() else all
 
     init {
         table.replicas.forEach(::stopAllAfter)
