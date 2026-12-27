@@ -18,7 +18,7 @@ Stoneforge is a distributed RocksDB: an ordered key-value store replicated with 
 
 ## Working commands and validation
 
-- `./gradlew build` compiles everything and runs every test. CI runs the same command.
+- `./gradlew build` compiles everything and runs every test. CI runs the same tasks in two jobs, one of them for the tests of `microraft`.
 - `./gradlew :core:test --tests '*RocksRaftStoreTest'` runs one test class.
 - `./gradlew :core:test --tests '*ClusterSimulationTest' -Pstoneforge.simulation.seeds=N` checks N simulated histories. Add `-Pstoneforge.simulation.firstSeed=S` with `seeds=1` to replay seed S.
 - A task is done when a test shows the behavior working. Empty interfaces and placeholder modules do not count.
