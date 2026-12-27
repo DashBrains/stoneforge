@@ -2,7 +2,10 @@ package com.dashbrains.stoneforge
 
 import com.dashbrains.stoneforge.network.MAX_MESSAGE_BYTES
 import com.dashbrains.stoneforge.network.PeerConnections
+import com.dashbrains.stoneforge.network.PeerDirectory
+import com.dashbrains.stoneforge.network.PeerRefusals
 import com.dashbrains.stoneforge.network.PeerService
+import com.dashbrains.stoneforge.network.describeCluster
 import com.dashbrains.stoneforge.raft.Replica
 import com.dashbrains.stoneforge.raft.ReplicaConfig
 import com.dashbrains.stoneforge.raft.ReplicaRuntime
@@ -13,6 +16,7 @@ import com.dashbrains.stoneforge.range.RangeExecutors
 import com.dashbrains.stoneforge.range.RangeSplitter
 import com.dashbrains.stoneforge.range.SplitData
 import com.dashbrains.stoneforge.storage.KeyRange
+import com.dashbrains.stoneforge.storage.KnownPeers
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.NodeIdentity
 import io.grpc.Server
@@ -21,41 +25,16 @@ import io.microraft.RaftConfig
 import io.opentelemetry.api.OpenTelemetry
 import org.slf4j.LoggerFactory
 import java.net.InetSocketAddress
-import java.nio.file.Path
 import java.security.SecureRandom
 import java.time.Clock
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 
 private val logger = LoggerFactory.getLogger(StoneforgeNode::class.java)
 
 private const val STOP_TIMEOUT_SECONDS = 30L
-
-/** The settings of one node. Every node of a cluster needs the same [members], [splitKeys] and [autoSplit]. */
-data class NodeOptions(
-    val nodeId: String,
-    /** The address of every node, this one included. Only the nodes themselves connect to it. */
-    val members: Map<String, InetSocketAddress>,
-    val dataDirectory: Path,
-    /** How many log entries a range collects before it shortens its log. The node also keeps that many in memory. */
-    val snapshotEntryCount: Int = 50_000,
-    val openTelemetry: OpenTelemetry = OpenTelemetry.noop(),
-    /**
-     * Where a new range starts in a new cluster, in ascending order. Without any, one range holds all
-     * keys. This setting cannot change once the cluster has been created. Use [KeyValueStore.split] to
-     * cut ranges later. All keys of one write must lie in one range.
-     */
-    val splitKeys: List<Bytes> = emptyList(),
-    /** Splits ranges that grow too large. Without it, only a caller splits a range. */
-    val autoSplit: AutoSplit? = null,
-) {
-    init {
-        require(nodeId in members) { "node $nodeId is not one of the members ${members.keys}" }
-        require(snapshotEntryCount > 0) { "a snapshot needs at least one entry, got $snapshotEntryCount" }
-        KeyRange.requireValid(splitKeys)
-    }
-}
 
 /**
  * A running member of a cluster. It keeps one copy of the store and accepts every call, whichever
@@ -65,6 +44,7 @@ class StoneforgeNode private constructor(
     private val database: NodeDatabase,
     private val executors: RangeExecutors,
     private val connections: PeerConnections,
+    private val knownPeers: KnownPeers,
     private val replicas: NodeReplicas,
     private val balancer: LeaderBalancer,
     private val server: Server,
@@ -74,7 +54,7 @@ class StoneforgeNode private constructor(
 
     /**
      * Completes when the node no longer takes part in the cluster, because of [close] or because
-     * its storage failed. Close a failed node and start a new one, which recovers from the disk.
+     * it failed. The node logs the reason it stops.
      */
     val stopped: CompletableFuture<Unit> get() = replicas.stopped.copy()
 
@@ -97,73 +77,124 @@ class StoneforgeNode private constructor(
         if (isClosed) return
 
         balancer.close()
-        server.shutdownNow().awaitTermination(timeoutSeconds, TimeUnit.SECONDS)
-        release(replicas, executors, connections, database, timeoutSeconds)
+        stopServer(server, timeoutSeconds)
+        release(replicas, executors, connections, knownPeers, database, timeoutSeconds)
         isClosed = true
     }
 
     companion object {
         /** Opens the node's data and joins the cluster. The other nodes may start later. */
         fun start(options: NodeOptions): StoneforgeNode {
-            val identity = NodeIdentity(options.nodeId, options.members.keys, options.splitKeys.toList())
-            val splitKeysHash = KeyRange.fingerprint(identity.splitKeys)
             val database = NodeDatabase.open(options.dataDirectory)
             val executors = RangeExecutors(options.nodeId)
-            val connections = PeerConnections(options.nodeId, options.members, splitKeysHash)
+            var connections: PeerConnections? = null
+            var knownPeers: KnownPeers? = null
             var replicas: NodeReplicas? = null
+            var server: Server? = null
 
             try {
+                val identity = options.claimIdentity(database)
+                val splitKeysHash = KeyRange.fingerprint(identity.splitKeys)
+                val peers = KnownPeers(database)
+                knownPeers = peers
+                val directory = PeerDirectory(
+                    settings = options.members,
+                    contacts = identity.contacts,
+                    members = { replicas?.members().orEmpty() },
+                    useContacts = { !identity.isFounder && replicas?.all.orEmpty().none { it.appliedIndex > 0 } },
+                )
+                val failed = AtomicBoolean()
+                val refusals = PeerRefusals(voters = { replicas?.voters().orEmpty() }) {
+                    val running = checkNotNull(replicas)
+                    if (!running.isStopping && failed.compareAndSet(false, true)) {
+                        logger.error(
+                            "Node {} was refused by a majority of its known voters, so start the machine as a new node with an empty directory and a new ID and replace the old ID with it.",
+                            identity.nodeId,
+                        )
+                        running.stop()
+                    }
+                }
+                val transportConnections = PeerConnections(
+                    options.nodeId, identity.instanceId, directory, splitKeysHash, System::nanoTime, refusals::record,
+                )
+                connections = transportConnections
                 val raft = raftConfig(options)
                 val random = SecureRandom()
                 val clock = Clock.systemUTC()
-                replicas = NodeReplicas.open(identity, database) { range, onRangesAdded ->
-                    val transport = ReplicaTransport { target, message -> connections.send(target, range.id, message) }
+                val running = NodeReplicas.open(identity, database) { range, onRangesAdded ->
+                    val transport = ReplicaTransport { target, message -> transportConnections.send(target, range.id, message) }
 
                     Replica.open(
-                        ReplicaConfig(options.nodeId, options.members.keys, range, raft),
+                        ReplicaConfig(options.nodeId, identity.members, range, raft),
                         database,
                         ReplicaRuntime(executors.forRange(range), transport, clock, random, options.openTelemetry),
                         onRangesAdded,
                     )
                 }
-                replicas.start().join()
+                replicas = running
+                running.start().join()
 
-                val peerService = PeerService(options.nodeId, options.members.keys, splitKeysHash, receiver = replicas::receive)
+                val peerService = PeerService(
+                    nodeId = options.nodeId,
+                    founders = identity.members,
+                    directory = directory,
+                    knownPeers = peers,
+                    splitKeysHash = splitKeysHash,
+                    description = {
+                        val current = directory.currentMembers()
+                        if (!running.isStopping && identity.nodeId in current) describeCluster(identity, options.members, current) else null
+                    },
+                    onStorageFailure = { failure ->
+                        if (!running.isStopping && failed.compareAndSet(false, true)) {
+                            logger.error("node {} is stopping because it could not record a peer", identity.nodeId, failure)
+                            running.stop()
+                        }
+                    },
+                    receiver = running::receive,
+                )
                 val address = options.members.getValue(options.nodeId)
-                val server = NettyServerBuilder.forAddress(InetSocketAddress(address.hostString, address.port))
+                val peerServer = NettyServerBuilder.forAddress(InetSocketAddress(address.hostString, address.port))
                     .addService(peerService)
                     .maxInboundMessageSize(MAX_MESSAGE_BYTES)
                     .permitKeepAliveTime(1, TimeUnit.SECONDS)
                     .build()
-                    .start()
+                server = peerServer
+                peerServer.start()
                 logger.info("node {} listens for other nodes on {}", options.nodeId, address)
 
+                val upkeep = executors.forUpkeep()
                 val balancer = LeaderBalancer(
                     nodeId = identity.nodeId,
-                    replicas = replicas::activeReplicas,
-                    executor = executors.forUpkeep(),
+                    replicas = running::activeReplicas,
+                    executor = upkeep,
                     clock = clock,
                     random = random,
                 )
-                replicas.stopped.thenRun(balancer::close)
+                running.stopped.thenRun {
+                    balancer.close()
+                    transportConnections.close()
+                    peerServer.shutdownNow()
+                }
+                transportConnections.start(upkeep)
                 balancer.start()
 
                 options.autoSplit?.let { settings ->
                     val data = SplitData(database)
                     RangeSplitter(
                         maxRangeBytes = settings.maxRangeBytes,
-                        replicas = replicas,
-                        executor = executors.forUpkeep(),
+                        replicas = running,
+                        executor = upkeep,
                         clock = clock,
                         estimate = data::estimate,
                         findSplit = { range, isWorthwhile -> data.findSplit(range, settings, isWorthwhile) },
                     ).start()
                 }
 
-                return StoneforgeNode(database, executors, connections, replicas, balancer, server)
+                return StoneforgeNode(database, executors, transportConnections, peers, running, balancer, peerServer)
             } catch (failure: Throwable) {
                 try {
-                    release(replicas, executors, connections, database, STOP_TIMEOUT_SECONDS)
+                    server?.let { stopServer(it, STOP_TIMEOUT_SECONDS) }
+                    release(replicas, executors, connections, knownPeers, database, STOP_TIMEOUT_SECONDS)
                 } catch (cleanupFailure: Exception) {
                     failure.addSuppressed(cleanupFailure)
                 }
@@ -171,10 +202,17 @@ class StoneforgeNode private constructor(
             }
         }
 
+        private fun stopServer(server: Server, timeoutSeconds: Long) {
+            check(server.shutdownNow().awaitTermination(timeoutSeconds, TimeUnit.SECONDS)) {
+                "the peer server did not stop within $timeoutSeconds seconds"
+            }
+        }
+
         private fun release(
             replicas: NodeReplicas?,
             executors: RangeExecutors,
-            connections: PeerConnections,
+            connections: PeerConnections?,
+            knownPeers: KnownPeers?,
             database: NodeDatabase,
             timeoutSeconds: Long,
         ) {
@@ -185,10 +223,11 @@ class StoneforgeNode private constructor(
                 throw IllegalStateException("the node is still busy after $timeoutSeconds seconds", busy)
             }
             val isIdle = executors.shutdown(timeoutSeconds)
-            connections.close()
+            connections?.close()
 
             // Closing the database under a running task would crash the JVM.
             check(isIdle) { "the node did not stop in time, so its database stays open" }
+            knownPeers?.close()
             database.close()
         }
 

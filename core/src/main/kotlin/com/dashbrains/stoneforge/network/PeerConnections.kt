@@ -1,17 +1,24 @@
 package com.dashbrains.stoneforge.network
 
+import com.dashbrains.stoneforge.network.proto.DescribeRequest
+import com.dashbrains.stoneforge.network.proto.DescribeResponse
 import com.dashbrains.stoneforge.network.proto.PeerGrpc
 import com.dashbrains.stoneforge.network.proto.PeerMessage
 import com.dashbrains.stoneforge.network.proto.SendResponse
+import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
 import com.dashbrains.stoneforge.raft.ReplicaMessage
+import com.dashbrains.stoneforge.storage.toPeerAddresses
 import io.grpc.ConnectivityState
-import io.grpc.ManagedChannel
+import io.grpc.Status
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder
 import io.grpc.stub.ClientCallStreamObserver
 import io.grpc.stub.StreamObserver
+import io.microraft.executor.RaftNodeExecutor
 import org.slf4j.LoggerFactory
 import java.net.InetSocketAddress
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 private val logger = LoggerFactory.getLogger(PeerConnections::class.java)
 
@@ -24,6 +31,7 @@ const val MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 
 private const val MAX_WAITING_BYTES = 16 * 1024 * 1024
 private const val RECONNECT_SECONDS = 1L
+private const val PROBE_TIMEOUT_SECONDS = 5L
 /** How long a connection may be silent before gRPC checks it. gRPC raises lower values to 10 seconds. */
 private const val KEEP_ALIVE_SECONDS = 10L
 private const val KEEP_ALIVE_TIMEOUT_SECONDS = 5L
@@ -34,81 +42,208 @@ private const val KEEP_ALIVE_TIMEOUT_SECONDS = 5L
  */
 internal class PeerConnections(
     private val nodeId: String,
-    addresses: Map<String, InetSocketAddress>,
+    private val instanceId: Long,
+    private val directory: PeerDirectory,
     /** See [PeerMessage.getSplitKeysHash]. */
     private val splitKeysHash: Long,
+    private val nanoTime: () -> Long,
+    private val onResponse: (String, Refusal) -> Unit,
 ) : AutoCloseable {
 
-    private val connections = (addresses - nodeId).mapValues { (peerId, address) -> Connection(peerId, address) }
+    /** Guards the changes of [connections]. Sending over one that exists does not need it. */
+    private val lock = Any()
+    private val connections = ConcurrentHashMap<String, Connection>()
+
+    @Volatile
+    private var isClosed = false
+
+    /** Follows the members from now on, also when no range sends anything to them. */
+    fun start(executor: RaftNodeExecutor) {
+        if (isClosed) return
+
+        executor.schedule({
+            refresh()
+            start(executor)
+        }, RECONNECT_SECONDS, TimeUnit.SECONDS)
+    }
+
+    fun refresh() {
+        val (current, retired) = synchronized(lock) {
+            if (isClosed) return
+
+            val addresses = directory.reachableMembers() - nodeId
+            val retired = connections.values.filter { !it.isAt(addresses[it.peerId]) }
+            retired.forEach { connections.remove(it.peerId) }
+            for ((id, address) in addresses) {
+                if (address != null && !connections.containsKey(id)) {
+                    connections[id] = Connection(id, address)
+                }
+            }
+            connections.values.toList() to retired
+        }
+
+        retired.forEach(Connection::close)
+        current.forEach(Connection::probeWhenReady)
+
+        val strangers = directory.takeStrangers()
+        if (strangers.isNotEmpty()) current.forEach { it.askAbout(strangers) }
+    }
 
     /** Returns false if the message will certainly not arrive. */
-    fun send(target: String, rangeId: Long, message: ReplicaMessage): Boolean = connections.getValue(target).send(rangeId, message)
+    fun send(target: String, rangeId: Long, message: ReplicaMessage): Boolean {
+        val connection = connections[target] ?: connect(target) ?: return false
 
-    override fun close() = connections.values.forEach { it.channel.shutdownNow() }
+        return connection.send(rangeId, message)
+    }
 
-    private inner class Connection(private val peerId: String, address: InetSocketAddress) {
-        val channel: ManagedChannel = NettyChannelBuilder.forAddress(address.hostString, address.port)
+    /** Does not wait for the next [refresh], because a new member waits for its first message. */
+    private fun connect(target: String): Connection? = synchronized(lock) {
+        if (isClosed || target == nodeId) return null
+
+        connections[target] ?: directory.reachableAddress(target)?.let { address -> Connection(target, address).also { connections[target] = it } }
+    }
+
+    override fun close() {
+        val retired = synchronized(lock) {
+            isClosed = true
+            connections.values.toList().also { connections.clear() }
+        }
+
+        retired.forEach(Connection::close)
+    }
+
+    private inner class Connection(val peerId: String, private val address: InetSocketAddress) {
+        private val channel = NettyChannelBuilder.forAddress(address.hostString, address.port)
             .usePlaintext()
             .keepAliveTime(KEEP_ALIVE_SECONDS, TimeUnit.SECONDS)
             .keepAliveTimeout(KEEP_ALIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .build()
 
-        private var stream: OpenStream? = null
-        private var lastReconnect = System.nanoTime()
+        /** gRPC request observers need one writer at a time. Response callbacks never take this monitor. */
+        private val sendLock = Any()
+        private val stream = AtomicReference<OpenStream?>()
+        private var lastReconnect = nanoTime()
+        private var nextProbe = true
+        private var refusedAt: Long? = null
 
-        @Synchronized
-        fun send(rangeId: Long, message: ReplicaMessage): Boolean {
-            val open = stream
-            val requests = (if (open == null) openStream() else open.requests?.takeIf { it.isReady }) ?: return false
+        fun isAt(other: InetSocketAddress?): Boolean = other != null && address.hostString == other.hostString && address.port == other.port
 
-            requests.onNext(
-                PeerMessageCodec.encode(rangeId, message).setFrom(nodeId).setTo(peerId).setSplitKeysHash(splitKeysHash).build(),
+        fun close() {
+            channel.shutdownNow()
+        }
+
+        fun probeWhenReady() = synchronized(sendLock) {
+            if (stream.get() == null && nextProbe) probe()
+        }
+
+        /** The answer comes later. Without one, the strangers send again and are asked about again. */
+        fun askAbout(strangers: Set<String>) {
+            if (channel.getState(false) != ConnectivityState.READY) return
+
+            PeerGrpc.newStub(channel).withDeadlineAfter(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS).describe(
+                DescribeRequest.getDefaultInstance(),
+                object : StreamObserver<DescribeResponse> {
+                    override fun onNext(value: DescribeResponse) = directory.introduce(strangers, value.membersList.toPeerAddresses())
+
+                    override fun onError(cause: Throwable) = logger.debug("node {} got no list of the members from {}", nodeId, peerId, cause)
+
+                    override fun onCompleted() = Unit
+                },
             )
+        }
+
+        fun send(rangeId: Long, message: ReplicaMessage): Boolean = synchronized(sendLock) {
+            val current = stream.get()
+            if (current == null && nextProbe) {
+                probe()
+                return false
+            }
+
+            val open = if (current == null) openStream(probe = false) else current.takeIf { !it.probe && it.requests?.isReady == true }
+            val requests = open?.requests ?: return false
+            if (open.isFinished) return false
+
+            requests.onNext(envelope(PeerMessageCodec.encode(rangeId, message)))
 
             return true
         }
 
-        private fun openStream(): ClientCallStreamObserver<PeerMessage>? {
+        private fun probe() {
+            val requests = openStream(probe = true)?.requests ?: return
+
+            requests.onNext(envelope(PeerMessage.newBuilder()))
+            requests.onCompleted()
+        }
+
+        private fun envelope(message: PeerMessage.Builder): PeerMessage =
+            message.setFrom(nodeId).setTo(peerId).setSplitKeysHash(splitKeysHash).setInstanceId(instanceId).build()
+
+        private fun openStream(probe: Boolean): OpenStream? {
+            val lastRefusal = refusedAt
+            if (lastRefusal != null && nanoTime() - lastRefusal < TimeUnit.SECONDS.toNanos(RECONNECT_SECONDS)) return null
             val state = channel.getState(true)
             if (state == ConnectivityState.TRANSIENT_FAILURE) reconnectSoon()
             if (state != ConnectivityState.READY) return null
 
-            logger.info("node {} connected to {}", nodeId, peerId)
-            // Stored before the call starts, because the call can fail at once.
-            val opened = OpenStream()
-            stream = opened
-            opened.requests = PeerGrpc.newStub(channel).withOnReadyThreshold(MAX_WAITING_BYTES).deliver(opened)
-                as ClientCallStreamObserver<PeerMessage>
+            val opened = OpenStream(probe)
+            stream.set(opened)
+            var stub = PeerGrpc.newStub(channel).withOnReadyThreshold(MAX_WAITING_BYTES)
+            if (opened.probe) stub = stub.withDeadlineAfter(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            opened.requests = stub.deliver(opened) as ClientCallStreamObserver<PeerMessage>
+            if (!opened.probe) logger.info("node {} connected to {}", nodeId, peerId)
 
-            return opened.requests.takeIf { stream === opened }
+            return opened.takeIf { stream.get() === it }
         }
 
         /** Left alone, gRPC waits up to two minutes before it tries again, and a restarted node would miss all messages. */
         private fun reconnectSoon() {
-            val now = System.nanoTime()
+            val now = nanoTime()
             if (now - lastReconnect < TimeUnit.SECONDS.toNanos(RECONNECT_SECONDS)) return
 
             lastReconnect = now
             channel.resetConnectBackoff()
         }
 
-        @Synchronized
-        private fun forget(closed: OpenStream, reason: String?) {
-            if (stream !== closed) return
-
-            stream = null
-            logger.info("node {} lost its connection to {}: {}", nodeId, peerId, reason)
-        }
-
-        /** Notices when the stream ends. The other node sends nothing on it. */
-        private inner class OpenStream : StreamObserver<SendResponse> {
+        private inner class OpenStream(val probe: Boolean) : StreamObserver<SendResponse> {
             var requests: ClientCallStreamObserver<PeerMessage>? = null
+            private var response: Refusal? = null
 
-            override fun onNext(value: SendResponse) = Unit
+            @Volatile
+            var isFinished = false
+                private set
 
-            override fun onError(cause: Throwable) = forget(this, cause.message)
+            override fun onNext(value: SendResponse) {
+                response = value.refusal
+                isFinished = true
+            }
 
-            override fun onCompleted() = forget(this, reason = "closed by the other node")
+            override fun onError(cause: Throwable) {
+                finish(reason = Status.fromThrowable(cause).code.name)
+            }
+
+            override fun onCompleted() {
+                finish(reason = null)
+            }
+
+            private fun finish(reason: String?) {
+                isFinished = true
+                try {
+                    // Keep this stream in the slot until its result is recorded, so the next one cannot overtake it.
+                    val result = response.takeIf { reason == null }
+                    if (result != null) {
+                        nextProbe = result != Refusal.NONE
+                        refusedAt = if (nextProbe) nanoTime() else null
+                        if (!channel.isShutdown) onResponse(peerId, result)
+                    } else {
+                        nextProbe = true
+                    }
+                    if (reason != null || result != Refusal.NONE) {
+                        logger.info("node {} lost its connection to {}: {}", nodeId, peerId, reason ?: result)
+                    }
+                } finally {
+                    stream.compareAndSet(this, null)
+                }
+            }
         }
     }
 }

@@ -14,9 +14,26 @@ service Peer {
   // Replaces SendToRanges, whose messages named a range in a shorter field. An older node would not
   // find any range in these.
   rpc Deliver(stream PeerMessage) returns (SendResponse);
+  rpc Describe(DescribeRequest) returns (DescribeResponse);
 }
 
-message SendResponse {}
+message SendResponse {
+  enum Refusal {
+    NONE = 0;
+    OTHER_INSTANCE = 1;
+    REMOVED = 2;
+    UNKNOWN = 3;
+  }
+  Refusal refusal = 1;
+}
+
+message DescribeRequest {}
+
+message DescribeResponse {
+  repeated com.dashbrains.stoneforge.raft.PeerAddressRecord founders = 1;
+  repeated bytes split_keys = 2;
+  repeated com.dashbrains.stoneforge.raft.PeerAddressRecord members = 3;
+}
 
 message PeerMessage {
   reserved 12;
@@ -43,6 +60,8 @@ message PeerMessage {
   // The range whose replica gets the message. The ranges from the settings count from 1. The others
   // have random IDs.
   fixed64 range_id = 14;
+  // An envelope with no content and range ID zero checks the standing of this instance.
+  fixed64 instance_id = 17;
 }
 
 message RaftContent {

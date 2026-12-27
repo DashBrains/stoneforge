@@ -68,10 +68,26 @@ message NodeIdentityRecord {
   // The layout of the whole database. The first one had no such record.
   uint32 format_version = 1;
   string node_id = 2;
+  // The founders, even after the members of the ranges change.
   repeated string members = 3;
   // The split keys from the settings, which are those of the first ranges. RangeRecord lists the
   // ranges of today.
   repeated bytes split_keys = 4;
+  fixed64 instance_id = 5;
+  repeated PeerAddressRecord contacts = 6;
+  repeated PeerAddressRecord founder_addresses = 7;
+}
+
+message PeerAddressRecord {
+  string node_id = 1;
+  // An empty host and zero port mean the address is unknown.
+  string host = 2;
+  uint32 port = 3;
+}
+
+// The metadata key holds the ID of the peer.
+message KnownPeerRecord {
+  fixed64 instance_id = 1;
 }
 
 // One range of this node. The key holds its ID. Together the ranges hold every key.

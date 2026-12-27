@@ -4,42 +4,54 @@ import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.raft.proto.NodeIdentityRecord
 import com.google.protobuf.ByteString
 import org.rocksdb.WriteBatch
+import java.net.InetSocketAddress
+import java.security.SecureRandom
 
 /** Raise this when a change to the stored data would mislead older code or needs data that older code did not write. */
-private const val FORMAT_VERSION = 3
+private const val FORMAT_VERSION = 4
 
 /** No range uses this key, because the keys of ranges start with their ID and end in other names. */
 private val IDENTITY_KEY = "node_identity".encodeToByteArray()
 
 /**
- * Whose data a database holds. It never changes after the first start. The [splitKeys] are those of
- * the first ranges. [RangeList] holds the ranges that later splits have made of them.
+ * Whose data a database holds. It never changes after the first start. [members] are the founders.
+ * [RangeList] holds the ranges that later splits have made of the ranges defined by [splitKeys].
  */
-internal data class NodeIdentity(val nodeId: String, val members: Set<String>, val splitKeys: List<Bytes>) {
+internal data class NodeIdentity(
+    val nodeId: String,
+    val members: Set<String>,
+    val splitKeys: List<Bytes>,
+    val instanceId: Long = 0,
+    val contacts: Map<String, InetSocketAddress?> = emptyMap(),
+    val founderAddresses: Map<String, InetSocketAddress?> = emptyMap(),
+) {
+    val isFounder: Boolean get() = nodeId in members
+
     init {
         KeyRange.requireValid(splitKeys)
     }
 
     /**
-     * Stores this identity and the first ranges durably if [database] is new. Otherwise it fails unless the database
-     * already belongs to the same identity. Call it before anything else uses the database.
-     *
-     * Another node ID or member list could give one term two leaders. With other split keys, two nodes
-     * could hold different ranges under the same ID.
+     * Stores this identity and the first ranges durably if the database is new. Otherwise checks the
+     * node, founders and split keys, then returns its existing identity. Call before opening any range.
      */
-    fun claim(database: NodeDatabase) {
-        val stored = database.rocks.get(database.metadata, IDENTITY_KEY)?.let(NodeIdentityRecord::parseFrom)
-        if (stored == null) {
-            check(isUnused(database)) { "this data has an older format that this version cannot read, so start with an empty data directory" }
-            return store(database)
-        }
+    fun claim(database: NodeDatabase): NodeIdentity {
+        val stored = read(database, nodeId) ?: return withInstanceId().also { it.store(database) }
 
-        check(stored.formatVersion == FORMAT_VERSION) { "this data has format ${stored.formatVersion}, but this version reads only format $FORMAT_VERSION" }
-        check(stored.nodeId == nodeId) { "this data belongs to node ${stored.nodeId}, not $nodeId" }
-        check(stored.membersList.toSet() == members) { "this data belongs to a cluster of ${stored.membersList}, not $members" }
-        check(stored.splitKeysList.map { Bytes.of(it.toByteArray()) } == splitKeys) {
-            "this data was created with other split keys, and they cannot change: it has ${stored.splitKeysCount} and the settings have ${splitKeys.size}"
+        check(stored.members == members) { "this data belongs to a cluster of ${stored.members}, not $members" }
+        check(stored.splitKeys == splitKeys) {
+            "this data was created with other split keys, and they cannot change: it has ${stored.splitKeys.size} and the settings have ${splitKeys.size}"
         }
+        check(instanceId == 0L || stored.instanceId == instanceId) { "this data belongs to another instance of node $nodeId" }
+
+        return stored
+    }
+
+    private fun withInstanceId(): NodeIdentity {
+        if (instanceId != 0L) return this
+
+        val random = SecureRandom()
+        return copy(instanceId = generateSequence(random::nextLong).first { it != 0L })
     }
 
     private fun store(database: NodeDatabase) {
@@ -48,6 +60,9 @@ internal data class NodeIdentity(val nodeId: String, val members: Set<String>, v
             .setNodeId(nodeId)
             .addAllMembers(members)
             .addAllSplitKeys(splitKeys.map { ByteString.copyFrom(it.toByteArray()) })
+            .setInstanceId(instanceId)
+            .addAllContacts(contacts.toPeerRecords())
+            .addAllFounderAddresses(founderAddresses.toPeerRecords())
             .build()
 
         WriteBatch().use { batch ->
@@ -58,11 +73,32 @@ internal data class NodeIdentity(val nodeId: String, val members: Set<String>, v
         database.sync()
     }
 
-    /** The first format had no identity record, but a node wrote other metadata before anything else. */
-    private fun isUnused(database: NodeDatabase): Boolean = database.rocks.newIterator(database.metadata).use { iterator ->
-        iterator.seekToFirst()
-        iterator.status()
+    companion object {
+        /** Returns null only for a fresh database. */
+        fun read(database: NodeDatabase, nodeId: String): NodeIdentity? {
+            val stored = database.rocks.get(database.metadata, IDENTITY_KEY)?.let(NodeIdentityRecord::parseFrom)
+            if (stored == null) {
+                check(isUnused(database)) { "this data has an older format that this version cannot read, so start with an empty data directory" }
+                return null
+            }
 
-        !iterator.isValid
+            check(stored.formatVersion == FORMAT_VERSION) { "this data has format ${stored.formatVersion}, but this version reads only format $FORMAT_VERSION" }
+            check(stored.nodeId == nodeId) { "this data belongs to node ${stored.nodeId}, not $nodeId" }
+            check(stored.instanceId != 0L) { "this data has no instance ID for node $nodeId" }
+
+            return NodeIdentity(
+                nodeId, stored.membersList.toSet(), stored.splitKeysList.map { Bytes.of(it.toByteArray()) },
+                instanceId = stored.instanceId, contacts = stored.contactsList.toPeerAddresses(),
+                founderAddresses = stored.founderAddressesList.toPeerAddresses(),
+            )
+        }
+
+        /** The first format had no identity record, but a node wrote other metadata before anything else. */
+        private fun isUnused(database: NodeDatabase): Boolean = database.rocks.newIterator(database.metadata).use { iterator ->
+            iterator.seekToFirst()
+            iterator.status()
+
+            !iterator.isValid
+        }
     }
 }
