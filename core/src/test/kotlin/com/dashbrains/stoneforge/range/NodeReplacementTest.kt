@@ -16,7 +16,6 @@ import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
-import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class NodeReplacementTest {
@@ -28,12 +27,14 @@ class NodeReplacementTest {
     private var members = setOf("self", "dead", "current")
     private val met = setOf("current", "former")
     private var isStopping = false
+    private val problems = ArrayDeque<String>()
     private val replacement = NodeReplacement(
         nodeId = "self",
         founders = setOf("self", "dead", "founder"),
         members = { members },
         hasMet = { it in met },
         ranges = { ranges },
+        problemWith = { CompletableFuture.completedFuture(problems.removeFirstOrNull()) },
         isStopping = { isStopping },
         executor = object : RaftNodeExecutor {
             override fun execute(task: Runnable) = loop.after(0, task::run)
@@ -169,6 +170,7 @@ class NodeReplacementTest {
     fun `refuses to replace itself or make itself the new node`() {
         assertRefused("self", "new", "cannot replace itself")
         assertRefused("dead", "self", "cannot take the place")
+        assertRefused("dead", " ", "needs an ID")
     }
 
     @Test
@@ -204,14 +206,60 @@ class NodeReplacementTest {
         val firstUpdates = mutableListOf<String>()
         val otherUpdates = mutableListOf<String>()
         val result = start { firstUpdates += it }
-        assertSame(result, start { otherUpdates += it })
+        loop.runFor(0)
+        val other = start { otherUpdates += it }
         assertRefused("dead", "other", "another replacement is already running")
         loop.runFor(1_000)
 
         result.join()
-        assertEquals(firstUpdates, otherUpdates)
+        other.join()
+        assertEquals(firstUpdates, otherUpdates, "the second caller does not know what the replacement waits for")
         assertEquals(2, firstUpdates.size)
         assertEquals(listOf(1L, 1L), calls)
+    }
+
+    @Test
+    fun `the replacement goes on while one of its callers still waits`() {
+        repeat(3) { first.answer(ReplacementStep.Wait("new does not have the data yet")) }
+        val gone = start()
+        val staying = start()
+        loop.runFor(0)
+
+        gone.cancel(false)
+        loop.runFor(2_000)
+
+        staying.join()
+        assertEquals(4, calls.size)
+    }
+
+    @Test
+    fun `adds nothing before the new node is ready`() {
+        problems += listOf("new does not answer at new.example:7000", "new does not answer at new.example:7000")
+        val updates = mutableListOf<String>()
+        val result = start { updates += it }
+
+        loop.runFor(1_500)
+        assertEquals(emptyList(), calls)
+        loop.runFor(1_000)
+
+        result.join()
+        assertEquals(listOf("new does not answer at new.example:7000", "range 1: replacement is done"), updates)
+    }
+
+    /** An earlier new node can have died after it had taken over some of the ranges. */
+    @Test
+    fun `fails after the last range if another node has taken the place in one of them`() {
+        val later = FakeRange(KeyRange(2, Bytes.ofUtf8("z"), null))
+        first.answer(ReplacementStep.NotReplaced(setOf("self", "current", "earlier")))
+        ranges = listOf(first, later)
+
+        val result = start()
+        loop.runFor(1_000)
+
+        assertEquals(listOf(1L, 2L), calls)
+        val message = checkNotNull(assertIs<IllegalStateException>(failureOf(result)).message)
+        assertContains(message, "new did not take over 1 of 2 ranges")
+        assertContains(message, "range 1 by [self, current, earlier]")
     }
 
     private fun start(onProgress: (String) -> Unit = {}) = replacement.start("dead", "new", address, onProgress)

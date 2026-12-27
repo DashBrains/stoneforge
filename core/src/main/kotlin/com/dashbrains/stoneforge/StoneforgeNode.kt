@@ -1,6 +1,7 @@
 package com.dashbrains.stoneforge
 
 import com.dashbrains.stoneforge.network.MAX_MESSAGE_BYTES
+import com.dashbrains.stoneforge.network.NewNodeCheck
 import com.dashbrains.stoneforge.network.PeerConnections
 import com.dashbrains.stoneforge.network.PeerDirectory
 import com.dashbrains.stoneforge.network.PeerRefusals
@@ -67,7 +68,9 @@ class StoneforgeNode private constructor(
      * Run one replacement at a time in the cluster. Until it ends, the cluster cannot tolerate
      * another node failure. The call can be repeated on this node or another one. It waits as
      * long as the new node or a majority does not answer. Cancelling stops after the current step.
-     * [onProgress] receives a sentence when a step or the reason for waiting changes.
+     * It fails if the new node could not take over every range, and then names the nodes that keep the others.
+     * [onProgress] receives a sentence when a step or the reason for waiting changes. It runs on a thread that
+     * the node needs, so it must return quickly.
      */
     fun replaceNode(
         deadNodeId: String,
@@ -191,6 +194,7 @@ class StoneforgeNode private constructor(
                     members = directory::membersForTraffic,
                     hasMet = { peers[it] != null },
                     ranges = { running.all },
+                    problemWith = NewNodeCheck(identity.nodeId, identity.instanceId, splitKeysHash)::problemWith,
                     isStopping = { running.isStopping },
                     executor = upkeep,
                     clock = clock,

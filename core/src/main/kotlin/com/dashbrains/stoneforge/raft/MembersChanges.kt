@@ -58,7 +58,7 @@ internal class MembersChanges(private val node: RaftNode, private val local: Loc
             // MicroRaft keeps the address that the learner came with.
             is ReplacementStep.Promote -> NodeId(step.nodeId) to MembershipChangeMode.ADD_OR_PROMOTE_TO_FOLLOWER
             is ReplacementStep.Remove -> NodeId(step.nodeId) to MembershipChangeMode.REMOVE_MEMBER
-            is ReplacementStep.Wait, is ReplacementStep.Refused, ReplacementStep.Done -> return result.finish(step)
+            is ReplacementStep.Wait, is ReplacementStep.Refused, is ReplacementStep.NotReplaced, ReplacementStep.Done -> return result.finish(step)
         }
 
         local.changeMember(member, mode, membersIndex).whenComplete { _, failure ->

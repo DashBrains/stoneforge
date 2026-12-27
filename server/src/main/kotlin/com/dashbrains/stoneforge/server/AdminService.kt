@@ -26,6 +26,9 @@ internal fun serveAdmin(address: InetSocketAddress, replace: ReplaceNode): Serve
     NettyServerBuilder.forAddress(InetSocketAddress(address.hostString, address.port))
         .addService(AdminService(replace))
         .permitKeepAliveTime(5, TimeUnit.SECONDS)
+        // Notices an operator whose machine is gone, because the replacement goes on as long as someone waits for it.
+        .keepAliveTime(10, TimeUnit.SECONDS)
+        .keepAliveTimeout(5, TimeUnit.SECONDS)
         .build()
         .start()
 
@@ -51,20 +54,19 @@ internal class AdminService(private val replace: ReplaceNode) : AdminGrpc.AdminI
             }
         }
 
+        fun report(message: String) = sends.execute {
+            if (!ended && !stream.isCancelled) stream.onNext(ReplaceNodeProgress.newBuilder().setMessage(message).build())
+        }
+
         val result = try {
-            val address = parseHostPort("new address", request.newAddress)
-            replace(request.deadNodeId, request.newNodeId, address) { message ->
-                sends.execute {
-                    if (!ended && !stream.isCancelled) {
-                        stream.onNext(ReplaceNodeProgress.newBuilder().setMessage(message).build())
-                    }
-                }
-            }
+            replace(request.deadNodeId, request.newNodeId, parseHostPort("new address", request.newAddress), ::report)
         } catch (failure: Exception) {
             finish(failure)
             return
         }
 
+        // The command would otherwise not know whether a server is there until the first step.
+        if (!result.isDone) report("")
         pending = result
         if (stream.isCancelled) result.cancel(false)
         result.whenComplete { _, failure -> finish(failure) }

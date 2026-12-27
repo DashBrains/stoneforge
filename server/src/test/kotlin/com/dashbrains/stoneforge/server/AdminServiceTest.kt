@@ -34,6 +34,7 @@ class AdminServiceTest {
                 val messages = stub.replaceNode(request)
                 assertEquals("Adding the new node.", messages.next().message)
 
+                assertEquals("", messages.next().message, "the server says at once that it has the call")
                 progress.get(5, TimeUnit.SECONDS)("Waiting for the new node to catch up.")
                 replacement.complete(Unit)
 

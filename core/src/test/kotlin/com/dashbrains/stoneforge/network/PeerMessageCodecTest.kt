@@ -177,6 +177,7 @@ class PeerMessageCodecTest {
             ReplacementStep.Wait("n4 does not have the data yet"),
             ReplacementStep.Refused("both n3 and n4 already vote in this range"),
             ReplacementStep.Done,
+            ReplacementStep.NotReplaced(setOf("n1", "n2", "n9")),
         )
 
         assertEquals(request, overTheNetwork(request))

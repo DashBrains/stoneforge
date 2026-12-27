@@ -19,8 +19,10 @@ class ReplacementTest {
         caughtUp: String = "n1 n2 n4",
         answering: String = "n1 n2 n4",
         voterCount: Int = 3,
+        newAddress: InetSocketAddress? = address,
     ): ReplacementStep {
-        val members = GroupMembers(all = ids(voting) + ids(learners), voting = ids(voting))
+        val addresses = (ids(voting) + ids(learners)).associateWith { if (it == "n4") newAddress else null }
+        val members = GroupMembers(addresses, voting = ids(voting))
 
         return replacement.nextStep(LeaderView(members, GroupMembers(ids(first), ids(first)), voterCount, ids(caughtUp), ids(answering)))
     }
@@ -57,6 +59,23 @@ class ReplacementTest {
     @Test
     fun `a range that was split while a voter was missing gets the new node`() {
         assertEquals(ReplacementStep.AddLearner("n4", address), nextStep("n1 n2", first = "n1 n2"))
+    }
+
+    /** The other node can be dead as well, so the caller has to know that the new node did not come here. */
+    @Test
+    fun `a range that an earlier replacement gave to another node does not count as done`() {
+        assertEquals(ReplacementStep.NotReplaced(setOf("n1", "n2", "n9")), nextStep("n1 n2 n9"))
+        assertEquals(ReplacementStep.NotReplaced(setOf("n1", "n2", "n9")), nextStep("n1 n2 n9", "n4"))
+    }
+
+    @Test
+    fun `a learner with a wrong address leaves and comes back with the right one`() {
+        val wrong = InetSocketAddress.createUnresolved("n4.example", 7_001)
+
+        assertEquals(ReplacementStep.Remove("n4"), nextStep("n1 n2 n3", "n4", newAddress = wrong))
+        assertEquals(ReplacementStep.Remove("n4"), nextStep("n1 n2", "n4", newAddress = wrong))
+        assertIs<ReplacementStep.Refused>(nextStep("n1 n2 n4", newAddress = wrong))
+        assertEquals(ReplacementStep.Remove("n3"), nextStep("n1 n2 n3", "n4", newAddress = null), "an unknown address is not a wrong one")
     }
 
     @Test

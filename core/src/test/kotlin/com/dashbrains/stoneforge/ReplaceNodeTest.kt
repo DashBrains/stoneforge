@@ -5,9 +5,11 @@ import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.test.AfterTest
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -54,6 +56,25 @@ class ReplaceNodeTest {
             assertEquals(WriteResult.Applied, answer(host.put(key, newValue)))
             assertEquals(newValue, answer(newNode.get(key)))
         }
+    }
+
+    @Test
+    fun `a call waits for a node that does not run yet or runs somewhere else`() {
+        val founders = addresses.filterKeys { it in setOf("n1", "n2", "n3") }
+        for (id in listOf("n1", "n2")) start(NodeOptions(id, founders, directory.resolve(id)))
+        val host = running.getValue("n1")
+        val progress = LinkedBlockingQueue<String>()
+        val replacement = host.replaceNode("n3", "n4", addresses.getValue("n4")) { progress += it }
+        assertContains(checkNotNull(progress.poll(20, TimeUnit.SECONDS)), "n4 does not answer")
+
+        // It would find itself among the members and refuse to start if the call had already added it.
+        start(NodeOptions("n4", mapOf("n4" to addresses.getValue("n4")), directory.resolve("n4"), joinThrough = addresses.getValue("n1")))
+        replacement.get(60, TimeUnit.SECONDS)
+
+        val wrong = host.replaceNode("n3", "n5", addresses.getValue("n4")) { progress += it }
+        val problem = generateSequence { progress.poll(20, TimeUnit.SECONDS) }.first { "range" !in it }
+        assertContains(problem, "is not n5")
+        wrong.cancel(false)
     }
 
     /** The first part of the log names only nodes that are gone, and a node that comes back knows few of the current ones. */

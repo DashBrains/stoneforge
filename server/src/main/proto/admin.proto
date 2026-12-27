@@ -18,5 +18,6 @@ message ReplaceNodeRequest {
 }
 
 message ReplaceNodeProgress {
+  // Empty in a message that only says that the server has started.
   string message = 1;
 }

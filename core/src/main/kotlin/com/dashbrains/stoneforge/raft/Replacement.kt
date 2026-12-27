@@ -28,6 +28,9 @@ internal sealed interface ReplacementStep {
     data class Refused(val reason: String) : ReplacementStep
 
     data object Done : ReplacementStep
+
+    /** The range is complete without either of the two. An earlier replacement gave it to another node, which can be dead by now. */
+    data class NotReplaced(val voters: Set<String>) : ReplacementStep
 }
 
 /** What the leader of a range knows about its members. */
@@ -64,11 +67,18 @@ internal data class Replacement(val old: String, val new: String, val address: I
     fun nextStep(range: LeaderView): ReplacementStep {
         val members = range.members
         val otherLearner = (members.all - members.voting - new).firstOrNull()
+        val isComplete = old !in members.voting && members.voting.size >= range.voterCount
+        val otherAddress = members.addresses[new]?.takeUnless { it.hostString == address.hostString && it.port == address.port }
 
         return when {
             old in members.voting && new in members.voting -> ReplacementStep.Refused("both $old and $new already vote in this range")
+            isComplete && new !in members.voting -> ReplacementStep.NotReplaced(members.voting)
             otherLearner != null -> ReplacementStep.Remove(otherLearner)
-            old !in members.voting && members.voting.size >= range.voterCount -> ReplacementStep.Done
+            otherAddress != null && new in members.voting ->
+                ReplacementStep.Refused("$new already votes in this range at ${otherAddress.hostString}:${otherAddress.port}, and its address cannot change")
+            // It comes back with the right address in the next step. It has never voted, so nothing is lost.
+            otherAddress != null -> ReplacementStep.Remove(new)
+            isComplete -> ReplacementStep.Done
             new !in members.all && new in range.firstMembers.all -> ReplacementStep.Refused("$new kept this range before, so the new node needs another ID")
             new !in members.all -> ReplacementStep.AddLearner(new, address)
             new !in range.caughtUp -> ReplacementStep.Wait("$new does not have the data yet")

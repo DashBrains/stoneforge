@@ -132,6 +132,17 @@ class NodeJoiningTest {
         }
     }
 
+    /** It would otherwise start as a cluster of its own, although its settings say that it joins another one. */
+    @Test
+    fun `a node that has created a cluster cannot join another one with the same data`() {
+        val alone = NodeOptions("new", mapOf("new" to addresses.getValue("new")), directory.resolve("new"))
+        NodeDatabase.open(alone.dataDirectory).use(alone::claimIdentity)
+
+        val failure = assertFailsWith<IllegalStateException> { StoneforgeNode.start(alone.copy(joinThrough = addresses.getValue("n1"))).close() }
+
+        assertContains(checkNotNull(failure.message), "already created a cluster")
+    }
+
     @Test
     fun `a joining node reports when its seed does not answer`() {
         val options = joining("new", addresses.getValue("new"), addresses.getValue("n1"), directory.resolve("new"))

@@ -38,6 +38,7 @@ data class NodeOptions(
     val joinThrough: InetSocketAddress? = null,
 ) {
     init {
+        require(members.keys.none(String::isBlank)) { "a node ID cannot be blank" }
         require(nodeId in members) { "node $nodeId is not one of the members ${members.keys}" }
         require(snapshotEntryCount > 0) { "a snapshot needs at least one entry, got $snapshotEntryCount" }
         require(joinThrough == null || splitKeys.isEmpty()) { "a node that joins a cluster gets the first split keys from it" }
@@ -48,7 +49,10 @@ data class NodeOptions(
     internal fun claimIdentity(database: NodeDatabase): NodeIdentity {
         val stored = NodeIdentity.read(database, nodeId)
         if (stored != null && !stored.isFounder) return stored
-        if (joinThrough == null || stored != null) return NodeIdentity(nodeId, members.keys, splitKeys.toList(), founderAddresses = members).claim(database)
+        check(stored == null || joinThrough == null) {
+            "node $nodeId has already created a cluster with this data, so it cannot join another one. Use an empty data directory to join"
+        }
+        if (joinThrough == null) return NodeIdentity(nodeId, members.keys, splitKeys.toList(), founderAddresses = members).claim(database)
 
         val cluster = joinCluster(nodeId, joinThrough)
         return cluster.identity.claim(database, cluster.instances)

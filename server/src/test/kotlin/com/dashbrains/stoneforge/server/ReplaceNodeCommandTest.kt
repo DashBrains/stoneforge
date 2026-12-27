@@ -5,7 +5,9 @@ import org.junit.jupiter.api.io.TempDir
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.PrintStream
+import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
@@ -65,6 +67,7 @@ class ReplaceNodeCommandTest {
             arrayOf("localhost:9000", "old", "new"),
             arrayOf("localhost", "old", "new", "localhost:9001"),
             arrayOf("localhost:9000", "old", "new", "localhost:99999"),
+            arrayOf("localhost:9000", "old", "", "localhost:9001"),
         )) {
             val result = runCommand(*args)
 
@@ -99,6 +102,14 @@ class ReplaceNodeCommandTest {
         } finally {
             admin.kill()
         }
+    }
+
+    @Test
+    fun `the command exits when something else listens at the admin address`() = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { silent ->
+        val result = runCommand("127.0.0.1:${silent.localPort}", "old", "new", "localhost:9001")
+
+        assertEquals(1, result.code)
+        assertContains(result.stderr.single(), "did not answer within")
     }
 
     private fun launchAdmin(): NodeProcess {

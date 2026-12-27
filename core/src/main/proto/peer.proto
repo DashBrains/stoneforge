@@ -236,5 +236,10 @@ message ReplacementAnswerMessage {
     string wait_reason = 5;
     string refusal = 6;
     bool done = 7;
+    VotersMessage not_replaced = 8;
   }
+}
+
+message VotersMessage {
+  repeated string node_ids = 1;
 }

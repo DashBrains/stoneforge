@@ -190,7 +190,7 @@ A leader cannot send the data if it has not applied a split that the node alread
 
 ## Replacing a node
 
-A cluster replaces a node that is lost by an empty one with another ID. An operator starts the new node with the address of a running member, and then calls `replaceNode` on any member. The call goes through the ranges in the order of their keys. In each of them it asks the leader for one step at a time.
+A cluster replaces a node that is lost by an empty one with another ID. An operator starts the new node with the address of a running member, and then calls `replaceNode` on any member. The call first waits until the new node answers at its address and has joined the cluster. A node that was added before that would find itself among the members and refuse to start. The call then goes through the ranges in the order of their keys. In each of them it asks the leader for one step at a time.
 
 1. The leader adds the new node as a learner. A learner receives the log and does not vote.
 2. The new node fetches the data of the range, as in [snapshots](#snapshots).
@@ -200,6 +200,10 @@ A cluster replaces a node that is lost by an empty one with another ID. An opera
 The dead node leaves before the new one votes. With both among the voters, three of four would have to answer, and the loss of the new node would stop the range for good. Between steps 3 and 4, a cluster of three has two voters in this range, and both must answer. Until the call ends, the cluster can lose no other node.
 
 Each change is one entry in the log of the range. Nothing else is stored about the replacement. The next step follows from the members of the range alone, so the same call can go on after a crash, on another node or with another leader. It waits as long as the new node or a majority does not answer.
+
+If the new node is a learner at another address than the call names, the leader removes it and adds it again. Once it votes, its address cannot change and the call fails.
+
+An earlier replacement can have stopped halfway, and its new node can be dead too. Some ranges then hold that node instead of the old one. The call replaces the old node where it finds it, and fails at the end with the names of the ranges that others keep. A second call then replaces the other dead node.
 
 A range that is split after it is done passes on its members. The node that runs the call can be behind, so it makes a strong read after each range before it looks for ranges that it has not seen.
 

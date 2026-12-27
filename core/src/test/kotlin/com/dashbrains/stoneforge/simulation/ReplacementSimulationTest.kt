@@ -78,6 +78,7 @@ class ReplacementSimulationTest {
                 members = { host.replicas.members().keys },
                 hasMet = { false },
                 ranges = { host.replicas.all },
+                problemWith = { CompletableFuture.completedFuture(null) },
                 isStopping = { host.replicas.isStopping },
                 executor = host.executor,
                 clock = cluster.loop.clock,
