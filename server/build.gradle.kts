@@ -1,6 +1,7 @@
 plugins {
     application
     alias(libs.plugins.kotlin.jvm)
+    alias(libs.plugins.protobuf)
 }
 
 group = "com.dashbrains"
@@ -10,6 +11,9 @@ dependencies {
     implementation(project(":client"))
     implementation(project(":core"))
     implementation(libs.grpc.netty)
+    implementation(libs.grpc.protobuf)
+    implementation(libs.grpc.stub)
+    implementation(libs.protobuf.java)
     implementation(libs.slf4j.api)
     runtimeOnly(libs.logback)
 
@@ -20,6 +24,24 @@ dependencies {
 
 kotlin {
     jvmToolchain(25)
+}
+
+protobuf {
+    protoc {
+        artifact = libs.protoc.get().toString()
+    }
+    plugins {
+        create("grpc") {
+            artifact = libs.grpc.protoc.get().toString()
+        }
+    }
+    generateProtoTasks {
+        ofSourceSet("main").forEach { task ->
+            task.plugins {
+                create("grpc")
+            }
+        }
+    }
 }
 
 application {

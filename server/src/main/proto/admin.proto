@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package com.dashbrains.stoneforge.server.admin;
+
+option java_package = "com.dashbrains.stoneforge.server.admin.proto";
+option java_multiple_files = true;
+
+service Admin {
+  // Repeating the call continues the replacement. The stream ends normally when it is complete.
+  rpc ReplaceNode(ReplaceNodeRequest) returns (stream ReplaceNodeProgress);
+}
+
+message ReplaceNodeRequest {
+  string dead_node_id = 1;
+  string new_node_id = 2;
+  // The new node's address for traffic from other nodes, as host:port.
+  string new_address = 3;
+}
+
+message ReplaceNodeProgress {
+  string message = 1;
+}
