@@ -263,4 +263,5 @@ Check more simulated histories, or replay one that failed:
 | `microraft` | The source of MicroRaft 0.9 with a fix, under its own license |
 | `docs/design.md` | How it works |
 | `docs/decisions.md` | Choices that are expensive to reverse, and why |
+| `docs/benchmarks.md` | Speed measurements and a comparison with etcd, TiKV and FoundationDB |
 | `docs/roadmap.md` | What gets built next |

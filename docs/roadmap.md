@@ -16,6 +16,6 @@ The first milestone is three nodes that hold the same data and keep every acknow
 | 10 | Ranges that grow too large split by themselves | Done, tested by `ClusterSimulationTest`, `AutomaticSplitTest`, `RangeSplitterTest`, `SplitDataTest`, `SplitSearchTest`, `StoneforgeNodeTest` and `ServerConfigTest` |
 | 11 | A caller replaces a node that is lost | Done, tested by `ReplaceNodeTest`, `ReplacementSimulationTest`, `ReplacementCrashTest`, `MissedSplitReplacementTest`, `NodeInstanceTest`, `NodeJoiningTest` and `ServerReplacementTest` |
 
-The `benchmark` module measures a running cluster. A comparison on rented machines is planned.
+The `benchmark` module measures a running cluster. See [benchmarks](benchmarks.md) for measurements on rented servers against etcd, TiKV and FoundationDB.
 
 Merging ranges, changing the number of nodes, placement, backup, authentication and rolling upgrades have no design yet. They come after the first milestone.
