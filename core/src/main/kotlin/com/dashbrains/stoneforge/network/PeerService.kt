@@ -8,12 +8,14 @@ import com.dashbrains.stoneforge.network.proto.SendResponse
 import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.storage.KnownPeers
+import com.dashbrains.stoneforge.storage.toPeerRecords
 import io.grpc.Status
 import io.grpc.stub.ServerCallStreamObserver
 import io.grpc.stub.StreamObserver
 import org.rocksdb.RocksDBException
 import org.slf4j.LoggerFactory
 import java.io.IOException
+import java.net.InetSocketAddress
 
 private val logger = LoggerFactory.getLogger(PeerService::class.java)
 
@@ -42,6 +44,7 @@ internal class PeerService(
     private val knownPeers: KnownPeers,
     /** See [PeerMessage.getSplitKeysHash]. */
     private val splitKeysHash: Long,
+    private val voters: () -> Map<String, InetSocketAddress?>,
     private val description: () -> DescribeResponse?,
     private val onStorageFailure: (Exception) -> Unit,
     private val maxUnhandledBytes: Int = MAX_UNHANDLED_BYTES,
@@ -122,7 +125,9 @@ internal class PeerService(
 
         private fun finish(refusal: Refusal) {
             isClosed = true
-            stream.onNext(SendResponse.newBuilder().setRefusal(refusal).build())
+            val response = SendResponse.newBuilder().setRefusal(refusal)
+            if (refusal == Refusal.REMOVED || refusal == Refusal.OTHER_INSTANCE) response.addAllVoters(voters().toPeerRecords())
+            stream.onNext(response.build())
             stream.onCompleted()
         }
 

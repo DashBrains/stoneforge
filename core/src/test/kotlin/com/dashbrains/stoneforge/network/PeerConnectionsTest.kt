@@ -217,9 +217,12 @@ class PeerConnectionsTest {
     }
 
     private fun newConnections() = PeerConnections(
-        "n1", instanceId = 20, directory = PeerDirectory(emptyMap(), emptyMap(), remoteMembers::get) { false },
-        splitKeysHash = 1, nanoTime = System::nanoTime, onResponse = { _, result -> results.add(result) },
+        "n1", instanceId = 20, directory = directory("n1", remoteMembers::get),
+        splitKeysHash = 1, nanoTime = System::nanoTime, knownInstance = { null }, onResponse = { _, response -> results.add(response.refusal) },
     )
+
+    private fun directory(nodeId: String, members: () -> Map<String, InetSocketAddress?>) =
+        PeerDirectory(nodeId, founders = setOf("n1", nodeId), emptyMap(), emptyMap(), members, { emptyMap() }, System::nanoTime)
 
     private fun awaitResponse(): Refusal? {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
@@ -276,8 +279,8 @@ class PeerConnectionsTest {
             })
             .addService(
                 PeerService(
-                    nodeId, founders = setOf("n1", nodeId), directory = PeerDirectory(emptyMap(), emptyMap(), { receivingMembers.get().associateWith { null } }) { false }, knownPeers = knownPeers,
-                    splitKeysHash = splitKeysHash, description = { null }, onStorageFailure = { throw it },
+                    nodeId, founders = setOf("n1", nodeId), directory = directory(nodeId) { receivingMembers.get().associateWith { null } }, knownPeers = knownPeers,
+                    splitKeysHash = splitKeysHash, voters = { emptyMap() }, description = { null }, onStorageFailure = { throw it },
                     maxUnhandledBytes = maxUnhandledBytes,
                 ) { sender, rangeId, message, onHandled ->
                     // First, so that a message which the test has seen already counts as unhandled.

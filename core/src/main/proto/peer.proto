@@ -25,6 +25,8 @@ message SendResponse {
     UNKNOWN = 3;
   }
   Refusal refusal = 1;
+  // The current voters, if the sender lost its data or was removed. It asks them as well before it stops.
+  repeated com.dashbrains.stoneforge.raft.PeerAddressRecord voters = 2;
 }
 
 message DescribeRequest {}
@@ -33,6 +35,8 @@ message DescribeResponse {
   repeated com.dashbrains.stoneforge.raft.PeerAddressRecord founders = 1;
   repeated bytes split_keys = 2;
   repeated com.dashbrains.stoneforge.raft.PeerAddressRecord members = 3;
+  // Of the node that answers. A node that lost its data describes the cluster as it was at the start.
+  fixed64 instance_id = 4;
 }
 
 message PeerMessage {

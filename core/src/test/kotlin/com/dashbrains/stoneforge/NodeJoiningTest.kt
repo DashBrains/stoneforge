@@ -81,15 +81,16 @@ class NodeJoiningTest {
         NodeDatabase.open(crashed).use { database ->
             val identity = restarted.claimIdentity(database)
             assertEquals(stored, identity)
+            assertEquals(stored, restarted.copy(joinThrough = null).claimIdentity(database), "it needs the setting only once")
             assertEquals(setOf("later", "n1"), identity.contacts.keys)
             assertEquals(founders.keys, identity.members)
 
             KnownPeers(database).use { knownPeers ->
-                val directory = PeerDirectory(restarted.members, identity.contacts, { founders }) { true }
+                val directory = PeerDirectory("new", identity.members, restarted.members, identity.contacts, { founders }, { emptyMap() }, System::nanoTime)
                 val handled = CompletableFuture<String>()
                 val service = PeerService(
                     "new", identity.members, directory, knownPeers, splitKeysHash,
-                    description = { null }, onStorageFailure = { handled.completeExceptionally(it) },
+                    voters = { emptyMap() }, description = { null }, onStorageFailure = { handled.completeExceptionally(it) },
                 ) { sender, _, _, onHandled ->
                     database.copyAfterPowerLoss(crashed, peerCrash)
                     handled.complete(sender)

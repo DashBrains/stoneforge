@@ -1,21 +1,26 @@
 package com.dashbrains.stoneforge.network
 
 import java.net.InetSocketAddress
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 
 class PeerDirectoryTest {
+
+    private var members = mapOf<String, InetSocketAddress?>("n1" to address(7100), "n2" to address(7200))
+    private var judges = emptyMap<String, InetSocketAddress?>()
+    private var nanoTime = 0L
+
     @Test
     fun `resolves settings before range addresses and range addresses before contacts`() {
         val configured = address(7100)
         val logged = address(7200)
         val contact = address(7300)
-        val addresses = PeerDirectory(
+        members = mapOf("fixed" to logged, "moved" to logged, "fallback" to null, "missing" to null)
+        val addresses = directory(
             settings = mapOf("fixed" to configured, "removed" to configured),
             contacts = mapOf("fixed" to contact, "moved" to contact, "fallback" to contact, "removed" to contact),
-            members = { mapOf("fixed" to logged, "moved" to logged, "fallback" to null, "missing" to null) },
-            useContacts = { false },
         )
 
         assertEquals(configured, addresses.reachableAddress("fixed"))
@@ -25,43 +30,83 @@ class PeerDirectoryTest {
         assertNull(addresses.reachableAddress("removed"))
     }
 
+    /** The log starts with the founders. If they were replaced since, following it would cut the node off from everyone. */
     @Test
-    fun `bootstrap contacts take over until the joining node receives data`() {
-        val contact = address(7200)
-        var hasData = false
-        var members = mapOf("founder" to address(7100))
-        val directory = PeerDirectory(emptyMap(), mapOf("later" to contact), { members }) { !hasData }
+    fun `a joining node relies on its contacts until its ranges contain it`() {
+        val contact = address(7400)
+        val directory = directory(nodeId = "new", contacts = mapOf("later" to contact))
 
         assertEquals(setOf("later"), directory.membersForTraffic())
         assertEquals(contact, directory.reachableAddress("later"))
-        assertNull(directory.reachableAddress("founder"))
+        assertNull(directory.reachableAddress("n1"))
 
-        members = mapOf("next" to address(7300))
-        hasData = true
-        assertEquals(setOf("next"), directory.membersForTraffic())
+        members = mapOf("next" to address(7300), "new" to address(7500))
+        assertEquals(setOf("next", "new"), directory.membersForTraffic())
         assertNull(directory.reachableAddress("later"))
     }
 
     @Test
     fun `accepts a stranger that a member describes, until the ranges say who belongs to them`() {
         val new = address(7400)
-        var members = mapOf("n1" to address(7100))
-        val directory = PeerDirectory(emptyMap(), emptyMap(), { members }) { false }
+        val directory = directory()
 
         directory.noteStranger("new")
         val asked = directory.takeStrangers()
         assertEquals(setOf("new"), asked)
         assertEquals(emptySet(), directory.takeStrangers())
-        directory.introduce(asked, mapOf("n1" to address(7100), "new" to new, "removed" to address(7500)))
-        assertEquals(setOf("n1", "new"), directory.membersForTraffic())
+        directory.introduce(asked, mapOf("n1" to address(7100), "new" to new, "other" to address(7500)))
+        assertEquals(setOf("n1", "n2", "new"), directory.membersForTraffic())
         assertEquals(new, directory.reachableAddress("new"))
-        assertEquals(setOf("n1"), directory.currentMembers().keys, "others are told only what the ranges say")
+        assertEquals(setOf("n1", "n2"), directory.currentMembers().keys, "others are told only what the ranges say")
 
-        members = mapOf("n1" to address(7100), "new" to new)
-        directory.reachableMembers()
-        members = mapOf("n1" to address(7100))
-        assertEquals(setOf("n1"), directory.membersForTraffic(), "the ranges have dropped it since")
+        val before = members
+        members = before + ("new" to new)
+        directory.reachableNodes()
+        members = before
+        assertEquals(setOf("n1", "n2"), directory.membersForTraffic(), "the ranges have dropped it since")
     }
+
+    /** A node that lags or has lost its data can still list one that was removed. */
+    @Test
+    fun `an introduction ends unless others confirm it`() {
+        val directory = directory()
+        val described = mapOf("new" to address(7400))
+        directory.introduce(setOf("new"), described)
+
+        nanoTime += TimeUnit.SECONDS.toNanos(50)
+        assertEquals(setOf("new"), directory.introducedNodes())
+        directory.introduce(directory.introducedNodes(), described)
+        nanoTime += TimeUnit.SECONDS.toNanos(50)
+        assertEquals(setOf("n1", "n2", "new"), directory.reachableNodes().keys)
+
+        nanoTime += TimeUnit.SECONDS.toNanos(11)
+        assertEquals(setOf("n1", "n2"), directory.reachableNodes().keys)
+        assertEquals(setOf("n1", "n2"), directory.membersForTraffic())
+    }
+
+    @Test
+    fun `nobody can introduce a founder that the ranges have dropped`() {
+        val directory = directory()
+
+        directory.noteStranger("n3")
+
+        assertEquals(emptySet(), directory.takeStrangers())
+    }
+
+    @Test
+    fun `a node connects to its judges but does not listen to them`() {
+        val directory = directory()
+        judges = mapOf("n1" to address(9100), "n4" to address(7400))
+
+        assertEquals(mapOf("n1" to address(7100), "n2" to address(7200), "n4" to address(7400)), directory.reachableNodes())
+        assertEquals(setOf("n1", "n2"), directory.membersForTraffic())
+    }
+
+    private fun directory(
+        nodeId: String = "n1",
+        settings: Map<String, InetSocketAddress> = emptyMap(),
+        contacts: Map<String, InetSocketAddress?> = emptyMap(),
+    ) = PeerDirectory(nodeId, founders = setOf("n1", "n2", "n3"), settings, contacts, { members }, { judges }, { nanoTime })
 
     private fun address(port: Int) = InetSocketAddress.createUnresolved("localhost", port)
 }

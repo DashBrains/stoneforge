@@ -36,6 +36,9 @@ private const val PROBE_TIMEOUT_SECONDS = 5L
 private const val KEEP_ALIVE_SECONDS = 10L
 private const val KEEP_ALIVE_TIMEOUT_SECONDS = 5L
 
+/** More than a node hears from others while its own connections are still being made. */
+private const val LOST_AFTER_MEETINGS = 30
+
 /**
  * Sends the messages of all ranges to the other nodes, one stream to each node. It drops a message to a node that is not
  * connected or too slow, because the sender learns of it or repeats what gets no answer.
@@ -47,12 +50,16 @@ internal class PeerConnections(
     /** See [PeerMessage.getSplitKeysHash]. */
     private val splitKeysHash: Long,
     private val nanoTime: () -> Long,
-    private val onResponse: (String, Refusal) -> Unit,
+    private val knownInstance: (String) -> Long?,
+    private val onResponse: (String, SendResponse) -> Unit,
 ) : AutoCloseable {
 
     /** Guards the changes of [connections]. Sending over one that exists does not need it. */
     private val lock = Any()
     private val connections = ConcurrentHashMap<String, Connection>()
+
+    /** How often this node heard from strangers since it last reached a node it knows. Only [refresh] uses it. */
+    private var meetingsWhileLost = 0
 
     @Volatile
     private var isClosed = false
@@ -71,7 +78,7 @@ internal class PeerConnections(
         val (current, retired) = synchronized(lock) {
             if (isClosed) return
 
-            val addresses = directory.reachableMembers() - nodeId
+            val addresses = directory.reachableNodes() - nodeId
             val retired = connections.values.filter { !it.isAt(addresses[it.peerId]) }
             retired.forEach { connections.remove(it.peerId) }
             for ((id, address) in addresses) {
@@ -85,8 +92,21 @@ internal class PeerConnections(
         retired.forEach(Connection::close)
         current.forEach(Connection::probeWhenReady)
 
+        askAboutStrangers(current)
+    }
+
+    private fun askAboutStrangers(current: List<Connection>) {
         val strangers = directory.takeStrangers()
-        if (strangers.isNotEmpty()) current.forEach { it.askAbout(strangers) }
+        val asked = strangers + directory.introducedNodes()
+        if (asked.isNotEmpty()) current.forEach { it.askAbout(asked) }
+
+        if (current.any(Connection::isReady)) meetingsWhileLost = 0 else if (strangers.isNotEmpty()) meetingsWhileLost++
+        if (meetingsWhileLost == LOST_AFTER_MEETINGS && strangers.isNotEmpty()) {
+            logger.error(
+                "node {} reaches none of the members it knows and hears from {} nodes it does not know. If the cluster replaced all others while this node was away, replace this node as well.",
+                nodeId, strangers.size,
+            )
+        }
     }
 
     /** Returns false if the message will certainly not arrive. */
@@ -136,14 +156,19 @@ internal class PeerConnections(
             if (stream.get() == null && nextProbe) probe()
         }
 
+        fun isReady(): Boolean = channel.getState(false) == ConnectivityState.READY
+
         /** The answer comes later. Without one, the strangers send again and are asked about again. */
         fun askAbout(strangers: Set<String>) {
-            if (channel.getState(false) != ConnectivityState.READY) return
+            if (!isReady()) return
 
             PeerGrpc.newStub(channel).withDeadlineAfter(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS).describe(
                 DescribeRequest.getDefaultInstance(),
                 object : StreamObserver<DescribeResponse> {
-                    override fun onNext(value: DescribeResponse) = directory.introduce(strangers, value.membersList.toPeerAddresses())
+                    override fun onNext(value: DescribeResponse) {
+                        val known = knownInstance(peerId)
+                        if (known == null || known == value.instanceId) directory.introduce(strangers, value.membersList.toPeerAddresses())
+                    }
 
                     override fun onError(cause: Throwable) = logger.debug("node {} got no list of the members from {}", nodeId, peerId, cause)
 
@@ -206,14 +231,14 @@ internal class PeerConnections(
 
         private inner class OpenStream(val probe: Boolean) : StreamObserver<SendResponse> {
             var requests: ClientCallStreamObserver<PeerMessage>? = null
-            private var response: Refusal? = null
+            private var response: SendResponse? = null
 
             @Volatile
             var isFinished = false
                 private set
 
             override fun onNext(value: SendResponse) {
-                response = value.refusal
+                response = value
                 isFinished = true
             }
 
@@ -231,14 +256,14 @@ internal class PeerConnections(
                     // Keep this stream in the slot until its result is recorded, so the next one cannot overtake it.
                     val result = response.takeIf { reason == null }
                     if (result != null) {
-                        nextProbe = result != Refusal.NONE
+                        nextProbe = result.refusal != Refusal.NONE
                         refusedAt = if (nextProbe) nanoTime() else null
                         if (!channel.isShutdown) onResponse(peerId, result)
                     } else {
                         nextProbe = true
                     }
-                    if (reason != null || result != Refusal.NONE) {
-                        logger.info("node {} lost its connection to {}: {}", nodeId, peerId, reason ?: result)
+                    if (reason != null || result?.refusal != Refusal.NONE) {
+                        logger.info("node {} lost its connection to {}: {}", nodeId, peerId, reason ?: result?.refusal)
                     }
                 } finally {
                     stream.compareAndSet(this, null)

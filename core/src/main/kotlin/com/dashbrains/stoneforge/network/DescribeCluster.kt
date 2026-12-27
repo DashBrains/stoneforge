@@ -29,6 +29,7 @@ internal fun describeCluster(
         .addAllFounders(founders.toPeerRecords())
         .addAllSplitKeys(identity.splitKeys.map { ByteString.copyFrom(it.toByteArray()) })
         .addAllMembers(current.toPeerRecords())
+        .setInstanceId(identity.instanceId)
         .build()
 }
 

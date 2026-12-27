@@ -19,6 +19,7 @@ import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.KnownPeers
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.NodeIdentity
+import com.dashbrains.stoneforge.storage.toPeerAddresses
 import io.grpc.Server
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder
 import io.microraft.RaftConfig
@@ -97,26 +98,29 @@ class StoneforgeNode private constructor(
                 val splitKeysHash = KeyRange.fingerprint(identity.splitKeys)
                 val peers = KnownPeers(database)
                 knownPeers = peers
-                val directory = PeerDirectory(
-                    settings = options.members,
-                    contacts = identity.contacts,
-                    members = { replicas?.members().orEmpty() },
-                    useContacts = { !identity.isFounder && replicas?.all.orEmpty().none { it.appliedIndex > 0 } },
-                )
                 val failed = AtomicBoolean()
-                val refusals = PeerRefusals(voters = { replicas?.voters().orEmpty() }) {
+                val refusals = PeerRefusals {
                     val running = checkNotNull(replicas)
                     if (!running.isStopping && failed.compareAndSet(false, true)) {
                         logger.error(
-                            "Node {} was refused by a majority of its known voters, so start the machine as a new node with an empty directory and a new ID and replace the old ID with it.",
+                            "Node {} was refused by a majority of the current voters, because it was removed or lost its data. Start the machine as a new node with an empty directory and a new ID, and replace the old ID with it if that has not happened yet.",
                             identity.nodeId,
                         )
                         running.stop()
                     }
                 }
-                val transportConnections = PeerConnections(
-                    options.nodeId, identity.instanceId, directory, splitKeysHash, System::nanoTime, refusals::record,
+                val directory = PeerDirectory(
+                    nodeId = identity.nodeId,
+                    founders = identity.members,
+                    settings = options.members,
+                    contacts = identity.contacts,
+                    members = { replicas?.members().orEmpty() },
+                    judges = refusals::judges,
+                    nanoTime = System::nanoTime,
                 )
+                val transportConnections = PeerConnections(
+                    options.nodeId, identity.instanceId, directory, splitKeysHash, System::nanoTime, peers::get,
+                ) { peerId, response -> refusals.record(peerId, response.refusal, response.votersList.toPeerAddresses()) }
                 connections = transportConnections
                 val raft = raftConfig(options)
                 val random = SecureRandom()
@@ -140,6 +144,7 @@ class StoneforgeNode private constructor(
                     directory = directory,
                     knownPeers = peers,
                     splitKeysHash = splitKeysHash,
+                    voters = { directory.currentMembers().filterKeys(running.voters()::contains) },
                     description = {
                         val current = directory.currentMembers()
                         if (!running.isStopping && identity.nodeId in current) describeCluster(identity, options.members, current) else null
