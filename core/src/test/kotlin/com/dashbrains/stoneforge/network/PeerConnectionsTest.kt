@@ -74,7 +74,7 @@ class PeerConnectionsTest {
         startServer("n2")
         awaitMessage()
 
-        for (rangeId in 1L..3L) connections.send("n2", rangeId, ReplicaMessage.DataExpired(100L + rangeId))
+        for (rangeId in 1L..3L) sendAccepted(rangeId, ReplicaMessage.DataExpired(100L + rangeId))
         val arrived = generateSequence { received.poll(5, TimeUnit.SECONDS) }
             .filter { (it.message as ReplicaMessage.DataExpired).transferId > 100 }.take(3).toList()
 
@@ -88,7 +88,10 @@ class PeerConnectionsTest {
         startServer("n2")
         awaitMessage()
 
-        val arrived = List(10) { sendAndWait(5_000) }
+        val arrived = List(10) {
+            sendAccepted(rangeId = 1, ReplicaMessage.DataExpired(1))
+            received.poll(5, TimeUnit.SECONDS)
+        }
 
         assertEquals(10, arrived.filterNotNull().size)
         // The connection can need more than one message until the first arrives.
@@ -152,6 +155,16 @@ class PeerConnectionsTest {
         repeat(seconds * 10) { sendAndWait(100)?.let { return it } }
 
         return assertNotNull(null, "no message arrived within $seconds seconds")
+    }
+
+    /** A new stream can refuse messages for a moment, even after the first one has arrived. */
+    private fun sendAccepted(rangeId: Long, message: ReplicaMessage) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+
+        while (!connections.send("n2", rangeId, message)) {
+            check(System.nanoTime() < deadline) { "the connection accepted no message within 10 seconds" }
+            Thread.sleep(1)
+        }
     }
 
     private fun sendAndWait(millis: Long): Received? {
