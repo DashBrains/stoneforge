@@ -66,13 +66,13 @@ internal class NodeReplicas private constructor(identity: NodeIdentity, ranges: 
      * Any thread may call this, also for each message. It returns a map that never changes, and reads
      * the members of all ranges again only after those of one have changed.
      */
-    fun members(): Map<String, InetSocketAddress?> = members.current().addresses
+    fun members(): Map<String, InetSocketAddress?> = members.current().members.addresses
 
-    /** Whether the [members] cover every range. A node that joined later lacks those of the ranges that have not added it yet. */
-    fun knowsAllMembers(): Boolean = members.areComplete()
+    /** The same members, and whether they cover every range. A node that joined later lacks those of the ranges that have not added it yet. */
+    fun joinedMembers(): JoinedMembers = members.current()
 
     /** The nodes among the [members] that vote in any range. It reads the same and is as safe and cheap. */
-    fun voters(): Set<String> = members.current().voting
+    fun voters(): Set<String> = members.current().members.voting
 
     operator fun get(rangeId: Long): Replica = checkNotNull(table.find(rangeId)) { "node $nodeId has no range ${KeyRange.labelOf(rangeId)}" }
 

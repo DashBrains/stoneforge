@@ -23,11 +23,11 @@ class MemberAddressTest {
         cluster.join("n4")
         val new = checkNotNull(cluster.node("n4")).replicas
         assertEquals(emptySet(), new.members().keys, "it takes those that created the cluster for its members")
-        assertFalse(new.knowsAllMembers())
+        assertFalse(new.joinedMembers().areComplete)
         cluster.addLearner(old)
 
         cluster.loop.runFor(2_000)
-        assertTrue(new.knowsAllMembers())
+        assertTrue(new.joinedMembers().areComplete)
         cluster.requireAddress(nodeCount = 4)
         for (node in cluster.runningNodes) {
             assertEquals(cluster.nodeIds.toSet(), node.replicas.members().keys)

@@ -25,21 +25,23 @@ internal class RangeMembers(private val identity: NodeIdentity, private val repl
     }
 
     /** The committed and the effective members of all ranges together. */
-    fun current(): GroupMembers = joined().members
-
-    /** Whether the members of every range count. */
-    fun areComplete(): Boolean = joined().areComplete
-
-    private fun joined(): Joined {
+    fun current(): JoinedMembers {
         // Read before the members, so that a change meanwhile makes the next call join them again.
         val count = changeCount.get()
-        newest?.let { if (it.changeCount == count) return it }
+        newest?.let { if (it.changeCount == count) return it.joined }
 
         val ranges = replicas().map { listOf(it.committedMembers, it.effectiveMembers) }
         val current = ranges.filter { lists -> identity.isFounder || lists.any { identity.nodeId in it.all } }
 
-        return Joined(count, GroupMembers.unionOf(current.flatten()), areComplete = current.size == ranges.size).also { newest = it }
+        return JoinedMembers(GroupMembers.unionOf(current.flatten()), areComplete = current.size == ranges.size).also { newest = Joined(count, it) }
     }
 
-    private class Joined(val changeCount: Long, val members: GroupMembers, val areComplete: Boolean)
+    private class Joined(val changeCount: Long, val joined: JoinedMembers)
+}
+
+/** The [members] are not complete while a range has not added this node yet. */
+internal class JoinedMembers(val members: GroupMembers, val areComplete: Boolean) {
+    companion object {
+        val NONE = JoinedMembers(GroupMembers(emptyMap(), emptySet()), areComplete = false)
+    }
 }

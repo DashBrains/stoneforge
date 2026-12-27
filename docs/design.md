@@ -223,11 +223,11 @@ Every data directory gets a random instance ID when a node first uses it. Every 
 
 A node that lost its data must not vote. It has forgotten which entries it acknowledged, and it could elect a leader that lacks them.
 
-The first two refusals name the current voters. The refused node also asks those that it does not know. Once a majority of the voters that one node names refuses it, it stops itself and logs what to do. A single refusal never stops a node. A quiet connection asks every ten seconds.
+The first two refusals name the current voters. The refused node also asks those that it does not know. Once a majority of the voters that one node names refuses it, it stops itself and logs what to do. A single refusal never stops a node. A node asks every ten seconds over each quiet connection.
 
-A node can come back after another one was replaced. If the new node leads, the returning node hears only from a stranger. It asks the members that it knows for the current members, and accepts the stranger if one of them lists it. That holds for a minute, unless they confirm it again. It never accepts a node that created the cluster and was removed since. If all other nodes were replaced while a node was away, it knows nobody to ask. It logs an error and has to be replaced as well.
+A node can come back after another one was replaced. If the new node leads, the returning node hears only from a stranger. It asks the members that it knows for the current members, and accepts the stranger if one of them lists it. That holds for a minute, unless they confirm it again. The stranger cannot confirm itself. It never accepts a node that created the cluster and was removed since. If all other nodes were replaced while a node was away, it knows nobody to ask. It logs an error and has to be replaced as well.
 
-A new node asks a running member once for the nodes that created the cluster, the first split keys and the current members. It stores them before it opens any range. The start of a log can name members that were replaced long ago. The new node therefore also listens to the members it was told about, until every range has added it.
+A new node asks a running member once for the nodes that created the cluster, the first split keys and the current members with their instance IDs. It stores them before it opens any range. It can then refuse a member that lost its data before the two ever met. The start of a log can name members that were replaced long ago. The new node therefore also listens to the members it was told about, until every range has added it.
 
 ## Network
 

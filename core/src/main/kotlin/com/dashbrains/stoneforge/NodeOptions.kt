@@ -1,6 +1,6 @@
 package com.dashbrains.stoneforge
 
-import com.dashbrains.stoneforge.network.joinIdentity
+import com.dashbrains.stoneforge.network.joinCluster
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.NodeIdentity
@@ -50,6 +50,7 @@ data class NodeOptions(
         if (stored != null && !stored.isFounder) return stored
         if (joinThrough == null || stored != null) return NodeIdentity(nodeId, members.keys, splitKeys.toList(), founderAddresses = members).claim(database)
 
-        return joinIdentity(nodeId, joinThrough).claim(database)
+        val cluster = joinCluster(nodeId, joinThrough)
+        return cluster.identity.claim(database, cluster.instances)
     }
 }

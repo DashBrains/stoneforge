@@ -1,5 +1,7 @@
 package com.dashbrains.stoneforge.network
 
+import com.dashbrains.stoneforge.range.JoinedMembers
+import com.dashbrains.stoneforge.storage.GroupMembers
 import java.net.InetSocketAddress
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
@@ -60,7 +62,7 @@ class PeerDirectoryTest {
         val asked = directory.takeStrangers()
         assertEquals(setOf("new"), asked)
         assertEquals(emptySet(), directory.takeStrangers())
-        directory.introduce(asked, mapOf("n1" to address(7100), "new" to new, "other" to address(7500)))
+        directory.introduce("n1", asked, mapOf("n1" to address(7100), "new" to new, "other" to address(7500)))
         assertEquals(setOf("n1", "n2", "new"), directory.membersForTraffic())
         assertEquals(new, directory.reachableAddress("new"))
         assertEquals(setOf("n1", "n2"), directory.currentMembers().keys, "others are told only what the ranges say")
@@ -72,19 +74,20 @@ class PeerDirectoryTest {
         assertEquals(setOf("n1", "n2"), directory.membersForTraffic(), "the ranges have dropped it since")
     }
 
-    /** A node that lags or has lost its data can still list one that was removed. */
+    /** A node that lags can still list one that was removed, and the removed one lists itself. */
     @Test
     fun `an introduction ends unless others confirm it`() {
         val directory = directory()
         val described = mapOf("new" to address(7400))
-        directory.introduce(setOf("new"), described)
+        directory.introduce("n1", setOf("new"), described)
 
         nanoTime += TimeUnit.SECONDS.toNanos(50)
         assertEquals(setOf("new"), directory.introducedNodes())
-        directory.introduce(directory.introducedNodes(), described)
+        directory.introduce("n2", directory.introducedNodes(), described)
         nanoTime += TimeUnit.SECONDS.toNanos(50)
         assertEquals(setOf("n1", "n2", "new"), directory.reachableNodes().keys)
 
+        directory.introduce("new", directory.introducedNodes(), described)
         nanoTime += TimeUnit.SECONDS.toNanos(11)
         assertEquals(setOf("n1", "n2"), directory.reachableNodes().keys)
         assertEquals(setOf("n1", "n2"), directory.membersForTraffic())
@@ -111,7 +114,7 @@ class PeerDirectoryTest {
     private fun directory(
         settings: Map<String, InetSocketAddress> = emptyMap(),
         contacts: Map<String, InetSocketAddress?> = emptyMap(),
-    ) = PeerDirectory(founders = setOf("n1", "n2", "n3"), settings, contacts, { members }, { knowsAllMembers }, { judges }, { nanoTime })
+    ) = PeerDirectory(founders = setOf("n1", "n2", "n3"), settings, contacts, { JoinedMembers(GroupMembers(members, members.keys), knowsAllMembers) }, { judges }, { nanoTime })
 
     private fun address(port: Int) = InetSocketAddress.createUnresolved("localhost", port)
 }

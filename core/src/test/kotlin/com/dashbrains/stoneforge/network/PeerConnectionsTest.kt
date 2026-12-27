@@ -2,6 +2,8 @@ package com.dashbrains.stoneforge.network
 
 import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
 import com.dashbrains.stoneforge.raft.ReplicaMessage
+import com.dashbrains.stoneforge.range.JoinedMembers
+import com.dashbrains.stoneforge.storage.GroupMembers
 import com.dashbrains.stoneforge.storage.KnownPeers
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import io.grpc.Attributes
@@ -231,13 +233,24 @@ class PeerConnectionsTest {
         assertEquals(Refusal.REMOVED, awaitResponse())
     }
 
+    @Test
+    fun `a node that only checked once and never sent anything learns that it was removed`() {
+        startServer("n2")
+        assertEquals(Refusal.NONE, awaitResponse())
+
+        receivingMembers.set(setOf("n2"))
+        skippedNanos.set(TimeUnit.SECONDS.toNanos(11))
+
+        assertEquals(Refusal.REMOVED, awaitResponse())
+    }
+
     private fun newConnections() = PeerConnections(
         "n1", instanceId = 20, directory = directory("n1", remoteMembers::get),
         splitKeysHash = 1, nanoTime = { System.nanoTime() + skippedNanos.get() }, knownInstance = { null }, onResponse = { _, response -> results.add(response.refusal) },
     )
 
     private fun directory(nodeId: String, members: () -> Map<String, InetSocketAddress?>) =
-        PeerDirectory(founders = setOf("n1", nodeId), emptyMap(), emptyMap(), members, { true }, { emptyMap() }, System::nanoTime)
+        PeerDirectory(founders = setOf("n1", nodeId), emptyMap(), emptyMap(), { JoinedMembers(GroupMembers(members(), emptySet()), areComplete = true) }, { emptyMap() }, System::nanoTime)
 
     private fun awaitResponse(): Refusal? {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)

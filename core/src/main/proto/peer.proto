@@ -37,6 +37,9 @@ message DescribeResponse {
   repeated com.dashbrains.stoneforge.raft.PeerAddressRecord members = 3;
   // Of the node that answers. A node that lost its data describes the cluster as it was at the start.
   fixed64 instance_id = 4;
+  // Of the members that the node has met, itself included. A new node would otherwise accept a member that
+  // lost its data as long as it has not met it before.
+  map<string, fixed64> member_instance_ids = 5;
 }
 
 message PeerMessage {

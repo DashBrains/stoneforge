@@ -12,6 +12,7 @@ import com.dashbrains.stoneforge.network.proto.PeerGrpc
 import com.dashbrains.stoneforge.network.proto.PeerMessage
 import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
 import com.dashbrains.stoneforge.raft.ReplicaMessage
+import com.dashbrains.stoneforge.range.JoinedMembers
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.KnownPeers
 import com.dashbrains.stoneforge.storage.NodeDatabase
@@ -68,9 +69,9 @@ class NodeJoiningTest {
         val own = addresses.getValue("new")
         val options = joining("new", own, seed, directory.resolve("new"))
         val crashed = directory.resolve("crashed")
-        val cluster = NodeIdentity("later", founders.keys, splitKeys, founderAddresses = founders)
+        val cluster = NodeIdentity("later", founders.keys, splitKeys, instanceId = 19, founderAddresses = founders)
         val current = mapOf("later" to seed, "n1" to addresses.getValue("n1"))
-        val stored = withPeerServer(seed, descriptionService(describeCluster(cluster, emptyMap(), current))) {
+        val stored = withPeerServer(seed, descriptionService(describeCluster(cluster, emptyMap(), current) { id -> 23L.takeIf { id == "n1" } })) {
             NodeDatabase.open(options.dataDirectory).use { database ->
                 options.claimIdentity(database).also { database.copyAfterPowerLoss(options.dataDirectory, crashed) }
             }
@@ -86,7 +87,7 @@ class NodeJoiningTest {
             assertEquals(founders.keys, identity.members)
 
             KnownPeers(database).use { knownPeers ->
-                val directory = PeerDirectory(identity.members, restarted.members, identity.contacts, { emptyMap() }, { false }, { emptyMap() }, System::nanoTime)
+                val directory = PeerDirectory(identity.members, restarted.members, identity.contacts, { JoinedMembers.NONE }, { emptyMap() }, System::nanoTime)
                 val handled = CompletableFuture<String>()
                 val service = PeerService(
                     "new", identity.members, directory, knownPeers, splitKeysHash,
@@ -99,6 +100,7 @@ class NodeJoiningTest {
                 withPeerServer(own, service) {
                     assertEquals(Refusal.REMOVED, deliverToPeer(own, message("n3", "new", 17)))
                     assertEquals(Refusal.UNKNOWN, deliverToPeer(own, message("unlisted", "new", 21)))
+                    assertEquals(Refusal.OTHER_INSTANCE, deliverToPeer(own, message("n1", "new", 31)), "it lost its data before the new node met it")
                     assertNull(knownPeers["n3"])
                     assertNull(knownPeers["unlisted"])
                     assertEquals(Refusal.NONE, deliverToPeer(own, message("later", "new", 19)))
@@ -120,7 +122,7 @@ class NodeJoiningTest {
         val seed = addresses.getValue("n1")
         val cluster = NodeIdentity("n1", founders.keys, splitKeys, founderAddresses = founders)
         val current = mapOf("n1" to seed, "later" to addresses.getValue("later"))
-        withPeerServer(seed, descriptionService(describeCluster(cluster, founders, current))) {
+        withPeerServer(seed, descriptionService(describeCluster(cluster, founders, current) { null })) {
             for (id in listOf("n3", "later")) {
                 val options = joining(id, addresses.getValue(id), seed, directory.resolve(id))
                 val failure = assertFailsWith<IllegalStateException> { StoneforgeNode.start(options).close() }
@@ -144,7 +146,7 @@ class NodeJoiningTest {
     fun `a joining node retries an unavailable description`() {
         val seed = addresses.getValue("n1")
         val options = joining("new", addresses.getValue("new"), seed, directory.resolve("new"))
-        val description = describeCluster(NodeIdentity("n1", founders.keys, splitKeys), founders, founders)
+        val description = describeCluster(NodeIdentity("n1", founders.keys, splitKeys), founders, founders) { null }
         val attempts = AtomicInteger()
         val service = object : PeerGrpc.PeerImplBase() {
             override fun describe(request: DescribeRequest, responses: StreamObserver<DescribeResponse>) {

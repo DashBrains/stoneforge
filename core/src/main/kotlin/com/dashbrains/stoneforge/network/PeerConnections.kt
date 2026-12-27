@@ -104,7 +104,7 @@ internal class PeerConnections(
         val asked = strangers + directory.introducedNodes()
         if (asked.isNotEmpty()) current.forEach { it.askAbout(asked) }
 
-        if (current.any(Connection::isReady)) meetingsWhileLost = 0 else if (strangers.isNotEmpty()) meetingsWhileLost++
+        if (current.any(Connection::isAccepted)) meetingsWhileLost = 0 else if (strangers.isNotEmpty()) meetingsWhileLost++
         if (meetingsWhileLost == LOST_AFTER_MEETINGS && strangers.isNotEmpty()) {
             logger.error(
                 "node {} reaches none of the members it knows and hears from {} nodes it does not know. If the cluster replaced all others while this node was away, replace this node as well.",
@@ -148,6 +148,9 @@ internal class PeerConnections(
         private val stream = AtomicReference<OpenStream?>()
         private var lastReconnect = nanoTime()
         private var lastCheck = nanoTime()
+
+        /** Whether the other node has to accept this one before it gets messages. */
+        @Volatile
         private var nextProbe = true
         private var refusedAt: Long? = null
 
@@ -159,15 +162,21 @@ internal class PeerConnections(
 
         /** Asks whether the other node still accepts this one. It answers only if it does not. */
         fun checkStanding() = synchronized(sendLock) {
-            val open = stream.get() ?: return@synchronized if (nextProbe) probe() else Unit
-            val requests = open.requests?.takeIf { !open.probe && !open.isFinished && it.isReady } ?: return@synchronized
-            if (nanoTime() - lastCheck < TimeUnit.SECONDS.toNanos(STANDING_CHECK_SECONDS)) return@synchronized
+            val open = stream.get()
+            val isDue = nanoTime() - lastCheck >= TimeUnit.SECONDS.toNanos(STANDING_CHECK_SECONDS)
 
-            lastCheck = nanoTime()
-            requests.onNext(envelope(PeerMessage.newBuilder()))
+            if (open == null) {
+                if (nextProbe || isDue) probe()
+            } else if (isDue && !open.probe && !open.isFinished && open.requests?.isReady == true) {
+                lastCheck = nanoTime()
+                open.requests?.onNext(envelope(PeerMessage.newBuilder()))
+            }
         }
 
-        fun isReady(): Boolean = channel.getState(false) == ConnectivityState.READY
+        private fun isReady(): Boolean = channel.getState(false) == ConnectivityState.READY
+
+        /** Another node can have taken over the address, so an open connection alone says nothing. */
+        fun isAccepted(): Boolean = isReady() && !nextProbe
 
         /** The answer comes later. Without one, the strangers send again and are asked about again. */
         fun askAbout(strangers: Set<String>) {
@@ -178,7 +187,7 @@ internal class PeerConnections(
                 object : StreamObserver<DescribeResponse> {
                     override fun onNext(value: DescribeResponse) {
                         val known = knownInstance(peerId)
-                        if (known == null || known == value.instanceId) directory.introduce(strangers, value.membersList.toPeerAddresses())
+                        if (known == null || known == value.instanceId) directory.introduce(peerId, strangers, value.membersList.toPeerAddresses())
                     }
 
                     override fun onError(cause: Throwable) = logger.debug("node {} got no list of the members from {}", nodeId, peerId, cause)
@@ -207,6 +216,7 @@ internal class PeerConnections(
         private fun probe() {
             val requests = openStream(probe = true)?.requests ?: return
 
+            lastCheck = nanoTime()
             requests.onNext(envelope(PeerMessage.newBuilder()))
             requests.onCompleted()
         }

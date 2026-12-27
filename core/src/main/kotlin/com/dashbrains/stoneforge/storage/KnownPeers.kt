@@ -33,9 +33,8 @@ internal class KnownPeers(private val database: NodeDatabase) : AutoCloseable {
         check(!isClosed) { "the known peers table is closed" }
 
         instances.getOrPut(id) {
-            val record = KnownPeerRecord.newBuilder().setInstanceId(instanceId).build()
             WriteBatch().use { batch ->
-                batch.put(database.metadata, PEER_PREFIX + id.encodeToByteArray(), record.toByteArray())
+                put(batch, database, id, instanceId)
                 database.write(batch)
             }
             database.sync()
@@ -48,5 +47,12 @@ internal class KnownPeers(private val database: NodeDatabase) : AutoCloseable {
     @Synchronized
     override fun close() {
         isClosed = true
+    }
+
+    companion object {
+        fun put(batch: WriteBatch, database: NodeDatabase, id: String, instanceId: Long) {
+            val record = KnownPeerRecord.newBuilder().setInstanceId(instanceId).build()
+            batch.put(database.metadata, PEER_PREFIX + id.encodeToByteArray(), record.toByteArray())
+        }
     }
 }

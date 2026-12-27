@@ -34,9 +34,10 @@ internal data class NodeIdentity(
     /**
      * Stores this identity and the first ranges durably if the database is new. Otherwise checks the
      * node, founders and split keys, then returns its existing identity. Call before opening any range.
+     * A new database also gets the [peers], which are the instance IDs of the nodes that others have met.
      */
-    fun claim(database: NodeDatabase): NodeIdentity {
-        val stored = read(database, nodeId) ?: return withInstanceId().also { it.store(database) }
+    fun claim(database: NodeDatabase, peers: Map<String, Long> = emptyMap()): NodeIdentity {
+        val stored = read(database, nodeId) ?: return withInstanceId().also { it.store(database, peers) }
 
         check(stored.members == members) { "this data belongs to a cluster of ${stored.members}, not $members" }
         check(stored.splitKeys == splitKeys) {
@@ -54,7 +55,7 @@ internal data class NodeIdentity(
         return copy(instanceId = generateSequence(random::nextLong).first { it != 0L })
     }
 
-    private fun store(database: NodeDatabase) {
+    private fun store(database: NodeDatabase, peers: Map<String, Long>) {
         val record = NodeIdentityRecord.newBuilder()
             .setFormatVersion(FORMAT_VERSION)
             .setNodeId(nodeId)
@@ -68,6 +69,7 @@ internal data class NodeIdentity(
         WriteBatch().use { batch ->
             batch.put(database.metadata, IDENTITY_KEY, record.toByteArray())
             for (range in KeyRange.cutAt(splitKeys)) RangeList.put(batch, database, range)
+            for ((id, instanceId) in peers) KnownPeers.put(batch, database, id, instanceId)
             database.write(batch)
         }
         database.sync()

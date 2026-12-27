@@ -10,6 +10,7 @@ import com.dashbrains.stoneforge.raft.Replica
 import com.dashbrains.stoneforge.raft.ReplicaConfig
 import com.dashbrains.stoneforge.raft.ReplicaRuntime
 import com.dashbrains.stoneforge.raft.ReplicaTransport
+import com.dashbrains.stoneforge.range.JoinedMembers
 import com.dashbrains.stoneforge.range.LeaderBalancer
 import com.dashbrains.stoneforge.range.NodeReplacement
 import com.dashbrains.stoneforge.range.NodeReplicas
@@ -130,8 +131,7 @@ class StoneforgeNode private constructor(
                     founders = identity.members,
                     settings = options.members,
                     contacts = identity.contacts,
-                    members = { replicas?.members().orEmpty() },
-                    knowsAllMembers = { replicas?.knowsAllMembers() ?: false },
+                    members = { replicas?.joinedMembers() ?: JoinedMembers.NONE },
                     judges = refusals::judges,
                     nanoTime = System::nanoTime,
                 )
@@ -164,7 +164,7 @@ class StoneforgeNode private constructor(
                     voters = { directory.currentMembers().filterKeys(running.voters()::contains) },
                     description = {
                         val current = directory.currentMembers()
-                        if (!running.isStopping && identity.nodeId in current) describeCluster(identity, options.members, current) else null
+                        if (!running.isStopping && identity.nodeId in current) describeCluster(identity, options.members, current, peers::get) else null
                     },
                     onStorageFailure = { failure ->
                         if (!running.isStopping && failed.compareAndSet(false, true)) {

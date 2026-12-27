@@ -22,18 +22,25 @@ internal fun describeCluster(
     identity: NodeIdentity,
     settings: Map<String, InetSocketAddress>,
     current: Map<String, InetSocketAddress?>,
+    knownInstance: (String) -> Long?,
 ): DescribeResponse {
     val founders = identity.members.associateWith { settings[it] ?: current[it] ?: identity.founderAddresses[it] }
+
+    val instances = current.keys.mapNotNull { id -> knownInstance(id)?.let { id to it } }.toMap() + (identity.nodeId to identity.instanceId)
 
     return DescribeResponse.newBuilder()
         .addAllFounders(founders.toPeerRecords())
         .addAllSplitKeys(identity.splitKeys.map { ByteString.copyFrom(it.toByteArray()) })
         .addAllMembers(current.toPeerRecords())
         .setInstanceId(identity.instanceId)
+        .putAllMemberInstanceIds(instances)
         .build()
 }
 
-internal fun joinIdentity(nodeId: String, seed: InetSocketAddress): NodeIdentity {
+/** What a new node learns from a running member. The [instances] are those of the members. */
+internal class ClusterDescription(val identity: NodeIdentity, val instances: Map<String, Long>)
+
+internal fun joinCluster(nodeId: String, seed: InetSocketAddress): ClusterDescription {
     val channel = NettyChannelBuilder.forAddress(seed.hostString, seed.port)
         .usePlaintext()
         .maxInboundMessageSize(MAX_MESSAGE_BYTES)
@@ -65,10 +72,12 @@ internal fun joinIdentity(nodeId: String, seed: InetSocketAddress): NodeIdentity
                 "node $nodeId is already a founder or member of the cluster at $seed, so use a new node ID"
             }
 
-            return NodeIdentity(
+            val identity = NodeIdentity(
                 nodeId, founders.keys, response.splitKeysList.map { Bytes.of(it.toByteArray()) },
                 contacts = members, founderAddresses = founders,
             )
+
+            return ClusterDescription(identity, response.memberInstanceIdsMap)
         }
     } finally {
         channel.shutdownNow()
