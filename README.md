@@ -190,6 +190,7 @@ Check more simulated histories, or replay one that failed:
 | `client` | The client for remote servers and its network protocol |
 | `server` | The server process |
 | `benchmark` | The tool that measures a running cluster |
+| `microraft` | The source of MicroRaft 0.9 with a fix, under its own license |
 | `docs/design.md` | How it works |
 | `docs/decisions.md` | Choices that are expensive to reverse, and why |
 | `docs/roadmap.md` | What gets built next |

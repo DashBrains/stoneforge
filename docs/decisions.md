@@ -4,7 +4,7 @@ Each entry records a choice that would be expensive to reverse.
 
 ## 1. MicroRaft instead of Apache Ratis
 
-Stoneforge uses MicroRaft 0.9. MicroRaft lets Stoneforge supply the storage, network, clock, randomness and executor. That allows one RocksDB write-ahead log per node and repeatable cluster simulation.
+Stoneforge uses MicroRaft 0.9, with one fix described in decision 15. MicroRaft lets Stoneforge supply the storage, network, clock, randomness and executor. That allows one RocksDB write-ahead log per node and repeatable cluster simulation.
 
 Ratis 3.3.1 manages its own log files and timers, so neither would be possible without changing Ratis.
 
@@ -113,3 +113,13 @@ A node can fetch data from after a split that it never saw. The leader then send
 The alternative was to install the lower half first, delete the rest and fetch each new range later. Each transfer would be smaller, but the cluster could lose acknowledged writes. The leader may be the only node that has applied the split, while a second node has it only in its log. If the third node now deletes its upper half before the new data arrives and the leader is lost, two of three nodes are left and neither can start the new range with all of its data.
 
 The cost is one larger transfer, which starts over as a whole if it fails.
+
+## 15. The source of MicroRaft is part of this repository
+
+The `microraft` module holds the source of MicroRaft 0.9 with its tests. Release 0.9 has an election bug. If one of three nodes is down, the other two can refuse to elect each other forever. A node in an earlier term never learns the later one, although the refusal names it.
+
+Stoneforge first worked around this outside MicroRaft. It turned some refusals into consents, so that the node started an election that it had to lose. Each such election opened a new term, so over a bad connection a node could disturb a working cluster again and again. The fix inside MicroRaft is one condition. The node only takes over a term that another node is already in. A leader in an earlier term steps down once when it meets that term, as Raft requires.
+
+A fork with its own releases was the alternative. It needs a place to publish them, and every build of Stoneforge would have to fetch them from there.
+
+The costs are about 33,000 more lines, half of them tests, and a longer test run. New versions of MicroRaft have to be merged by hand. An application that uses Stoneforge as a library cannot use another version of MicroRaft in the same class path. Go back to the released library once a release contains the fix. `microraft/README.md` lists every change to the source.

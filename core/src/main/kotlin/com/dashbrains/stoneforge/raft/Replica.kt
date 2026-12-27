@@ -16,7 +16,6 @@ import io.microraft.RaftNodeStatus
 import io.microraft.RaftRole
 import io.microraft.model.log.SnapshotChunk
 import io.microraft.model.message.InstallSnapshotRequest
-import io.microraft.model.message.PreVoteResponse
 import io.microraft.model.message.RaftMessage
 import io.microraft.persistence.RestoredRaftState
 import io.microraft.report.RaftNodeReport
@@ -131,10 +130,12 @@ internal class Replica private constructor(
     /** Runs [task] after everything that the replica had to do before, such as handling the messages it received. */
     fun afterEarlierTasks(task: () -> Unit) = runtime.executor.execute(task)
 
-    private fun receive(message: RaftMessage) = when {
-        message is InstallSnapshotRequest && message.snapshotChunk != null -> runWhileActive { dataReceiver.onOffer(message) }
-        message is PreVoteResponse -> runWhileActive { node.handle(message.orConsentToLearnTerm(ownTerm = node.term.term)) }
-        else -> node.handle(message)
+    private fun receive(message: RaftMessage) {
+        if (message is InstallSnapshotRequest && message.snapshotChunk != null) {
+            runWhileActive { dataReceiver.onOffer(message) }
+        } else {
+            node.handle(message)
+        }
     }
 
     private fun runWhileActive(task: () -> Unit) = runtime.executor.execute { ifActive(task) }
