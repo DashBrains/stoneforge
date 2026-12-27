@@ -10,6 +10,8 @@ import com.dashbrains.stoneforge.network.proto.PeerMessage
 import com.dashbrains.stoneforge.raft.ChangeResult
 import com.dashbrains.stoneforge.raft.LogOperation
 import com.dashbrains.stoneforge.raft.NodeId
+import com.dashbrains.stoneforge.raft.Replacement
+import com.dashbrains.stoneforge.raft.ReplacementStep
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.raft.raftGroupId
 import com.dashbrains.stoneforge.raft.snapshotOffer
@@ -162,6 +164,26 @@ class PeerMessageCodecTest {
         )
 
         assertEquals(messages, messages.map(::overTheNetwork))
+    }
+
+    @Test
+    fun `keeps the request and every possible answer to a replacement step`() {
+        val address = InetSocketAddress.createUnresolved("2001:db8::4", 7_000)
+        val request = ReplicaMessage.ReplacementRequest(27, Replacement("n3", "n4", address), membersIndex = 60)
+        val steps = listOf(
+            ReplacementStep.AddLearner("n4", address),
+            ReplacementStep.Promote("n4"),
+            ReplacementStep.Remove("n3"),
+            ReplacementStep.Wait("n4 does not have the data yet"),
+            ReplacementStep.Refused("both n3 and n4 already vote in this range"),
+            ReplacementStep.Done,
+        )
+
+        assertEquals(request, overTheNetwork(request))
+        for (step in steps) {
+            val answer = ReplicaMessage.ReplacementAnswer(27, step)
+            assertEquals(answer, overTheNetwork(answer))
+        }
     }
 
     @Test

@@ -37,6 +37,8 @@ internal object PeerMessageCodec {
             is ReplicaMessage.DataExpired -> encoded.setDataExpired(DataExpiredMessage.newBuilder().setTransferId(message.transferId))
             is ReplicaMessage.ChangeRequest -> encode(message, encoded)
             is ReplicaMessage.ChangeAnswer -> encode(message, encoded)
+            is ReplicaMessage.ReplacementRequest -> encoded.setReplacementRequest(ReplacementMessageCodec.encode(message))
+            is ReplicaMessage.ReplacementAnswer -> encoded.setReplacementAnswer(ReplacementMessageCodec.encode(message))
             is ReplicaMessage.ReadIndexRequest -> encoded.setReadIndexRequest(ReadIndexRequestMessage.newBuilder().setCallId(message.callId))
             is ReplicaMessage.ReadIndex -> encoded.setReadIndex(
                 ReadIndexMessage.newBuilder().setCallId(message.callId).setIndex(message.index),
@@ -63,6 +65,8 @@ internal object PeerMessageCodec {
         PeerMessage.ContentCase.SPLIT_REQUEST -> message.splitRequest.run { ReplicaMessage.ChangeRequest(callId, LogRecordCodec.fromRecord(split)) }
         PeerMessage.ContentCase.WRITE_ANSWER -> decode(message.writeAnswer)
         PeerMessage.ContentCase.KEYS_MOVED -> ReplicaMessage.ChangeAnswer(message.keysMoved.callId, ChangeResult.KeysMoved)
+        PeerMessage.ContentCase.REPLACEMENT_REQUEST -> ReplacementMessageCodec.decode(message.replacementRequest)
+        PeerMessage.ContentCase.REPLACEMENT_ANSWER -> ReplacementMessageCodec.decode(message.replacementAnswer)
         PeerMessage.ContentCase.READ_INDEX_REQUEST -> ReplicaMessage.ReadIndexRequest(message.readIndexRequest.callId)
         PeerMessage.ContentCase.READ_INDEX -> message.readIndex.run { ReplicaMessage.ReadIndex(callId, index) }
         PeerMessage.ContentCase.CALL_FAILED -> message.callFailed.run { ReplicaMessage.CallFailed(callId, hadNoEffect) }

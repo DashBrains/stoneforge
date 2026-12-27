@@ -11,6 +11,7 @@ import com.dashbrains.stoneforge.raft.ReplicaConfig
 import com.dashbrains.stoneforge.raft.ReplicaRuntime
 import com.dashbrains.stoneforge.raft.ReplicaTransport
 import com.dashbrains.stoneforge.range.LeaderBalancer
+import com.dashbrains.stoneforge.range.NodeReplacement
 import com.dashbrains.stoneforge.range.NodeReplicas
 import com.dashbrains.stoneforge.range.RangeExecutors
 import com.dashbrains.stoneforge.range.RangeSplitter
@@ -39,14 +40,15 @@ private const val STOP_TIMEOUT_SECONDS = 30L
 
 /**
  * A running member of a cluster. It keeps one copy of the store and accepts every call, whichever
- * node leads. A call ends within about eight seconds, even if the cluster has no leader.
+ * node leads. A store call ends within about eight seconds, even if the cluster has no leader.
  */
 class StoneforgeNode private constructor(
     private val database: NodeDatabase,
     private val executors: RangeExecutors,
     private val connections: PeerConnections,
     private val knownPeers: KnownPeers,
-    private val replicas: NodeReplicas,
+    internal val replicas: NodeReplicas,
+    private val replacement: NodeReplacement,
     private val balancer: LeaderBalancer,
     private val server: Server,
 ) : KeyValueStore by replicas.store, AutoCloseable {
@@ -60,6 +62,20 @@ class StoneforgeNode private constructor(
     val stopped: CompletableFuture<Unit> get() = replicas.stopped.copy()
 
     /**
+     * Replaces a dead node across all ranges. Start the new node first with [NodeOptions.joinThrough].
+     * Run one replacement at a time in the cluster. Until it ends, the cluster cannot tolerate
+     * another node failure. The call can be repeated on this node or another one. It waits as
+     * long as the new node or a majority does not answer. Cancelling stops after the current step.
+     * [onProgress] receives a sentence when a step or the reason for waiting changes.
+     */
+    fun replaceNode(
+        deadNodeId: String,
+        newNodeId: String,
+        newAddress: InetSocketAddress,
+        onProgress: (String) -> Unit = {},
+    ): CompletableFuture<Unit> = replacement.start(deadNodeId, newNodeId, newAddress, onProgress)
+
+    /**
      * Stops the node and waits until its data is safe to open again. A callback of a call or of
      * [stopped] can run on a thread of the node, which cannot wait for itself. Close the node on
      * another thread. If this fails because the node is still busy, try again later.
@@ -70,6 +86,7 @@ class StoneforgeNode private constructor(
         // Before taking the lock, because another thread can hold it while it waits for this callback to end.
         check(!executors.isCurrentThread) { "a callback cannot close the node it runs on, use another thread" }
 
+        replacement.close()
         closeOnce(timeoutSeconds)
     }
 
@@ -168,6 +185,16 @@ class StoneforgeNode private constructor(
                 logger.info("node {} listens for other nodes on {}", options.nodeId, address)
 
                 val upkeep = executors.forUpkeep()
+                val replacement = NodeReplacement(
+                    nodeId = identity.nodeId,
+                    founders = identity.members,
+                    members = directory::membersForTraffic,
+                    hasMet = { peers[it] != null },
+                    ranges = { running.all },
+                    isStopping = { running.isStopping },
+                    executor = upkeep,
+                    clock = clock,
+                )
                 val balancer = LeaderBalancer(
                     nodeId = identity.nodeId,
                     replicas = running::activeReplicas,
@@ -176,6 +203,7 @@ class StoneforgeNode private constructor(
                     random = random,
                 )
                 running.stopped.thenRun {
+                    replacement.close()
                     balancer.close()
                     transportConnections.close()
                     peerServer.shutdownNow()
@@ -195,7 +223,7 @@ class StoneforgeNode private constructor(
                     ).start()
                 }
 
-                return StoneforgeNode(database, executors, transportConnections, peers, running, balancer, peerServer)
+                return StoneforgeNode(database, executors, transportConnections, peers, running, replacement, balancer, peerServer)
             } catch (failure: Throwable) {
                 try {
                     server?.let { stopServer(it, STOP_TIMEOUT_SECONDS) }

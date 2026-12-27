@@ -45,7 +45,7 @@ internal class Replica private constructor(
     store: RocksRaftStore,
     restored: RestoredRaftState,
     private val runtime: ReplicaRuntime,
-) : RangeStore {
+) : RangeStore, ReplacementRange {
 
     /** Completes when the replica no longer takes part in the cluster, whether [stop] or a failure caused it. */
     val stopped = CompletableFuture<Unit>()
@@ -67,8 +67,11 @@ internal class Replica private constructor(
         .build()
 
     private val local = LocalRaft(node)
-    private val router = CallRouter(config.nodeId, local, OwnData(state) { isServing && !isNew }, runtime.executor, runtime.random, runtime.transport::send)
     private val membersChanges = MembersChanges(node, local, config, runtime.clock)
+    private val router = CallRouter(
+        config.nodeId, local, OwnData(state) { isServing && !isNew }, runtime.executor, runtime.random,
+        runtime.transport::send, membersChanges::advance,
+    )
 
     private val dataSender = DataSender(state, config.maxDataPartBytes, runtime.random, ::send, ::runAfterSeconds)
 
@@ -214,11 +217,14 @@ internal class Replica private constructor(
         traced("split", finish = { }) { router.change(LogOperation.Split(key, newRangeId = runtime.random.nextLong()), time) }
 
     /**
-     * Takes the next step of [replacement] in this range and returns it once it is committed. It fails with a
-     * [StoreException] if this node does not lead the range, or while another change of the members or a
-     * transfer of the leadership is on its way. The caller then calls again, which is always safe.
+     * Asks the leader to take one step of [replacement] and returns the step once it is committed.
+     * The caller can repeat this after any [StoreException].
      */
-    fun advance(replacement: Replacement): CompletableFuture<ReplacementStep> = membersChanges.advance(replacement)
+    override fun advance(replacement: Replacement): CompletableFuture<ReplacementStep> =
+        router.advance(replacement, membersIndex = node.committedMembers.logIndex, CallTime())
+
+    override fun catchUp(): CompletableFuture<Unit> =
+        router.read(Consistency.STRONG, CallTime()) { }
 
     /** The data transfer asks again for whatever gets no answer. */
     private fun send(target: String, message: ReplicaMessage) {

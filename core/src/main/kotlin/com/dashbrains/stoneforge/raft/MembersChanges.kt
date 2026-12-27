@@ -15,14 +15,14 @@ private const val MISSING_ENTRY_DIVISOR = 10
 /** Changes the members of one range while this node leads it. */
 internal class MembersChanges(private val node: RaftNode, private val local: LocalRaft, private val config: ReplicaConfig, private val clock: Clock) {
 
-    /** See [Replica.advance]. */
-    fun advance(replacement: Replacement): CompletableFuture<ReplacementStep> {
+    /** The revision also keeps a delayed request from interfering with a later replacement. */
+    fun advance(replacement: Replacement, membersIndex: Long): CompletableFuture<ReplacementStep> {
         val result = CompletableFuture<ReplacementStep>()
 
         node.report.whenComplete { ordered, failure ->
             val report = ordered?.result
 
-            if (report == null || report.role != RaftRole.LEADER) {
+            if (report == null || report.role != RaftRole.LEADER || report.committedMembers.logIndex != membersIndex) {
                 result.completeExceptionally(StoreException.Unavailable(failure))
             } else {
                 val step = replacement.nextStep(viewOf(report))

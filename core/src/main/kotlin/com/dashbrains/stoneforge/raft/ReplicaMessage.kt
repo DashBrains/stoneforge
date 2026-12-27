@@ -34,6 +34,11 @@ internal sealed interface ReplicaMessage {
 
     data class ChangeAnswer(override val callId: Long, val result: ChangeResult) : Call
 
+    /** Only a leader with the same membership revision may take the next step. */
+    data class ReplacementRequest(override val callId: Long, val replacement: Replacement, val membersIndex: Long) : Call
+
+    data class ReplacementAnswer(override val callId: Long, val step: ReplacementStep) : Call
+
     /** Asks the leader up to which log entry a node must have applied the log to see every acknowledged write. */
     data class ReadIndexRequest(override val callId: Long) : Call
 

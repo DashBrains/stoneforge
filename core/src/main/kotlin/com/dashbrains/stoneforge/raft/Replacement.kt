@@ -1,7 +1,17 @@
 package com.dashbrains.stoneforge.raft
 
 import com.dashbrains.stoneforge.storage.GroupMembers
+import com.dashbrains.stoneforge.storage.KeyRange
 import java.net.InetSocketAddress
+import java.util.concurrent.CompletableFuture
+
+internal interface ReplacementRange {
+    val range: KeyRange
+
+    fun advance(replacement: Replacement): CompletableFuture<ReplacementStep>
+
+    fun catchUp(): CompletableFuture<Unit>
+}
 
 /** What has to happen next in one range to replace a node. Each change of the members is one entry in the log of the range. */
 internal sealed interface ReplacementStep {

@@ -2,7 +2,10 @@ package com.dashbrains.stoneforge.simulation
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Consistency
+import com.dashbrains.stoneforge.raft.Replacement
 import com.dashbrains.stoneforge.raft.ReplacementStep
+import com.dashbrains.stoneforge.raft.ReplicaMessage
+import com.dashbrains.stoneforge.range.NodeReplacement
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Files
 import java.nio.file.Path
@@ -10,6 +13,8 @@ import java.util.concurrent.CompletableFuture
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 /** Replaces nodes at chosen moments. The three nodes start with one range. */
@@ -43,6 +48,77 @@ class ReplacementSimulationTest {
             cluster.start(id)
             cluster.loop.runFor(3_000)
         }
+    }
+
+    @Test
+    fun `the replacement call finishes across power loss lost messages and a concurrent split`() {
+        SimulatedCluster(seed = 71001, directory, nodeCount = 5).use { cluster ->
+            val keys = cluster.splitAndFill()
+            val dead = cluster.loseLeader()
+            val new = "n6"
+            cluster.join(new)
+            val firstRange = cluster.ranges.single()
+            val leader = cluster.awaitLeader()
+            val host = cluster.runningNodes.first { it != leader && it.id != new }
+            assertTrue(cluster.loop.runUntil(5_000) { host.replica.leaderId == leader.id })
+
+            var dropped = 0
+            cluster.extraDelayMillis = { from, to ->
+                if (from == new || to == new) {
+                    dropped++
+                    null
+                } else {
+                    0
+                }
+            }
+            val progress = mutableListOf<String>()
+            NodeReplacement(
+                nodeId = host.id,
+                founders = cluster.founders.toSet(),
+                members = { host.replicas.members().keys },
+                hasMet = { false },
+                ranges = { host.replicas.all },
+                isStopping = { host.replicas.isStopping },
+                executor = host.executor,
+                clock = cluster.loop.clock,
+            ).use { driver ->
+                val result = driver.start(dead, new, cluster.addressOf(new)) { progress += it }
+                assertTrue(cluster.loop.runUntil(20_000) { "range ${firstRange.label}: added $new as a learner" in progress }, "$progress")
+
+                val crashed = cluster.runningNodes.first { it != host && it != leader && it.id != new }.id
+                cluster.crash(crashed)
+                cluster.awaitCall { it.store.split(bytes("c")) }
+                assertFalse(result.isDone)
+                assertTrue(dropped > 0, "the network dropped no messages")
+                cluster.start(crashed)
+                cluster.extraDelayMillis = { _, _ -> 0 }
+                cluster.messageFaultRate = 0.05
+
+                assertTrue(cluster.loop.runUntil(120_000, result::isDone), "$progress")
+                result.join()
+            }
+
+            cluster.messageFaultRate = 0.0
+            cluster.requireFullCopies(keys)
+            assertEquals(4, host.replicas.ranges.size)
+            cluster.crash(leader.id)
+            for (key in keys) assertEquals(bytes("value"), cluster.awaitCall { it.store.get(key) })
+        }
+    }
+
+    @Test
+    fun `a delayed request cannot remove a learner added by a later replacement`() = withCluster { cluster ->
+        val dead = cluster.loseLeader()
+        val leader = cluster.awaitLeader()
+        val sender = cluster.runningNodes.single { it != leader }
+        val earlier = Replacement(dead, "n4", cluster.addressOf("n4"))
+        val later = Replacement(dead, "n5", cluster.addressOf("n5"))
+        val delayed = ReplicaMessage.ReplacementRequest(1, earlier, membersIndex = 0)
+
+        assertIs<ReplacementStep.AddLearner>(cluster.await(leader.replica.advance(later)))
+        leader.replica.receive(sender.id, delayed)
+
+        assertFalse(cluster.loop.runUntil(2_000) { later.new !in leader.replica.effectiveMembers.all })
     }
 
     /** Shows why the new node needs an ID of its own. One disk is lost for good, and one node restarts once. */

@@ -57,6 +57,8 @@ message PeerMessage {
     CallFailedMessage call_failed = 11;
     SplitRequestMessage split_request = 15;
     KeysMovedMessage keys_moved = 16;
+    ReplacementRequestMessage replacement_request = 18;
+    ReplacementAnswerMessage replacement_answer = 19;
   }
   // Depends on all split keys in the settings of the sender. If they differ from those of the
   // receiver, the two nodes disagree about which range holds a key.
@@ -213,4 +215,23 @@ message CallFailedMessage {
   fixed64 call_id = 1;
   // Absent leaves the outcome of a write open.
   bool had_no_effect = 2;
+}
+
+message ReplacementRequestMessage {
+  fixed64 call_id = 1;
+  string old_node_id = 2;
+  com.dashbrains.stoneforge.raft.PeerAddressRecord new_node = 3;
+  uint64 members_index = 4;
+}
+
+message ReplacementAnswerMessage {
+  fixed64 call_id = 1;
+  oneof step {
+    com.dashbrains.stoneforge.raft.PeerAddressRecord add_learner = 2;
+    string promote = 3;
+    string remove = 4;
+    string wait_reason = 5;
+    string refusal = 6;
+    bool done = 7;
+  }
 }
