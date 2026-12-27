@@ -46,7 +46,9 @@ internal class CallRouterTest : FollowerTest() {
         assertEquals(true, loop.runUntil(1_000) { loggedWrites().isNotEmpty() }, "the new leader did not log the write")
 
         answer(refusal)
-        loop.runFor(500)
+        replica.connectionLost(leaderStream)
+        loop.runFor(1_000)
+        assertEquals(false, call.isDone)
         assertEquals(1, loggedWrites().size)
         replica.stop()
         loop.runFor(10)
