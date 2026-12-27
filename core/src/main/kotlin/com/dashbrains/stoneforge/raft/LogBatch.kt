@@ -40,5 +40,5 @@ private val LogEntry.sizeInBytes: Long
     get() = when (val logged = operation as LogOperation) {
         is LogOperation.ApplyWrite -> logged.write.sizeInBytes
         is LogOperation.Split -> entrySize(logged.key, null)
-        LogOperation.NewTerm -> entrySize(Bytes.EMPTY, null)
+        is LogOperation.MembersChange, LogOperation.NewTerm -> entrySize(Bytes.EMPTY, null)
     }

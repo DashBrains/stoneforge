@@ -72,5 +72,17 @@ internal class ReceivedFile(private val path: Path) : AutoCloseable {
     }
 }
 
-/** A range that came with the data of the range it was cut from. A `null` [fileName] means that it holds no entry. */
-internal data class ReceivedRange(val id: Long, val start: Bytes, val appliedIndex: Long, val fileName: String?)
+/**
+ * A range that came with the data of the range it was cut from. A `null` [fileName] means that it holds
+ * no entry. If it does not even [hasData], the sender left that out.
+ */
+internal data class ReceivedRange(
+    val id: Long,
+    val start: Bytes,
+    val appliedIndex: Long,
+    val fileName: String?,
+    /** Who kept the range when the split created it, or `null` for the nodes that created the cluster. */
+    val firstMembers: GroupMembers?,
+) {
+    val hasData: Boolean get() = appliedIndex != NO_DATA_INDEX
+}

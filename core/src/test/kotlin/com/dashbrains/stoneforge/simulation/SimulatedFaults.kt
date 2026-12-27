@@ -41,7 +41,7 @@ internal class SimulatedFaults(private val cluster: SimulatedCluster) {
     }
 
     private fun randomMinority(): Set<String> {
-        val largest = (cluster.nodeIds.size - 1) / 2
+        val largest = ((cluster.nodeIds.size - 1) / 2).coerceAtLeast(1)
 
         return cluster.nodeIds.shuffled(random).take(1 + random.nextInt(largest)).toSet()
     }

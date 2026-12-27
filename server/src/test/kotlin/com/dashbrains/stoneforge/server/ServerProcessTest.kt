@@ -5,7 +5,10 @@ import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.client.RemoteStore
 import com.dashbrains.stoneforge.cluster.NodeProcess
 import com.dashbrains.stoneforge.network.localAddresses
+import com.dashbrains.stoneforge.server.admin.proto.ReplaceNodeRequest
 import com.dashbrains.stoneforge.storage.NodeDatabase
+import io.grpc.Status
+import io.grpc.StatusRuntimeException
 import org.junit.jupiter.api.io.TempDir
 import java.net.InetSocketAddress
 import java.nio.file.Path
@@ -27,6 +30,7 @@ class ServerProcessTest {
     lateinit var directory: Path
 
     private lateinit var clientAddress: InetSocketAddress
+    private lateinit var peerAddress: InetSocketAddress
     private val launched = mutableListOf<NodeProcess>()
     private val dataDirectory: Path get() = directory.resolve("data")
 
@@ -47,6 +51,50 @@ class ServerProcessTest {
         }
 
         server.stop(lastLine = "server stopped")
+    }
+
+    @Test
+    fun `leaves admin off when there is no admin address`() {
+        launch("a").awaitLine("server ready")
+        val request = ReplaceNodeRequest.getDefaultInstance()
+
+        for (address in listOf(clientAddress, peerAddress)) {
+            withStub(address) { stub ->
+                val failure = assertFailsWith<StatusRuntimeException> { stub.replaceNode(request).hasNext() }
+
+                assertEquals(Status.Code.UNIMPLEMENTED, failure.status.code)
+            }
+        }
+    }
+
+    @Test
+    fun `serves admin on its own port and closes it with the server`() {
+        val addresses = localAddresses(listOf("admin", "peer", "client"))
+        val adminAddress = addresses.getValue("admin")
+        val server = ServerSettings(
+            nodeId = "a",
+            directory = directory,
+            members = mapOf("a" to addresses.getValue("peer")),
+            clientAddress = addresses.getValue("client"),
+            adminAddress = adminAddress,
+        ).launch().also(launched::add)
+        server.awaitLine("server ready")
+        val request = ReplaceNodeRequest.getDefaultInstance()
+
+        withStub(adminAddress) { stub ->
+            val failure = assertFailsWith<StatusRuntimeException> { stub.replaceNode(request).hasNext() }
+            assertEquals(Status.Code.INVALID_ARGUMENT, failure.status.code)
+        }
+        withStub(addresses.getValue("client")) { stub ->
+            val failure = assertFailsWith<StatusRuntimeException> { stub.replaceNode(request).hasNext() }
+            assertEquals(Status.Code.UNIMPLEMENTED, failure.status.code)
+        }
+
+        server.stop(lastLine = "server stopped")
+        withStub(adminAddress) { stub ->
+            val failure = assertFailsWith<StatusRuntimeException> { stub.replaceNode(request).hasNext() }
+            assertEquals(Status.Code.UNAVAILABLE, failure.status.code)
+        }
     }
 
     @Test
@@ -109,8 +157,9 @@ class ServerProcessTest {
     private fun launch(nodeId: String): NodeProcess {
         val addresses = localAddresses(listOf("member", "client"))
         clientAddress = addresses.getValue("client")
+        peerAddress = addresses.getValue("member")
 
-        return ServerSettings(nodeId, directory, mapOf(nodeId to addresses.getValue("member")), clientAddress, dataDirectory)
+        return ServerSettings(nodeId, directory, mapOf(nodeId to peerAddress), clientAddress, dataDirectory)
             .launch()
             .also(launched::add)
     }

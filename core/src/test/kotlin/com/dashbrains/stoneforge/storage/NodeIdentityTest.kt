@@ -23,15 +23,22 @@ class NodeIdentityTest {
     fun `accepts the same identity again, also after a power loss`() {
         val original = directory.resolve("original")
         val copy = directory.resolve("copy")
-        NodeDatabase.open(original).use { database ->
-            identity.claim(database)
-            identity.copy(members = setOf("n3", "n2", "n1")).claim(database)
+        val stored = NodeDatabase.open(original).use { database ->
+            val created = identity.claim(database)
+            assertNotEquals(0L, created.instanceId)
+            assertEquals(created, identity.copy(members = setOf("n3", "n2", "n1")).claim(database))
             database.copyAfterPowerLoss(original, copy)
+            created
         }
 
         NodeDatabase.open(copy).use { database ->
-            identity.claim(database)
+            assertEquals(stored, NodeIdentity.read(database, identity.nodeId))
+            assertEquals(stored, identity.claim(database))
+            assertEquals(KeyRange.cutAt(splitKeys), RangeList.read(database).map { it.range })
             assertRefused(database, identity.copy(nodeId = "n2"), "n1")
+        }
+        NodeDatabase.open(directory.resolve("empty")).use { database ->
+            assertNotEquals(stored.instanceId, identity.claim(database).instanceId)
         }
     }
 
@@ -57,18 +64,18 @@ class NodeIdentityTest {
         assertRefused(database, identity, "older format")
     }
 
-    /** The format before splits, whose keys held the ID of a range in 4 bytes. */
     @Test
-    fun `refuses data from before ranges could be split`() = NodeDatabase.open(directory).use { database ->
+    fun `refuses the earlier format without an instance ID`() = NodeDatabase.open(directory).use { database ->
         identity.claim(database)
         val key = "node_identity".encodeToByteArray()
-        val older = NodeIdentityRecord.parseFrom(database.rocks.get(database.metadata, key)).toBuilder().setFormatVersion(2).build()
+        val older = NodeIdentityRecord.parseFrom(database.rocks.get(database.metadata, key)).toBuilder()
+            .setFormatVersion(3).clearInstanceId().build()
         WriteBatch().use { batch ->
             batch.put(database.metadata, key, older.toByteArray())
             database.write(batch)
         }
 
-        assertRefused(database, identity, "this data has format 2, but this version reads only format 3")
+        assertRefused(database, identity, "this data has format 3, but this version reads only format 4")
     }
 
     @Test

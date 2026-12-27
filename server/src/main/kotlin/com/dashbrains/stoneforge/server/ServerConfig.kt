@@ -17,7 +17,11 @@ private const val PREFIX_BYTES = "split.auto.prefix.bytes"
 private const val DELIMITER = "split.auto.delimiter"
 
 /** Server settings read from a Java properties file. The README lists its keys. */
-internal data class ServerConfig(val node: NodeOptions, val clientAddress: InetSocketAddress) {
+internal data class ServerConfig(
+    val node: NodeOptions,
+    val clientAddress: InetSocketAddress,
+    val adminAddress: InetSocketAddress?,
+) {
 
     companion object {
         fun load(path: Path): ServerConfig {
@@ -30,19 +34,28 @@ internal data class ServerConfig(val node: NodeOptions, val clientAddress: InetS
             fun required(key: String): String =
                 requireNotNull(optional(key)) { "config key '$key' is missing or blank in $path" }
 
+            val nodeId = required("node.id")
+            val joinAddress = optional("join.address")?.let { address("join.address", it) }
+            val splitKeys = optional("split.keys")
             val members = properties.stringPropertyNames()
                 .filter { it.startsWith(MEMBER_PREFIX) }
                 .associate { key -> key.removePrefix(MEMBER_PREFIX) to address(key, required(key)) }
+            if (joinAddress != null) {
+                require(members.keys == setOf(nodeId)) { "config key 'join.address' requires exactly one member, 'member.$nodeId'" }
+                require(splitKeys == null) { "config key 'split.keys' must be omitted with 'join.address' because the cluster supplies the keys" }
+            }
+
             // Without its delimiter, an automatic split would separate keys that belong together.
             val delimiter = properties.getProperty(DELIMITER)?.also {
                 require(it.isNotBlank() && it == it.trim()) { "config key '$DELIMITER' is blank or has a space at an end, so remove it or write the space as hexadecimal after $HEX_PREFIX" }
             }
             val defaults = NodeOptions(
-                nodeId = required("node.id"),
+                nodeId = nodeId,
                 members = members,
                 dataDirectory = Path.of(required("data.dir")),
-                splitKeys = optional("split.keys")?.split(',')?.map { keyBytes("split.keys", it.trim()) }.orEmpty(),
+                splitKeys = splitKeys?.split(',')?.map { keyBytes("split.keys", it.trim()) }.orEmpty(),
                 autoSplit = autoSplit(properties.getProperty(MAX_RANGE_BYTES)?.trim(), properties.getProperty(PREFIX_BYTES)?.trim(), delimiter),
+                joinThrough = joinAddress,
             )
             val snapshotEntryCount = optional("snapshot.entries")?.let { value ->
                 requireNotNull(value.toIntOrNull()) { "config key 'snapshot.entries' needs a whole number, got '$value'" }
@@ -51,6 +64,7 @@ internal data class ServerConfig(val node: NodeOptions, val clientAddress: InetS
             return ServerConfig(
                 node = snapshotEntryCount?.let { defaults.copy(snapshotEntryCount = it) } ?: defaults,
                 clientAddress = address("client.address", required("client.address")),
+                adminAddress = optional("admin.address")?.let { address("admin.address", it) },
             )
         }
 
@@ -91,12 +105,6 @@ internal data class ServerConfig(val node: NodeOptions, val clientAddress: InetS
             return Bytes.ofUtf8(text)
         }
 
-        private fun address(key: String, value: String): InetSocketAddress {
-            val port = value.substringAfterLast(':', missingDelimiterValue = "").toIntOrNull()
-            val host = value.substringBeforeLast(':')
-            require(port != null && port in 1..65_535 && host.isNotBlank()) { "config key '$key' needs host:port, got '$value'" }
-
-            return InetSocketAddress.createUnresolved(host, port)
-        }
+        private fun address(key: String, value: String): InetSocketAddress = parseHostPort("config key '$key'", value)
     }
 }

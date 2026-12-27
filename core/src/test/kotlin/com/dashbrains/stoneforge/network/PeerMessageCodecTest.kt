@@ -7,18 +7,25 @@ import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.network.proto.PeerMessage
+import com.dashbrains.stoneforge.raft.ChangeResult
 import com.dashbrains.stoneforge.raft.LogOperation
 import com.dashbrains.stoneforge.raft.NodeId
-import com.dashbrains.stoneforge.raft.ChangeResult
+import com.dashbrains.stoneforge.raft.Replacement
+import com.dashbrains.stoneforge.raft.ReplacementStep
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.raft.raftGroupId
 import com.dashbrains.stoneforge.raft.snapshotOffer
 import com.dashbrains.stoneforge.raft.testMembers
+import com.dashbrains.stoneforge.raft.toGroupMembers
+import com.dashbrains.stoneforge.raft.toView
+import com.dashbrains.stoneforge.storage.GroupMembers
 import com.dashbrains.stoneforge.storage.StatePart
+import io.microraft.MembershipChangeMode
 import io.microraft.model.impl.DefaultRaftModelFactory
 import io.microraft.model.message.AppendEntriesRequest
 import io.microraft.model.message.InstallSnapshotRequest
 import io.microraft.model.message.RaftMessage
+import java.net.InetSocketAddress
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -30,6 +37,7 @@ class PeerMessageCodecTest {
     private val models = DefaultRaftModelFactory()
     private val sender = NodeId("n1")
     private val key = Bytes.ofUtf8("key")
+    private val members = GroupMembers(mapOf("n1" to null, "n4" to InetSocketAddress.createUnresolved("n4.example", 7_000)), voting = setOf("n1"))
 
     @Test
     fun `keeps every field of a Raft message`() {
@@ -105,13 +113,39 @@ class PeerMessageCodecTest {
         val entries = listOf(Entry(Bytes.EMPTY, key), Entry(key, Bytes.EMPTY))
         val messages = listOf(
             ReplicaMessage.DataRequest(-1, key, end = key),
-            ReplicaMessage.DataRequest(-1, Bytes.EMPTY, end = null),
+            ReplicaMessage.DataRequest(-1, Bytes.EMPTY, end = null, onlyFirstRange = true),
             ReplicaMessage.Data(-1, viewId = -2, key, StatePart(-1, 5, entries, nextKey = key)),
             ReplicaMessage.Data(1, viewId = 2, Bytes.EMPTY, StatePart(1, 5, emptyList(), nextKey = null)),
+            ReplicaMessage.Data(1, viewId = 2, key, StatePart(1, 0, emptyList(), nextKey = null, firstMembers = members)),
             ReplicaMessage.DataExpired(Long.MIN_VALUE),
         )
 
         assertEquals(messages, messages.map(::overTheNetwork))
+    }
+
+    /** Two lists of members are equal even if their addresses differ, so this compares those by themselves. */
+    @Test
+    fun `keeps the addresses of the members`() {
+        val change = LogOperation.MembersChange(members, "n4", MembershipChangeMode.ADD_LEARNER)
+        val entry = models.createLogEntryBuilder().setIndex(10).setTerm(3).setOperation(change).build()
+        val append = models.createAppendEntriesRequestBuilder().setGroupId(raftGroupId(1)).setSender(sender).setTerm(4).setPreviousLogTerm(2)
+            .setPreviousLogIndex(9).setCommitIndex(8).setLogEntries(listOf(entry)).setQuerySequenceNumber(6).setFlowControlSequenceNumber(7).build()
+        val offer = models.createInstallSnapshotRequestBuilder().setGroupId(raftGroupId(1)).setSender(sender).setTerm(3)
+            .setSenderLeader(true).setSnapshotTerm(2).setSnapshotIndex(5).setTotalSnapshotChunkCount(1).setSnapshotChunk(null)
+            .setSnapshottedMembers(listOf(NodeId("n2"))).setGroupMembersView(members.toView(logIndex = 4))
+            .setQuerySequenceNumber(6).setFlowControlSequenceNumber(7).build()
+        val data = ReplicaMessage.Data(1, viewId = 2, key, StatePart(1, 5, emptyList(), nextKey = null, firstMembers = members))
+
+        val receivedAppend = (overTheNetwork(ReplicaMessage.Raft(append)) as ReplicaMessage.Raft).message as AppendEntriesRequest
+        val receivedChange = receivedAppend.logEntries.single().operation as LogOperation.MembersChange
+        val receivedOffer = (overTheNetwork(ReplicaMessage.Raft(offer)) as ReplicaMessage.Raft).message as InstallSnapshotRequest
+        val receivedData = overTheNetwork(data) as ReplicaMessage.Data
+
+        assertEquals(change, receivedChange)
+        for (received in listOf(receivedChange.result, receivedOffer.groupMembersView.toGroupMembers(), receivedData.part.firstMembers)) {
+            assertEquals(members, received)
+            assertEquals(members.addresses, received?.addresses)
+        }
     }
 
     @Test
@@ -130,6 +164,27 @@ class PeerMessageCodecTest {
         )
 
         assertEquals(messages, messages.map(::overTheNetwork))
+    }
+
+    @Test
+    fun `keeps the request and every possible answer to a replacement step`() {
+        val address = InetSocketAddress.createUnresolved("2001:db8::4", 7_000)
+        val request = ReplicaMessage.ReplacementRequest(27, Replacement("n3", "n4", address), membersIndex = 60)
+        val steps = listOf(
+            ReplacementStep.AddLearner("n4", address),
+            ReplacementStep.Promote("n4"),
+            ReplacementStep.Remove("n3"),
+            ReplacementStep.Wait("n4 does not have the data yet"),
+            ReplacementStep.Refused("both n3 and n4 already vote in this range"),
+            ReplacementStep.Done,
+            ReplacementStep.NotReplaced(setOf("n1", "n2", "n9")),
+        )
+
+        assertEquals(request, overTheNetwork(request))
+        for (step in steps) {
+            val answer = ReplicaMessage.ReplacementAnswer(27, step)
+            assertEquals(answer, overTheNetwork(answer))
+        }
     }
 
     @Test

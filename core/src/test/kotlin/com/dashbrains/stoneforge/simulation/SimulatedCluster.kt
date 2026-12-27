@@ -29,6 +29,7 @@ import io.microraft.executor.RaftNodeExecutor
 import io.microraft.model.message.AppendEntriesRequest
 import io.microraft.model.message.TriggerLeaderElectionRequest
 import io.microraft.model.message.VoteRequest
+import java.net.InetSocketAddress
 import java.nio.file.Path
 import java.util.Random
 import java.util.concurrent.CompletableFuture
@@ -55,7 +56,13 @@ internal class SimulatedCluster(
 
     val loop = EventLoop()
     val random = Random(seed)
-    val nodeIds = (1..nodeCount).map { "n$it" }
+
+    /** The nodes that created the cluster. */
+    val founders = (1..nodeCount).map { "n$it" }
+
+    /** The nodes that belong to the cluster, whether they run or not. [lose] and [join] change it. */
+    var nodeIds = founders
+        private set
 
     /** The ranges that the cluster starts with. Splits add others. */
     val ranges = KeyRange.cutAt(splitKeys)
@@ -142,16 +149,25 @@ internal class SimulatedCluster(
     /** The node that led [range] in the highest term so far, or `null` if it is down. */
     fun lastLeaderOf(range: KeyRange): Node? = running[lastLeaders[range.id]?.nodeId]
 
+    /** The node that led the range in the highest term so far, with that term. */
+    fun lastLeadOf(rangeId: Long): Pair<String, Int>? = lastLeaders[rangeId]?.let { it.nodeId to it.term }
+
+    /** Where the other nodes would reach the node. The simulated network does not need it. */
+    fun addressOf(id: String): InetSocketAddress = InetSocketAddress.createUnresolved("$id.example", 7_000)
+
+    /** Does nothing for a lost node, whose restart the faults may have planned before. */
     fun start(id: String) {
+        if (id !in nodeIds) return
+
         check(id !in running) { "$id is already running" }
 
         val databaseDirectory = directory.resolve("$id-${restarts[id] ?: 0}")
         val node = Node(id, NodeDatabase.open(databaseDirectory), databaseDirectory)
-        node.replicas = NodeReplicas.open(NodeIdentity(id, nodeIds.toSet(), splitKeys), node.database) { range, onRangesAdded ->
+        node.replicas = NodeReplicas.open(NodeIdentity(id, founders.toSet(), splitKeys), node.database) { range, onRangesAdded ->
             val transport = ReplicaTransport { target, message -> deliver(id, target, range.id, message) }
 
             Replica.open(
-                ReplicaConfig(id, nodeIds.toSet(), range, raftConfig, maxDataPartBytes = 1, maxLogBatchBytes),
+                ReplicaConfig(id, founders.toSet(), range, raftConfig, maxDataPartBytes = 1, maxLogBatchBytes),
                 node.database,
                 ReplicaRuntime(node.executor, transport, loop.clock, Random(random.nextLong())),
                 onRangesAdded,
@@ -162,7 +178,6 @@ internal class SimulatedCluster(
         if (balanceLeaders) {
             val balancer = LeaderBalancer(
                 nodeId = id,
-                members = nodeIds.toSet(),
                 replicas = node.replicas::activeReplicas,
                 executor = node.executor,
                 clock = loop.clock,
@@ -221,6 +236,29 @@ internal class SimulatedCluster(
         node.databaseDirectory.toFile().deleteRecursively()
     }
 
+    /** Destroys a node and its disk. Only [join] starts it again, with an empty one. */
+    fun lose(id: String) {
+        nodeIds = nodeIds - id
+        // The next start looks for the disk under the next number, and finds none.
+        restarts[id] = (restarts[id] ?: 0) + 1
+
+        val node = running.remove(id) ?: return
+        node.balancer?.close()
+        node.alive = false
+        node.database.close()
+        node.databaseDirectory.toFile().deleteRecursively()
+    }
+
+    /** Starts a node with an empty disk. It belongs to no range until the leaders add it. */
+    fun join(id: String) {
+        nodeIds = nodeIds + id
+        start(id)
+    }
+
+    /** Whether [node] can answer reads of [key], or of all keys without one. A node that joined later has no data at first. */
+    fun hasData(node: Node, key: Bytes? = null): Boolean =
+        node.id in founders || node.appliedIndexes.all { (range, index) -> index > 0 || key != null && key !in range }
+
     /** Splits the network between [ids] and the other nodes until [heal]. */
     fun isolate(ids: Set<String>) {
         isolated = ids
@@ -242,7 +280,10 @@ internal class SimulatedCluster(
     /** Like a real connection, it notices at once that a node is down, but not that a message was lost on the way. */
     private fun deliver(from: String, to: String, rangeId: Long, message: ReplicaMessage): Boolean {
         val raftMessage = (message as? ReplicaMessage.Raft)?.message
-        if (raftMessage is TriggerLeaderElectionRequest) leadershipRequests += LeadershipRequest(rangeId, to, hasFetchedData = rangeId in dataTransfers)
+        if (raftMessage is TriggerLeaderElectionRequest) {
+            val isVoter = to in running.getValue(from).replicas[rangeId].committedMembers.voting
+            leadershipRequests += LeadershipRequest(rangeId, to, hasFetchedData = rangeId in dataTransfers, isVoter)
+        }
         // Only a transfer starts a non-sticky election. Count it once its candidate becomes leader.
         if (raftMessage is VoteRequest && !raftMessage.isSticky) transferElections[rangeId] = Leader(from, raftMessage.term)
         if (raftMessage is AppendEntriesRequest && raftMessage.term > (lastLeaders[rangeId]?.term ?: 0)) {
@@ -277,8 +318,8 @@ internal class SimulatedCluster(
 
     private fun isUnlucky(): Boolean = random.nextDouble() < messageFaultRate
 
-    /** [hasFetchedData] says whether some node had already fetched the data of the range. */
-    class LeadershipRequest(val rangeId: Long, val target: String, val hasFetchedData: Boolean)
+    /** [hasFetchedData] says whether some node had already fetched the data of the range, and [isVoter] whether the target votes in it. */
+    class LeadershipRequest(val rangeId: Long, val target: String, val hasFetchedData: Boolean, val isVoter: Boolean)
 
     private class Leader(val nodeId: String, val term: Int)
 }

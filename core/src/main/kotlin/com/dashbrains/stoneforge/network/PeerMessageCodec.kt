@@ -20,6 +20,7 @@ import com.dashbrains.stoneforge.raft.LogRecordCodec
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.raft.toByteString
 import com.dashbrains.stoneforge.raft.toBytes
+import com.dashbrains.stoneforge.storage.GroupMembers
 import com.dashbrains.stoneforge.storage.StatePart
 
 /** Converts what replicas send each other to and from the messages on the network. */
@@ -36,6 +37,8 @@ internal object PeerMessageCodec {
             is ReplicaMessage.DataExpired -> encoded.setDataExpired(DataExpiredMessage.newBuilder().setTransferId(message.transferId))
             is ReplicaMessage.ChangeRequest -> encode(message, encoded)
             is ReplicaMessage.ChangeAnswer -> encode(message, encoded)
+            is ReplicaMessage.ReplacementRequest -> encoded.setReplacementRequest(ReplacementMessageCodec.encode(message))
+            is ReplicaMessage.ReplacementAnswer -> encoded.setReplacementAnswer(ReplacementMessageCodec.encode(message))
             is ReplicaMessage.ReadIndexRequest -> encoded.setReadIndexRequest(ReadIndexRequestMessage.newBuilder().setCallId(message.callId))
             is ReplicaMessage.ReadIndex -> encoded.setReadIndex(
                 ReadIndexMessage.newBuilder().setCallId(message.callId).setIndex(message.index),
@@ -52,7 +55,7 @@ internal object PeerMessageCodec {
     fun decode(message: PeerMessage): ReplicaMessage = when (message.contentCase) {
         PeerMessage.ContentCase.RAFT -> ReplicaMessage.Raft(RaftMessageCodec.decode(message.from, message.rangeId, message.raft))
         PeerMessage.ContentCase.DATA_REQUEST -> message.dataRequest.run {
-            ReplicaMessage.DataRequest(transferId, start.toBytes(), if (hasEnd()) end.toBytes() else null)
+            ReplicaMessage.DataRequest(transferId, start.toBytes(), if (hasEnd()) end.toBytes() else null, onlyFirstRange)
         }
         PeerMessage.ContentCase.DATA -> decode(message.data)
         PeerMessage.ContentCase.DATA_EXPIRED -> ReplicaMessage.DataExpired(message.dataExpired.transferId)
@@ -62,6 +65,8 @@ internal object PeerMessageCodec {
         PeerMessage.ContentCase.SPLIT_REQUEST -> message.splitRequest.run { ReplicaMessage.ChangeRequest(callId, LogRecordCodec.fromRecord(split)) }
         PeerMessage.ContentCase.WRITE_ANSWER -> decode(message.writeAnswer)
         PeerMessage.ContentCase.KEYS_MOVED -> ReplicaMessage.ChangeAnswer(message.keysMoved.callId, ChangeResult.KeysMoved)
+        PeerMessage.ContentCase.REPLACEMENT_REQUEST -> ReplacementMessageCodec.decode(message.replacementRequest)
+        PeerMessage.ContentCase.REPLACEMENT_ANSWER -> ReplacementMessageCodec.decode(message.replacementAnswer)
         PeerMessage.ContentCase.READ_INDEX_REQUEST -> ReplicaMessage.ReadIndexRequest(message.readIndexRequest.callId)
         PeerMessage.ContentCase.READ_INDEX -> message.readIndex.run { ReplicaMessage.ReadIndex(callId, index) }
         PeerMessage.ContentCase.CALL_FAILED -> message.callFailed.run { ReplicaMessage.CallFailed(callId, hadNoEffect) }
@@ -70,6 +75,7 @@ internal object PeerMessageCodec {
 
     private fun encode(request: ReplicaMessage.DataRequest): DataRequestMessage {
         val encoded = DataRequestMessage.newBuilder().setTransferId(request.transferId).setStart(request.start.toByteString())
+            .setOnlyFirstRange(request.onlyFirstRange)
         request.end?.let { encoded.setEnd(it.toByteString()) }
 
         return encoded.build()
@@ -111,6 +117,7 @@ internal object PeerMessageCodec {
             encoded.addEntries(DataEntry.newBuilder().setKey(key.toByteString()).setValue(value.toByteString()))
         }
         data.part.nextKey?.let { encoded.setNextKey(it.toByteString()) }
+        data.part.firstMembers?.let { encoded.setFirstMembers(it.toRecord()) }
 
         return encoded.build()
     }
@@ -119,6 +126,9 @@ internal object PeerMessageCodec {
         val entries = data.entriesList.map { Entry(it.key.toBytes(), it.value.toBytes()) }
         val nextKey = if (data.hasNextKey()) data.nextKey.toBytes() else null
 
-        return ReplicaMessage.Data(data.transferId, data.viewId, data.start.toBytes(), StatePart(data.rangeId, data.appliedIndex, entries, nextKey))
+        val firstMembers = if (data.hasFirstMembers()) GroupMembers.of(data.firstMembers) else null
+        val part = StatePart(data.rangeId, data.appliedIndex, entries, nextKey, firstMembers)
+
+        return ReplicaMessage.Data(data.transferId, data.viewId, data.start.toBytes(), part)
     }
 }

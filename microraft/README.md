@@ -12,6 +12,7 @@ Stoneforge uses the copy because it needs a fix that no release contains. [Decis
 | `impl/PreVoteTermTest.java` | New tests for that fix. |
 | `impl/LaggingStateMachineQueryTest.java` | One test waits for the first commit of the new leader. It failed about once in 800 runs without that. |
 | `impl/RaftStoreFailureTest.java` | One test waits for the report of a terminated node. The node publishes it just after it changes its status. |
+| `impl/RestoredPromotionTest.java` | A new test that shows an open bug. A node that crashes while it installs a snapshot with its own promotion to a voter cannot start again. Stoneforge avoids it, because `RocksRaftStore` reads from the stored members whether the node votes. |
 | `build.gradle.kts`, `src/test/resources` | Replaced to fit the build of Stoneforge. |
 
 To see all changes, compare `src` with the same folder at the tag.

@@ -14,9 +14,33 @@ service Peer {
   // Replaces SendToRanges, whose messages named a range in a shorter field. An older node would not
   // find any range in these.
   rpc Deliver(stream PeerMessage) returns (SendResponse);
+  rpc Describe(DescribeRequest) returns (DescribeResponse);
 }
 
-message SendResponse {}
+message SendResponse {
+  enum Refusal {
+    NONE = 0;
+    OTHER_INSTANCE = 1;
+    REMOVED = 2;
+    UNKNOWN = 3;
+  }
+  Refusal refusal = 1;
+  // The current voters, if the sender lost its data or was removed. It asks them as well before it stops.
+  repeated com.dashbrains.stoneforge.raft.PeerAddressRecord voters = 2;
+}
+
+message DescribeRequest {}
+
+message DescribeResponse {
+  repeated com.dashbrains.stoneforge.raft.PeerAddressRecord founders = 1;
+  repeated bytes split_keys = 2;
+  repeated com.dashbrains.stoneforge.raft.PeerAddressRecord members = 3;
+  // Of the node that answers. A node that lost its data describes the cluster as it was at the start.
+  fixed64 instance_id = 4;
+  // Of the members that the node has met, itself included. A new node would otherwise accept a member that
+  // lost its data as long as it has not met it before.
+  map<string, fixed64> member_instance_ids = 5;
+}
 
 message PeerMessage {
   reserved 12;
@@ -36,6 +60,8 @@ message PeerMessage {
     CallFailedMessage call_failed = 11;
     SplitRequestMessage split_request = 15;
     KeysMovedMessage keys_moved = 16;
+    ReplacementRequestMessage replacement_request = 18;
+    ReplacementAnswerMessage replacement_answer = 19;
   }
   // Depends on all split keys in the settings of the sender. If they differ from those of the
   // receiver, the two nodes disagree about which range holds a key.
@@ -43,6 +69,8 @@ message PeerMessage {
   // The range whose replica gets the message. The ranges from the settings count from 1. The others
   // have random IDs.
   fixed64 range_id = 14;
+  // An envelope with no content and range ID zero checks the standing of this instance.
+  fixed64 instance_id = 17;
 }
 
 message RaftContent {
@@ -121,12 +149,15 @@ message DataRequestMessage {
   // Where the range ends on the node that asks. Absent for the last range. The range can end earlier
   // on the sender, which then adds the ranges that follow, so that the whole answer covers these keys.
   optional bytes end = 3;
+  // Set by a node that never held anything of the range. It gets the ranges after the first one
+  // without their data, and fetches each of them later from its leader.
+  bool only_first_range = 4;
 }
 
 // A part of the data. It never holds entries of two ranges.
 message DataMessage {
   fixed64 transfer_id = 1;
-  // The last log entry of the range below that the data holds.
+  // The last log entry of the range below that the data holds. 0 if the range comes without its data.
   uint64 applied_index = 2;
   bytes start = 3;
   repeated DataEntry entries = 4;
@@ -137,6 +168,8 @@ message DataMessage {
   fixed64 range_id = 6;
   // Names the database snapshot that the part comes from. All parts of a transfer need the same one.
   fixed64 view_id = 7;
+  // Who kept the range when a split created it. Absent for the nodes that created the cluster.
+  optional com.dashbrains.stoneforge.raft.MembersRecord first_members = 8;
 }
 
 message DataEntry {
@@ -185,4 +218,28 @@ message CallFailedMessage {
   fixed64 call_id = 1;
   // Absent leaves the outcome of a write open.
   bool had_no_effect = 2;
+}
+
+message ReplacementRequestMessage {
+  fixed64 call_id = 1;
+  string old_node_id = 2;
+  com.dashbrains.stoneforge.raft.PeerAddressRecord new_node = 3;
+  uint64 members_index = 4;
+}
+
+message ReplacementAnswerMessage {
+  fixed64 call_id = 1;
+  oneof step {
+    com.dashbrains.stoneforge.raft.PeerAddressRecord add_learner = 2;
+    string promote = 3;
+    string remove = 4;
+    string wait_reason = 5;
+    string refusal = 6;
+    bool done = 7;
+    VotersMessage not_replaced = 8;
+  }
+}
+
+message VotersMessage {
+  repeated string node_ids = 1;
 }

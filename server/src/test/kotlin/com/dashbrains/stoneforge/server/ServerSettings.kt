@@ -17,6 +17,8 @@ internal class ServerSettings(
     val dataDirectory: Path = directory.resolve("$nodeId-data"),
     private val snapshotEntryCount: Int = 50_000,
     private val splitKeys: List<Bytes> = emptyList(),
+    private val joinAddress: InetSocketAddress? = null,
+    private val adminAddress: InetSocketAddress? = null,
 ) {
     fun launch(): NodeProcess {
         val config = directory.resolve("$nodeId.properties")
@@ -24,16 +26,21 @@ internal class ServerSettings(
         config.appendText("client.address=${clientAddress.text}\nsnapshot.entries=$snapshotEntryCount\n")
         if (splitKeys.isNotEmpty()) config.appendText("split.keys=${splitKeys.joinToString(",") { "0x" + HexFormat.of().formatHex(it.toByteArray()) }}\n")
         members.forEach { (id, address) -> config.appendText("member.$id=${address.text}\n") }
+        if (joinAddress != null) config.appendText("join.address=${joinAddress.text}\n")
+        if (adminAddress != null) config.appendText("admin.address=${adminAddress.text}\n")
 
-        return NodeProcess.launch(
-            name = nodeId,
-            javaHome = System.getProperty("stoneforge.test.javaHome"),
-            classpath = System.getProperty("stoneforge.test.mainClasspath"),
-            mainClass = "com.dashbrains.stoneforge.server.MainKt",
-            arguments = listOf(config.toString()),
-            directory = directory,
-        )
+        return launchServerProgram(nodeId, directory, listOf(config.toString()))
     }
-
-    private val InetSocketAddress.text: String get() = "$hostString:$port"
 }
+
+internal val InetSocketAddress.text: String get() = "$hostString:$port"
+
+internal fun launchServerProgram(name: String, directory: Path, arguments: List<String>): NodeProcess =
+    NodeProcess.launch(
+        name = name,
+        javaHome = System.getProperty("stoneforge.test.javaHome"),
+        classpath = System.getProperty("stoneforge.test.mainClasspath"),
+        mainClass = "com.dashbrains.stoneforge.server.MainKt",
+        arguments = arguments,
+        directory = directory,
+    )

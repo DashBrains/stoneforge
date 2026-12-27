@@ -15,8 +15,10 @@ private val logger = LoggerFactory.getLogger("com.dashbrains.stoneforge.server.S
 
 private const val CLIENT_STOP_SECONDS = 5L
 
-/** Runs one node and serves clients until the process is told to stop or the node fails. */
+/** Runs a server or asks a running server to replace a node. */
 fun main(args: Array<String>) {
+    if (args.firstOrNull() == "replace-node") exitProcess(runReplaceNode(args.drop(1), System.out, System.err))
+
     try {
         run(ServerConfig.load(configPath(args)))
     } catch (failure: Exception) {
@@ -30,10 +32,14 @@ private fun run(config: ServerConfig) {
     MDC.put("nodeId", config.node.nodeId)
 
     val node = StoneforgeNode.start(config.node)
-    val clients = try {
-        serveClients(config.clientAddress, node)
+    val (clients, admin) = try {
+        startListeners(config, node)
     } catch (failure: Exception) {
-        node.close()
+        try {
+            node.close()
+        } catch (closeFailure: Exception) {
+            failure.addSuppressed(closeFailure)
+        }
         throw failure
     }
 
@@ -41,7 +47,7 @@ private fun run(config: ServerConfig) {
     Runtime.getRuntime().addShutdownHook(
         Thread({
             MDC.put("nodeId", config.node.nodeId)
-            stop(clients, node)
+            stop(clients, admin, node)
         }, "stoneforge-shutdown"),
     )
     logger.info("server ready, dataDir={}, clientAddress={}", config.node.dataDirectory, config.clientAddress)
@@ -51,6 +57,18 @@ private fun run(config: ServerConfig) {
     exitProcess(1)
 }
 
+private fun startListeners(config: ServerConfig, node: StoneforgeNode): Pair<Server, Server?> {
+    val clients = serveClients(config.clientAddress, node)
+    val admin = try {
+        config.adminAddress?.let { serveAdmin(it, node::replaceNode) }
+    } catch (failure: Exception) {
+        clients.shutdownNow()
+        throw failure
+    }
+
+    return clients to admin
+}
+
 private fun serveClients(address: InetSocketAddress, node: StoneforgeNode): Server =
     NettyServerBuilder.forAddress(InetSocketAddress(address.hostString, address.port))
         .addService(StoreService(node))
@@ -58,12 +76,15 @@ private fun serveClients(address: InetSocketAddress, node: StoneforgeNode): Serv
         .build()
         .start()
 
-private fun stop(clients: Server, node: StoneforgeNode) {
+private fun stop(clients: Server, admin: Server?, node: StoneforgeNode) {
     try {
-        // Calls that already run get a few seconds to finish.
-        if (!clients.shutdown().awaitTermination(CLIENT_STOP_SECONDS, TimeUnit.SECONDS)) clients.shutdownNow()
-
-        node.close()
+        try {
+            admin?.shutdownNow()
+            // Client calls that already run get a few seconds to finish.
+            if (!clients.shutdown().awaitTermination(CLIENT_STOP_SECONDS, TimeUnit.SECONDS)) clients.shutdownNow()
+        } finally {
+            node.close()
+        }
         logger.info("server stopped")
     } catch (failure: Exception) {
         logger.error("server did not stop cleanly", failure)

@@ -119,6 +119,32 @@ class LeadershipSimulationTest {
         cluster.awaitBalance(cluster.nodeIds)
     }
 
+    /** The first two ranges already have the new node instead of the lost one. In the third, it only learns. */
+    @Test
+    fun `a new node leads only the ranges in which it votes`() = cluster(lastRange = 'f').use { cluster ->
+        cluster.awaitBalance(cluster.nodeIds)
+        val lost = cluster.nodeIds.first()
+        cluster.lose(lost)
+        cluster.join("n4")
+        val replacement = SimulatedReplacement(cluster, lost, "n4")
+        val replaced = cluster.ranges.take(2).map { it.id }.toSet()
+        replacement.afterStep = { rangeId, _ -> replacement.isPaused = rangeId !in replaced }
+        replacement.start()
+        assertTrue(cluster.loop.runUntil(60_000) { replacement.isPaused }, "stopped after ${replacement.steps}")
+        val leads = { cluster.ranges.filter { cluster.lastLeaderOf(it)?.id == "n4" }.map { it.id }.toSet() }
+
+        cluster.loop.runFor(20_000)
+
+        assertEquals(replaced, leads(), "the new node leads nothing else, although the others lead more")
+        assertTrue(cluster.leadershipRequests.all { it.isVoter }, "a node that does not vote was asked to lead")
+        assertEquals(0, cluster.leadershipRequests.count { it.target == lost && it.rangeId in replaced })
+
+        replacement.afterStep = { _, _ -> }
+        replacement.isPaused = false
+        cluster.finish(replacement)
+        cluster.awaitBalance(cluster.nodeIds)
+    }
+
     private fun cluster(lastRange: Char = 's') = SimulatedCluster(
         seed = 5,
         directory = directory,

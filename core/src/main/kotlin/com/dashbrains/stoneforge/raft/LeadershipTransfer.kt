@@ -19,6 +19,7 @@ private const val MAX_MISSING_ENTRIES = 1_000L
  */
 internal fun RaftNodeReport.canTransferLeadershipTo(target: NodeId, now: Long): Boolean {
     if (role != RaftRole.LEADER || status != RaftNodeStatus.ACTIVE) return false
+    if (target !in committedMembers.votingMembers) return false
     val lastAnswer = heartbeatTimestamps[target] ?: return false
     val matchIndex = log.followerMatchIndices[target] ?: return false
 

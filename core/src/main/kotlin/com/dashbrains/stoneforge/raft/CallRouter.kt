@@ -12,13 +12,13 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 
 /**
- * Answers the calls made on this node, whichever node leads. It passes writes and splits to the leader. All
+ * Answers the calls made on this node, whichever node leads. It passes changes to the leader. All
  * reads use this node's own data. A strong read first waits until [LeaderChecks] calls that data
  * current. The router also serves the requests of other nodes while this node leads.
  *
  * Calls fail with [OutsideRangeException] once this node knows that the range does not hold their keys.
  *
- * Everything except [change] and [read] runs on [executor].
+ * Everything except the call entry points runs on [executor].
  */
 internal class CallRouter(
     private val nodeId: String,
@@ -27,19 +27,23 @@ internal class CallRouter(
     private val executor: RaftNodeExecutor,
     private val random: Random,
     private val send: (target: String, message: ReplicaMessage) -> Boolean,
+    private val advanceHere: (Replacement, Long) -> CompletableFuture<ReplacementStep>,
 ) : AutoCloseable {
 
     private val calls = mutableSetOf<RoutedCall<*>>()
     private val checks = LeaderChecks(nodeId, raft, random, ownData::appliedIndex, send)
 
     /** The changes that the leader has not answered, by the ID of the request. */
-    private val sentChanges = mutableMapOf<Long, ChangeCall>()
+    private val sentChanges = mutableMapOf<Long, LeaderCall<*, *>>()
     private var isTicking = false
 
     @Volatile
     private var isClosed = false
 
     fun change(change: LogOperation.Change, time: CallTime): CompletableFuture<WriteResult> = start(ChangeCall(change, time))
+
+    fun advance(replacement: Replacement, membersIndex: Long, time: CallTime): CompletableFuture<ReplacementStep> =
+        start(ReplacementCall(replacement, membersIndex, time))
 
     fun <T> read(consistency: Consistency, time: CallTime, operation: (AppliedState) -> T): CompletableFuture<T> = when (consistency) {
         Consistency.STRONG -> start(StrongRead(operation, time))
@@ -56,12 +60,10 @@ internal class CallRouter(
     fun receive(sender: String, message: ReplicaMessage.Call) {
         when (message) {
             is ReplicaMessage.ChangeRequest -> raft.replicate(message.change).whenComplete { result, failure ->
-                val answer = if (failure == null) {
-                    ReplicaMessage.ChangeAnswer(message.callId, result)
-                } else {
-                    ReplicaMessage.CallFailed(message.callId, hadNoEffect = failure is StoreException.Unavailable)
-                }
-                send(sender, answer)
+                reply(sender, message.callId, failure) { ReplicaMessage.ChangeAnswer(message.callId, result) }
+            }
+            is ReplicaMessage.ReplacementRequest -> advanceHere(message.replacement, message.membersIndex).whenComplete { step, failure ->
+                reply(sender, message.callId, failure) { ReplicaMessage.ReplacementAnswer(message.callId, step) }
             }
             is ReplicaMessage.ReadIndexRequest -> raft.confirmLead().whenComplete { confirmed, failure ->
                 val answer = if (failure == null) {
@@ -72,13 +74,18 @@ internal class CallRouter(
                 send(sender, answer)
             }
             // The network can repeat an answer. Only the first one counts, because the call may have moved on.
-            is ReplicaMessage.ChangeAnswer -> sentChanges.remove(message.callId)?.onAnswer(message.result)
+            is ReplicaMessage.ChangeAnswer -> (sentChanges[message.callId] as? ChangeCall)?.onAnswer(message.result)
+            is ReplicaMessage.ReplacementAnswer -> (sentChanges[message.callId] as? ReplacementCall)?.onAnswer(message.step)
             is ReplicaMessage.ReadIndex -> checks.onIndex(message.callId, message.index)
             is ReplicaMessage.CallFailed -> {
-                val change = sentChanges.remove(message.callId) ?: return checks.onFailure(message.callId)
+                val change = sentChanges[message.callId] ?: return checks.onFailure(message.callId)
                 change.onRefusal(message.hadNoEffect)
             }
         }
+    }
+
+    private inline fun reply(sender: String, callId: Long, failure: Throwable?, answer: () -> ReplicaMessage.Call) {
+        send(sender, if (failure == null) answer() else ReplicaMessage.CallFailed(callId, failure is StoreException.Unavailable))
     }
 
     /** Fails the calls that still wait. Call this when the node no longer takes part in the cluster. */
@@ -154,37 +161,33 @@ internal class CallRouter(
         }
     }
 
-    private inner class ChangeCall(private val change: LogOperation.Change, time: CallTime) : RoutedCall<WriteResult>(time) {
+    private abstract inner class LeaderCall<T, A>(time: CallTime) : RoutedCall<T>(time) {
 
         /** The ID of the request that has no answer yet. */
         private var requestId: Long? = null
 
-        /** Whether the change can still take effect. It is never sent again while that is so. */
+        /** Whether the change can still take effect. A lost answer leaves it in doubt until the call ends. */
         private var isInDoubt = false
         private var isAttemptDue = false
 
-        /** Whether the leader found that the range does not hold the keys, so that only this node still has to learn it. */
-        private var isMoved = false
         private var lastFailure: Throwable? = null
 
         override fun begin() = attempt()
 
         override fun onWait() {
-            if (isMoved) moveOn() else if (isAttemptDue) attempt()
+            if (isAttemptDue) attempt()
         }
 
-        fun onAnswer(answer: ChangeResult) {
-            // This node can have become the leader and replicated the change itself, with the ID of a request that was never sent.
+        protected abstract fun performHere(): CompletableFuture<A>
+
+        protected abstract fun request(id: Long): ReplicaMessage.Call
+
+        protected abstract fun accept(answer: A)
+
+        fun onAnswer(answer: A) {
             closeRequest()
             isInDoubt = false
-
-            when (answer) {
-                is ChangeResult.Done -> finish(answer.result)
-                ChangeResult.KeysMoved -> {
-                    isMoved = true
-                    moveOn()
-                }
-            }
+            accept(answer)
         }
 
         fun onRefusal(hadNoEffect: Boolean) {
@@ -199,11 +202,6 @@ internal class CallRouter(
             closeRequest()
         }
 
-        /** Until this node has applied the split, it would only find the same range again. */
-        private fun moveOn() {
-            if (!ownData.holds(change.keys)) fail(OutsideRangeException())
-        }
-
         private fun attempt() {
             isAttemptDue = false
 
@@ -211,10 +209,14 @@ internal class CallRouter(
                 null -> isAttemptDue = true
                 nodeId -> {
                     isInDoubt = true
-                    raft.replicate(change).whenComplete { result, failure -> if (failure == null) onAnswer(result) else onFailure(failure as StoreException) }
+                    performHere().whenComplete { answer, failure ->
+                        if (!result.isDone) {
+                            if (failure == null) onAnswer(answer) else onFailure(failure as StoreException)
+                        }
+                    }
                 }
                 else -> {
-                    isInDoubt = send(leader, ReplicaMessage.ChangeRequest(openRequest(), change))
+                    isInDoubt = send(leader, request(openRequest()))
                     isAttemptDue = !isInDoubt
                 }
             }
@@ -234,10 +236,53 @@ internal class CallRouter(
         private fun onFailure(failure: StoreException) {
             if (failure !is StoreException.Unavailable) return fail(failure)
 
+            retryUnavailable(failure)
+        }
+
+        protected open fun retryUnavailable(failure: StoreException.Unavailable) = fail(failure)
+
+        protected fun tryAgain(failure: StoreException.Unavailable) {
             isInDoubt = false
             lastFailure = failure.cause
             isAttemptDue = true
         }
+    }
+
+    private inner class ChangeCall(private val change: LogOperation.Change, time: CallTime) : LeaderCall<WriteResult, ChangeResult>(time) {
+        private var isMoved = false
+
+        override fun performHere() = raft.replicate(change)
+
+        override fun request(id: Long) = ReplicaMessage.ChangeRequest(id, change)
+
+        override fun retryUnavailable(failure: StoreException.Unavailable) = tryAgain(failure)
+
+        override fun accept(answer: ChangeResult) = when (answer) {
+            is ChangeResult.Done -> finish(answer.result)
+            ChangeResult.KeysMoved -> {
+                isMoved = true
+                moveOn()
+            }
+        }
+
+        override fun onWait() {
+            if (isMoved) moveOn() else super.onWait()
+        }
+
+        /** Until this node has applied the split, it would only find the same range again. */
+        private fun moveOn() {
+            if (!ownData.holds(change.keys)) fail(OutsideRangeException())
+        }
+    }
+
+    private inner class ReplacementCall(private val replacement: Replacement, private val membersIndex: Long, time: CallTime) :
+        LeaderCall<ReplacementStep, ReplacementStep>(time) {
+
+        override fun performHere() = advanceHere(replacement, membersIndex)
+
+        override fun request(id: Long) = ReplicaMessage.ReplacementRequest(id, replacement, membersIndex)
+
+        override fun accept(answer: ReplacementStep) = finish(answer)
     }
 
     private open inner class StrongRead<T>(private val operation: (AppliedState) -> T, time: CallTime) :

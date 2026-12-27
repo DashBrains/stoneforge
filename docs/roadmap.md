@@ -14,7 +14,8 @@ The first milestone is three nodes that hold the same data and keep every acknow
 | 8 | A caller splits a range while the cluster runs | Done, tested by `ClusterSimulationTest`, `SplitSimulationTest`, `SplitDataTest`, `SplitReplicasTest`, `SplitNodesTest`, `RemoteStoreTest`, `ServerClusterTest` and `EmbeddedClusterTest` |
 | 9 | The nodes share out the leaders of the ranges | Done, tested by `ClusterSimulationTest`, `LeadershipSimulationTest`, `LeadershipTransferTest` and `LeaderBalancerTest` |
 | 10 | Ranges that grow too large split by themselves | Done, tested by `ClusterSimulationTest`, `AutomaticSplitTest`, `RangeSplitterTest`, `SplitDataTest`, `SplitSearchTest`, `StoneforgeNodeTest` and `ServerConfigTest` |
+| 11 | A caller replaces a node that is lost | Done, tested by `ReplaceNodeTest`, `ReplacementSimulationTest`, `ReplacementCrashTest`, `MissedSplitReplacementTest`, `NodeInstanceTest`, `NodeJoiningTest` and `ServerReplacementTest` |
 
 The `benchmark` module measures a running cluster. A comparison on rented machines is planned.
 
-Merging ranges, replacing a node, placement, backup, authentication and rolling upgrades have no design yet. They come after the first milestone.
+Merging ranges, changing the number of nodes, placement, backup, authentication and rolling upgrades have no design yet. They come after the first milestone.

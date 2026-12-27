@@ -9,6 +9,7 @@ import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.NodeIdentity
 import com.dashbrains.stoneforge.storage.RangeList
 import org.slf4j.LoggerFactory
+import java.net.InetSocketAddress
 import java.util.TreeMap
 import java.util.concurrent.CompletableFuture
 
@@ -23,7 +24,9 @@ internal fun interface ReplicaOpener {
  * The replicas of all ranges on one node. They take part in the cluster together. If one stops, for
  * example because its storage failed, the others stop as well. A split adds a replica.
  */
-internal class NodeReplicas private constructor(private val nodeId: String, ranges: List<KeyRange>, private val opener: ReplicaOpener) {
+internal class NodeReplicas private constructor(identity: NodeIdentity, ranges: List<KeyRange>, private val opener: ReplicaOpener) {
+
+    private val nodeId = identity.nodeId
 
     /** Guards the change of [table] together with [isStopping]. */
     private val lock = Any()
@@ -34,6 +37,8 @@ internal class NodeReplicas private constructor(private val nodeId: String, rang
 
     @Volatile
     private var table = ReplicaTable(ranges.map { opener.open(it, ::add) })
+
+    private val members = RangeMembers(identity) { table.replicas }
 
     /** Sends each call to its range. */
     val store: KeyValueStore = RangedStore { key -> table.holderOf(key) }
@@ -51,8 +56,23 @@ internal class NodeReplicas private constructor(private val nodeId: String, rang
     fun activeReplicas(): List<Replica> = if (isStopping) emptyList() else all
 
     init {
-        table.replicas.forEach(::stopAllAfter)
+        table.replicas.forEach(::watch)
     }
+
+    /**
+     * Every node that keeps any range here, with its address if one of the ranges knows it. Learners count, and
+     * so does everyone who is only in the committed or only in the effective members of a range.
+     *
+     * Any thread may call this, also for each message. It returns a map that never changes, and reads
+     * the members of all ranges again only after those of one have changed.
+     */
+    fun members(): Map<String, InetSocketAddress?> = members.current().members.addresses
+
+    /** The same members, and whether they cover every range. A node that joined later lacks those of the ranges that have not added it yet. */
+    fun joinedMembers(): JoinedMembers = members.current()
+
+    /** The nodes among the [members] that vote in any range. It reads the same and is as safe and cheap. */
+    fun voters(): Set<String> = members.current().members.voting
 
     operator fun get(rangeId: Long): Replica = checkNotNull(table.find(rangeId)) { "node $nodeId has no range ${KeyRange.labelOf(rangeId)}" }
 
@@ -88,6 +108,7 @@ internal class NodeReplicas private constructor(private val nodeId: String, rang
     /** Runs while the replica that was cut applies the split, so it must not wait for the new ones. */
     private fun add(ranges: List<KeyRange>) {
         val added = ranges.map { opener.open(it, ::add) }
+        added.forEach { it.onMembersChanged = members::onChange }
 
         // Before anyone can stop them, because a replica cannot start after its stop.
         for (replica in added) {
@@ -103,8 +124,14 @@ internal class NodeReplicas private constructor(private val nodeId: String, rang
             table += added
             isStopping
         }
+        members.onChange()
         added.forEach(::stopAllAfter)
         if (isTooLate) added.forEach(Replica::stop)
+    }
+
+    private fun watch(replica: Replica) {
+        replica.onMembersChanged = members::onChange
+        stopAllAfter(replica)
     }
 
     private fun stopAllAfter(replica: Replica) {
@@ -116,7 +143,7 @@ internal class NodeReplicas private constructor(private val nodeId: String, rang
         fun open(identity: NodeIdentity, database: NodeDatabase, opener: ReplicaOpener): NodeReplicas {
             identity.claim(database)
 
-            return NodeReplicas(identity.nodeId, RangeList.read(database).map { it.range }, opener)
+            return NodeReplicas(identity, RangeList.read(database).map { it.range }, opener)
         }
 
         private fun allOf(futures: List<CompletableFuture<Unit>>): CompletableFuture<Unit> =
