@@ -1,0 +1,150 @@
+package com.dashbrains.stoneforge.simulation
+
+import com.dashbrains.stoneforge.Bytes
+import com.dashbrains.stoneforge.Condition
+import com.dashbrains.stoneforge.Mutation
+import com.dashbrains.stoneforge.Write
+import com.dashbrains.stoneforge.WriteResult
+import org.junit.jupiter.api.io.TempDir
+import java.nio.file.Path
+import java.util.concurrent.CompletableFuture
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+class LeadershipSimulationTest {
+
+    @TempDir
+    lateinit var directory: Path
+
+    @Test
+    fun `spreads leaders and stops moving ranges once they are balanced`() = cluster().use { cluster ->
+        val joining = cluster.nodeIds.last()
+        cluster.isolate(setOf(joining))
+        cluster.awaitBalance(cluster.nodeIds - joining)
+        val before = cluster.leadershipTransferCount
+        cluster.heal()
+
+        cluster.awaitBalance(cluster.nodeIds)
+        assertTrue(cluster.loop.runUntil(5_000) { cluster.runningNodes.all { node ->
+            cluster.ranges.all { range -> node.replicas[range.id].leaderId == cluster.lastLeaderOf(range)?.id }
+        } }, "the nodes did not learn the same leaders")
+        cluster.awaitBalance(cluster.nodeIds)
+        val leaders = cluster.ranges.map { cluster.lastLeaderOf(it)?.id }
+        val requests = cluster.leadershipRequests.size
+        assertTrue(cluster.leadershipTransferCount > before, "the previously isolated node received no leaders")
+
+        cluster.loop.runFor(15_000)
+
+        assertEquals(leaders, cluster.ranges.map { cluster.lastLeaderOf(it)?.id })
+        assertEquals(requests, cluster.leadershipRequests.size)
+    }
+
+    @Test
+    fun `a node that lost power gets its share of leaders after it restarts`() = cluster().use { cluster ->
+        cluster.awaitBalance(cluster.nodeIds)
+        val returning = cluster.nodeIds.last()
+        cluster.crash(returning)
+        val attemptsBefore = cluster.requestsTo(returning)
+        cluster.awaitBalance(cluster.nodeIds - returning)
+        cluster.loop.runFor(5_000)
+        assertEquals(attemptsBefore, cluster.requestsTo(returning))
+
+        cluster.start(returning)
+        cluster.awaitBalance(cluster.nodeIds)
+
+        assertTrue(cluster.requestsTo(returning) > attemptsBefore)
+    }
+
+    @Test
+    fun `a node cut off before the elections is skipped while the other nodes balance`() = cluster().use { cluster ->
+        val isolated = cluster.nodeIds.last()
+        cluster.isolate(setOf(isolated))
+
+        cluster.awaitBalance(cluster.nodeIds - isolated)
+        cluster.loop.runFor(10_000)
+
+        assertTrue(cluster.leadershipRequests.isNotEmpty(), "the two reachable nodes never transferred leadership")
+        assertEquals(0, cluster.requestsTo(isolated))
+        cluster.heal()
+        cluster.awaitBalance(cluster.nodeIds)
+    }
+
+    @Test
+    fun `a returning node leads a range only after it has fetched the data that it missed`() = cluster(lastRange = 'e').use { cluster ->
+        val returning = cluster.nodeIds.last()
+        cluster.awaitBalance(cluster.nodeIds)
+        // A message carries one key, so this makes fetching slow enough to be asked too early.
+        cluster.fillRanges('a'..'e', writeCount = 1, keysPerWrite = 200)
+        cluster.isolate(setOf(returning))
+        cluster.awaitBalance(cluster.nodeIds - returning)
+        // The logs keep fewer entries than this.
+        cluster.fillRanges('a'..'e', writeCount = 45, keysPerWrite = 1)
+        assertEquals(emptyMap(), cluster.dataTransfers)
+        cluster.leadershipRequests.clear()
+
+        cluster.heal()
+        cluster.awaitBalance(cluster.nodeIds)
+
+        val requests = cluster.leadershipRequests.filter { it.target == returning }
+        assertTrue(requests.isNotEmpty())
+        assertEquals(emptyList(), requests.filter { !it.hasFetchedData }.map { it.rangeId })
+    }
+
+    @Test
+    fun `writes through every node succeed once while their ranges move`() = cluster(lastRange = 'f').use { cluster ->
+        val returning = cluster.nodeIds.last()
+        cluster.isolate(setOf(returning))
+        cluster.awaitBalance(cluster.nodeIds - returning)
+        cluster.heal()
+        val transfersBefore = cluster.leadershipTransferCount
+        val end = cluster.loop.nowMillis + 8_000
+        val answers = mutableListOf<CompletableFuture<WriteResult>>()
+
+        // Each write expects the value of the one before, so a write that is applied twice would fail.
+        fun writeNext(node: SimulatedCluster.Node, key: Bytes, number: Int) {
+            if (cluster.loop.nowMillis > end) return
+            val previous = if (number == 0) null else Bytes.ofUtf8("${number - 1}")
+            val answer = node.store.write(Write(listOf(Mutation.Put(key, Bytes.ofUtf8("$number"))), listOf(Condition(key, previous))))
+            answers += answer
+            answer.whenComplete { _, _ -> cluster.loop.after(1) { writeNext(node, key, number + 1) } }
+        }
+        for (node in cluster.runningNodes) for (range in 'a'..'f') writeNext(node, Bytes.ofUtf8("$range-${node.id}"), number = 0)
+        cluster.loop.runFor(8_000)
+        val transfersUnderLoad = cluster.leadershipTransferCount - transfersBefore
+        answers.toList().forEach { cluster.await(it) }
+
+        assertTrue(transfersUnderLoad > 0, "no range moved")
+        assertEquals(setOf<WriteResult>(WriteResult.Applied), answers.map { it.join() }.toSet())
+        cluster.awaitBalance(cluster.nodeIds)
+    }
+
+    private fun cluster(lastRange: Char = 's') = SimulatedCluster(
+        seed = 5,
+        directory = directory,
+        splitKeys = ('b'..lastRange).map { Bytes.ofUtf8(it.toString()) },
+        balanceLeaders = true,
+    )
+
+    private fun SimulatedCluster.fillRanges(ranges: CharRange, writeCount: Int, keysPerWrite: Int) {
+        val store = runningNodes.first().store
+        repeat(writeCount) { write ->
+            ranges.map { range ->
+                store.write(Write((0 until keysPerWrite).map { Mutation.Put(Bytes.ofUtf8("$range$write-$it"), Bytes.EMPTY) }))
+            }.forEach { assertEquals(WriteResult.Applied, await(it)) }
+        }
+    }
+
+    private fun SimulatedCluster.requestsTo(id: String): Int = leadershipRequests.count { it.target == id }
+
+    private fun SimulatedCluster.awaitBalance(members: List<String>) {
+        fun leads(): Map<String?, Int> = ranges.groupingBy { lastLeaderOf(it)?.id }.eachCount()
+
+        val balanced = loop.runUntil(30_000) {
+            val counts = leads()
+            val memberCounts = members.map { counts[it] ?: 0 }
+            counts.keys.all { it in members } && memberCounts.max() - memberCounts.min() <= 1
+        }
+        assertTrue(balanced, "leaders did not balance across $members: ${leads()}")
+    }
+}

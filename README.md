@@ -51,7 +51,7 @@ The conditions of a write are always checked against the latest data, whatever t
 
 ### Ranges
 
-The setting `split.keys` of a server, or `NodeOptions.splitKeys` in an application, defines the first ranges. Without it, one range holds all keys. Each range has its own leader, so different nodes can lead different ranges. Nothing spreads the leaders over the nodes yet.
+The setting `split.keys` of a server, or `NodeOptions.splitKeys` in an application, defines the first ranges. Without it, one range holds all keys. Each range has its own leader, and the nodes share the ranges out so that each leads about as many as the others.
 
 Call `split(key)` on any node or through `RemoteStore` to split a range while the cluster runs. The new range starts at `key`. If a range already starts there, the call succeeds and changes nothing, so you can repeat it safely. No range is split by itself, and ranges cannot be merged.
 

@@ -7,6 +7,7 @@ import com.dashbrains.stoneforge.raft.ReplicaConfig
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.raft.ReplicaRuntime
 import com.dashbrains.stoneforge.raft.ReplicaTransport
+import com.dashbrains.stoneforge.range.LeaderBalancer
 import com.dashbrains.stoneforge.range.NodeReplicas
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
@@ -15,6 +16,8 @@ import com.dashbrains.stoneforge.storage.copyAfterPowerLoss
 import io.microraft.RaftConfig
 import io.microraft.executor.RaftNodeExecutor
 import io.microraft.model.message.AppendEntriesRequest
+import io.microraft.model.message.TriggerLeaderElectionRequest
+import io.microraft.model.message.VoteRequest
 import java.nio.file.Path
 import java.util.Random
 import java.util.concurrent.CompletableFuture
@@ -34,6 +37,7 @@ internal class SimulatedCluster(
     private val splitKeys: List<Bytes> = emptyList(),
     /** Small, so that a node which is behind needs several messages to catch up. */
     private val maxLogBatchBytes: Int = 100,
+    private val balanceLeaders: Boolean = false,
 ) : AutoCloseable {
 
     val loop = EventLoop()
@@ -49,6 +53,11 @@ internal class SimulatedCluster(
 
     /** How many of the [dataTransfers] brought ranges along whose split the receiver had missed. */
     var missedSplitTransferCount = 0
+        private set
+
+    /** Every request to take over a range, in order. */
+    val leadershipRequests = mutableListOf<LeadershipRequest>()
+    var leadershipTransferCount = 0
         private set
 
     /** The chance of losing a message, and separately of delivering it twice or late. */
@@ -70,6 +79,7 @@ internal class SimulatedCluster(
 
     /** By range, the node that sent log entries in the highest term so far, which only a leader does. */
     private val lastLeaders = mutableMapOf<Long, Leader>()
+    private val transferElections = mutableMapOf<Long, Leader>()
 
     val agreement = ReplicaAgreement()
 
@@ -86,6 +96,7 @@ internal class SimulatedCluster(
         var alive = true
         val lastCheckedIndexes = mutableMapOf<Long, Long>()
         lateinit var replicas: NodeReplicas
+        var balancer: LeaderBalancer? = null
         val store: KeyValueStore get() = replicas.store
 
         /** The replica of the only range. */
@@ -134,10 +145,23 @@ internal class SimulatedCluster(
         }
         running[id] = node
         node.started = node.replicas.start()
+        if (balanceLeaders) {
+            val balancer = LeaderBalancer(
+                nodeId = id,
+                members = nodeIds.toSet(),
+                replicas = node.replicas::activeReplicas,
+                executor = node.executor,
+                clock = loop.clock,
+                random = Random(random.nextLong()),
+            )
+            node.balancer = balancer
+            node.started.thenRun(balancer::start)
+        }
     }
 
     fun crash(id: String) {
         val node = running.remove(id) ?: return
+        node.balancer?.close()
         node.alive = false
 
         val restart = (restarts[id] ?: 0) + 1
@@ -159,6 +183,7 @@ internal class SimulatedCluster(
 
     override fun close() {
         runningNodes.forEach { node ->
+            node.balancer?.close()
             node.alive = false
             node.database.close()
         }
@@ -168,8 +193,13 @@ internal class SimulatedCluster(
     /** Like a real connection, it notices at once that a node is down, but not that a message was lost on the way. */
     private fun deliver(from: String, to: String, rangeId: Long, message: ReplicaMessage): Boolean {
         val raftMessage = (message as? ReplicaMessage.Raft)?.message
+        if (raftMessage is TriggerLeaderElectionRequest) leadershipRequests += LeadershipRequest(rangeId, to, hasFetchedData = rangeId in dataTransfers)
+        // Only a transfer starts a non-sticky election. Count it once its candidate becomes leader.
+        if (raftMessage is VoteRequest && !raftMessage.isSticky) transferElections[rangeId] = Leader(from, raftMessage.term)
         if (raftMessage is AppendEntriesRequest && raftMessage.term > (lastLeaders[rangeId]?.term ?: 0)) {
             lastLeaders[rangeId] = Leader(from, raftMessage.term)
+            val election = transferElections.remove(rangeId)
+            if (election?.nodeId == from && election.term == raftMessage.term) leadershipTransferCount++
         }
 
         if (to !in running) return false
@@ -197,6 +227,9 @@ internal class SimulatedCluster(
     private fun messageDelayMillis(): Long = if (isUnlucky()) random.nextLong(3_000) else 1 + random.nextLong(20)
 
     private fun isUnlucky(): Boolean = random.nextDouble() < messageFaultRate
+
+    /** [hasFetchedData] says whether some node had already fetched the data of the range. */
+    class LeadershipRequest(val rangeId: Long, val target: String, val hasFetchedData: Boolean)
 
     private class Leader(val nodeId: String, val term: Int)
 }

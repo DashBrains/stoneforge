@@ -41,6 +41,9 @@ internal class NodeReplicas private constructor(private val nodeId: String, rang
     /** In the order of their keys. */
     val ranges: List<KeyRange> get() = table.replicas.map(Replica::range)
 
+    /** A snapshot for upkeep. It includes ranges added by splits. */
+    fun activeReplicas(): List<Replica> = synchronized(lock) { if (isStopping) emptyList() else table.replicas }
+
     init {
         table.replicas.forEach(::stopAllAfter)
     }

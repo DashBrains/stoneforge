@@ -63,7 +63,8 @@ internal class Replica private constructor(
         .setRestoredState(restored)
         .build()
 
-    private val router = CallRouter(config.nodeId, LocalRaft(node), OwnData(state, ::isServing), runtime.executor, runtime.random, runtime.transport::send)
+    private val local = LocalRaft(node)
+    private val router = CallRouter(config.nodeId, local, OwnData(state, ::isServing), runtime.executor, runtime.random, runtime.transport::send)
 
     private val dataSender = DataSender(state, config.maxDataPartBytes, runtime.random, ::send, ::runAfterSeconds)
 
@@ -96,6 +97,20 @@ internal class Replica private constructor(
     val appliedIndex: Long get() = state.appliedIndex
 
     val isRunning: Boolean get() = !RaftNodeStatus.isTerminal(node.status)
+
+    val leaderId: String? get() = local.leaderId
+
+    /** Whether this node leads and [target] could take over soon. */
+    private fun canTransferLeadershipTo(target: String): CompletableFuture<Boolean> =
+        node.report.thenApply { isServing && it.result.canTransferLeadershipTo(NodeId(target), runtime.clock.millis()) }
+
+    /**
+     * Hands the range to [target]. The result is `false`, and nothing has happened, if the target is
+     * not ready. Writes of this range wait until the target leads or the transfer fails.
+     */
+    fun transferLeadershipTo(target: String): CompletableFuture<Boolean> = canTransferLeadershipTo(target).thenCompose { isReady ->
+        if (isReady) node.transferLeadership(NodeId(target)).thenApply { true } else CompletableFuture.completedFuture(false)
+    }
 
     fun start(): CompletableFuture<Unit> = node.start().thenApply { hasStarted = true }
 

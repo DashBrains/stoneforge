@@ -9,6 +9,9 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertSame
+import kotlin.test.assertTrue
 
 class RangeExecutorsTest {
 
@@ -97,5 +100,25 @@ class RangeExecutorsTest {
 
         assertEquals(listOf(true, true), seen.map { it.get(10, TimeUnit.SECONDS) })
         assertEquals(false, executors.isCurrentThread)
+    }
+
+    @Test
+    fun `the node shares one virtual thread for upkeep and waits for it at shutdown`() {
+        val upkeep = executors.forUpkeep()
+        assertSame(upkeep, executors.forUpkeep())
+        val thread = CompletableFuture<Pair<Thread, Boolean>>()
+        val unblock = CountDownLatch(1)
+        upkeep.execute {
+            thread.complete(Thread.currentThread() to executors.isCurrentThread)
+            unblock.await(20, TimeUnit.SECONDS)
+        }
+
+        assertFalse(executors.shutdown(timeoutSeconds = 0))
+        unblock.countDown()
+        assertTrue(executors.shutdown(timeoutSeconds = 10))
+        val (worker, isKnown) = thread.get(10, TimeUnit.SECONDS)
+        assertEquals("stoneforge-n1-upkeep", worker.name)
+        assertTrue(worker.isVirtual)
+        assertTrue(isKnown)
     }
 }
