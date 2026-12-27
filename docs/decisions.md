@@ -141,3 +141,17 @@ All keys of one write must lie in one range, so a split at a bad place breaks an
 The nodes do not compare these settings with each other. With different ones, the rule of the node that leads a range at that moment decides where it is cut. No data is lost then, but a write can fail with `CrossesRanges`.
 
 Load does not count. A small range that gets most of the calls is not split.
+
+## 18. A replacement is a new node with a new ID
+
+A node that lost its data has also lost its votes and what it acknowledged. If it came back under its old ID, it could help to elect a leader without acknowledged writes. A replacement therefore always gets a new ID, and an ID never comes back. etcd also tells its operators [to remove a failed member and add a new one](https://etcd.io/docs/v3.5/op-guide/runtime-configuration/), and a member exits if it starts with the data of one that was removed.
+
+An ID in the settings cannot tell an empty disk from the old one. Every data directory therefore has a random instance ID that the others remember. It costs one small record for each node and eight bytes in each message.
+
+The new node first receives the data without a vote. Then the old one leaves, and then the new one votes. etcd recommends [to remove the old member first](https://etcd.io/docs/v3.5/faq/), because adding a voter raises the majority. Here the data is copied before that, so the time in which every voter has to answer is short. The alternative of changing both in one step needs joint consensus, which MicroRaft does not have.
+
+Nothing stores that a replacement is running. Any node can repeat the call, and each step follows from the members of the range. The price is that nothing stops two operators from replacing two nodes at the same time. An operator starts the call. The cluster never decides by itself that a node is lost, because it cannot tell that from a node that is slow or cut off.
+
+The list of nodes in the settings keeps its first meaning, the nodes that created the cluster. Changing it on every node after a replacement would need a restart of all of them, and a mistake there would be hard to notice.
+
+A server has no users or passwords, so the call has an address of its own that is off by default. Whoever can reach the client address cannot replace nodes.
