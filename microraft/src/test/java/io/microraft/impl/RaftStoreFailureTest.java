@@ -277,8 +277,8 @@ public class RaftStoreFailureTest extends BaseTest {
 
         assertThat(store.awaitFailure()).isTrue();
         eventually(() -> assertThat(follower.getStatus()).isEqualTo(TERMINATED), ASSERT_TIMEOUT_SECONDS);
-        assertThat(terminalReports(follower)).singleElement()
-                .extracting(RaftNodeReport::getReason).isEqualTo(FATAL_FAILURE);
+        eventually(() -> assertThat(terminalReports(follower)).singleElement()
+                .extracting(RaftNodeReport::getReason).isEqualTo(FATAL_FAILURE), ASSERT_TIMEOUT_SECONDS);
     }
 
     @Test(timeout = 300_000)
