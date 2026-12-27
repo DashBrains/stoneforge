@@ -53,17 +53,19 @@ class ClusterSimulationTest {
         val unknown = runs.sumOf { run -> run.history.count { it.end == null } }
         val crashes = runs.sumOf { it.crashCount }
         val transfers = runs.sumOf { it.dataTransferCount }
+        val leadershipTransfers = runs.sumOf { it.leadershipTransferCount }
         val weakReads = runs.sumOf { it.weakReadCount }
         val splits = runs.sumOf { it.finalIndexes.first().size - 1 - it.splitKeys.size }
         val repeatedSplits = runs.sumOf { run -> run.history.count { it.request is Request.Split && it.end != null } } - splits
         val missedSplits = runs.sumOf { it.missedSplitTransferCount }
-        println("simulated $seedCount seeds: $acknowledged acknowledged calls, $unknown unknown outcomes, $weakReads weak reads, $crashes crashes, $transfers data transfers, $splits splits, $repeatedSplits repeated splits, $missedSplits transfers after a missed split")
+        println("simulated $seedCount seeds: $acknowledged acknowledged calls, $unknown unknown outcomes, $weakReads weak reads, $crashes crashes, $transfers data transfers, $splits splits, $repeatedSplits repeated splits, $missedSplits transfers after a missed split, $leadershipTransfers leadership transfers during faults")
         assertTrue(acknowledged > seedCount * 50, "too few calls succeeded to prove anything: $acknowledged")
         assertTrue(weakReads > seedCount * 10, "too few weak reads succeeded to prove anything: $weakReads")
         assertTrue(crashes > seedCount, "too few crashes to prove anything: $crashes")
         assertTrue(transfers >= seedCount, "too few data transfers to prove anything: $transfers")
         // A few seeds can lack these. One in five has no splits at all.
         if (seedCount >= 20) {
+            assertTrue(leadershipTransfers >= seedCount, "too few leadership transfers during faults to prove anything: $leadershipTransfers")
             assertTrue(splits >= seedCount, "too few splits to prove anything: $splits")
             assertTrue(repeatedSplits >= seedCount, "too few splits at a key where a range starts already: $repeatedSplits")
             assertTrue(missedSplits * 5 >= seedCount, "too few nodes fetched the data of a range that was split meanwhile: $missedSplits")
@@ -192,6 +194,7 @@ class ClusterSimulationTest {
         val dataTransferCount: Int,
         val weakReadCount: Int,
         val missedSplitTransferCount: Int,
+        val leadershipTransferCount: Int,
     ) {
         var isLinearizable = false
     }
@@ -209,7 +212,8 @@ class ClusterSimulationTest {
             else -> listOf("110", "b", "bb", "c")
         }.map(Bytes::ofUtf8)
 
-        return newCluster(seed, nodeCount = if (seed % 4 == 0L) 5 else 3, splitKeys).use { cluster -> runWithFaults(seed, splitKeys, cluster) }
+        return newCluster(seed, nodeCount = if (seed % 4 == 0L) 5 else 3, splitKeys, balanceLeaders = true)
+            .use { cluster -> runWithFaults(seed, splitKeys, cluster) }
     }
 
     private fun runWithFaults(seed: Long, splitKeys: List<Bytes>, cluster: SimulatedCluster): Run {
@@ -218,6 +222,7 @@ class ClusterSimulationTest {
         val faults = SimulatedFaults(cluster)
         cluster.messageFaultRate = 0.02
         cluster.loop.runFor(FAULT_PHASE_MILLIS)
+        val leadershipTransfersDuringFaults = cluster.leadershipTransferCount
 
         faults.stopAndRepair()
         cluster.messageFaultRate = 0.0
@@ -239,6 +244,7 @@ class ClusterSimulationTest {
             dataTransferCount = cluster.dataTransferCount,
             weakReadCount = clients.weakReadCount,
             missedSplitTransferCount = cluster.missedSplitTransferCount,
+            leadershipTransferCount = leadershipTransfersDuringFaults,
         )
     }
 
@@ -246,6 +252,6 @@ class ClusterSimulationTest {
     private fun contents(node: SimulatedCluster.Node): List<Entry> =
         AppliedState(node.database, KeyRange.ALL).scan(Scan(Bytes.EMPTY, end = null, limit = 1_000)).entries
 
-    private fun newCluster(seed: Long, nodeCount: Int = 3, splitKeys: List<Bytes> = emptyList()) =
-        SimulatedCluster(seed, Files.createTempDirectory(directory, "seed$seed-"), nodeCount, splitKeys)
+    private fun newCluster(seed: Long, nodeCount: Int = 3, splitKeys: List<Bytes> = emptyList(), balanceLeaders: Boolean = false) =
+        SimulatedCluster(seed, Files.createTempDirectory(directory, "seed$seed-"), nodeCount, splitKeys, balanceLeaders = balanceLeaders)
 }

@@ -132,13 +132,15 @@ abstract class ProcessClusterTest {
         val freezeTime = System.nanoTime()
         // The clients stop waiting for the frozen leader within nine seconds.
         Thread.sleep(12_000)
-        val writes = recordedCalls().count { it.start > freezeTime && isAppliedWriteTo(key, it) }
+        // Without other writes, the old leader could not give an outdated answer.
+        await("no write to range $rangeId succeeded while its leader was frozen") {
+            recordedCalls().firstOrNull { it.start > freezeTime && isAppliedWriteTo(key, it) }
+        }
+        // The old leader can lead again soon after it resumes, because the nodes share the ranges out.
+        assertNotEquals(leaderId, findLeader(rangeId), "no other node took over")
         val resumeTime = System.nanoTime()
         leader.resume()
 
-        assertNotEquals(leaderId, findLeader(rangeId), "no other node took over")
-        // Without other writes, the old leader could not give an outdated answer.
-        assertTrue(writes > 0, "no write to range $rangeId succeeded while its leader was frozen")
         await("a call of the old leader never ended") {
             val calls = recordedCalls(leaderId).filter { it.start in leader.launchTime..resumeTime }
             if (calls.all { it.end != null || it.isOutcomeUnknown }) Unit else null

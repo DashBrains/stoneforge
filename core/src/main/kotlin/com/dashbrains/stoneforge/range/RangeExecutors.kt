@@ -26,12 +26,16 @@ internal class RangeExecutors(private val nodeId: String) {
         .apply { executeExistingDelayedTasksAfterShutdownPolicy = false }
 
     private val executors = CopyOnWriteArrayList<RangeExecutor>()
+    private val upkeep by lazy { RangeExecutor("stoneforge-$nodeId-upkeep").also(executors::add) }
 
-    /** Whether the caller is a task of any range, or a callback that one of them completed. */
+    /** Whether the caller is a range or upkeep task, or a callback that one of them completed. */
     val isCurrentThread: Boolean get() = executors.any { it.isCurrentThread }
 
     /** Returns a new executor. Call this once for each range. */
     fun forRange(range: KeyRange): RaftNodeExecutor = RangeExecutor("stoneforge-$nodeId-range-${range.label}").also(executors::add)
+
+    /** Upkeep tasks share one virtual thread on the node. */
+    fun forUpkeep(): RaftNodeExecutor = upkeep
 
     /** Runs the tasks already queued and returns whether they finished in time. */
     fun shutdown(timeoutSeconds: Long): Boolean {

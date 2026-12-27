@@ -35,7 +35,7 @@ A range has an ID, a first key and an end. The end is not part of the range, and
 
 Each node keeps its own list of ranges in its database and opens the ranges in that list when it starts. No node keeps a list for the others, because every node holds every range.
 
-Each range elects its own leader, so different nodes can lead different ranges. Nothing spreads the leaders over the nodes.
+Each range elects its own leader, so different nodes can lead different ranges. The nodes [share them out](#sharing-out-the-leaders).
 
 `RangedStore` stands in front of the replicas and sends each call to the range of its key.
 
@@ -71,9 +71,21 @@ A call keeps its time limit when it moves, so it still ends within about eight s
 
 A node drops messages for a range that it does not have. That is normal for a moment after a split, so it logs them only at debug level. Raft repeats them.
 
+### Sharing out the leaders
+
+The leader of a range does most of its work, so the nodes keep the number of ranges that each leads about equal. Every node holds a copy of every range and therefore knows all leaders. Each node decides alone and only about the ranges that it leads. `LeaderBalancer` does this with no message of its own and no stored data.
+
+Every 100 to 200 ms, a node counts the leaders. If another node leads at least two ranges fewer, it hands a random one of its own to the node with the fewest. It hands over one at a time. While it does not know the leader of a range, it counts that range for every other node, so it rather hands over too few. A gap of one stays, because moving a range would only swap the two numbers.
+
+MicroRaft moves the leader. It refuses new writes of the range, waits until the logged ones are committed, and asks the target to start an election. The refused writes had no effect, so the nodes send them again, and callers only notice a delay. An idle range moves in about 20 ms. A range under constant writes pauses for about a second, because MicroRaft checks only once a second whether all its entries are committed.
+
+A target that is down or far behind would make writes wait until MicroRaft gives up after about two seconds. The leader therefore picks only a node that answered it within the last two seconds, misses at most 1,000 log entries, and does not need any entry from before the last snapshot. It asks a node that is not ready again after a second, and waits five seconds after a failed move.
+
+A target can still stall for a second or more after it was asked. It can then win its election late, after the old leader has accepted writes again. Such a write can end with `OutcomeUnknown`, as after any other change of leader. If a third node is copying the data of the range from the old leader, it starts again with the new one.
+
 ### Threads
 
-Each range runs its tasks in order on a virtual thread of its own. While one range waits for the disk, the others continue. Raft, all writes and all strong and best-effort reads of a range run on its thread. An eventual read runs on the thread of its caller. One timer thread per node starts the delayed tasks.
+Each range runs its tasks in order on a virtual thread of its own. While one range waits for the disk, the others continue. Raft, all writes and all strong and best-effort reads of a range run on its thread. An eventual read runs on the thread of its caller. One more virtual thread per node shares out the leaders. One timer thread per node starts the delayed tasks.
 
 The ranges of a node start together, and the node is ready once all have recovered. If one range stops because its storage failed or it could not apply an entry, the node stops all of them. That includes ranges that a split has just added.
 
@@ -213,7 +225,7 @@ Servers and clients must run the same version.
 - Each node also holds the log entries since the last snapshot of each range in memory, up to 50,000 for every range by default. With many ranges, set a smaller number.
 - The member list is fixed when the cluster is created.
 - Ranges can be split but not merged, and no range is split by itself.
-- One node can end up as the leader of every range.
+- The nodes share out the leaders by number. They do not look at how much load a range has.
 
 ## How it is tested
 

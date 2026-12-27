@@ -123,3 +123,11 @@ Stoneforge first worked around this outside MicroRaft. It turned some refusals i
 A fork with its own releases was the alternative. It needs a place to publish them, and every build of Stoneforge would have to fetch them from there.
 
 The costs are about 33,000 more lines, half of them tests, and a longer test run. New versions of MicroRaft have to be merged by hand. An application that uses Stoneforge as a library cannot use another version of MicroRaft in the same class path. Go back to the released library once a release contains the fix. `microraft/README.md` lists every change to the source.
+
+## 16. Each node hands over its own surplus of leaders
+
+A node that leads at least two ranges more than another hands one to it. Every node already knows the leader of every range, so no node has to collect that or decide for the others, and nothing is stored.
+
+In CockroachDB, [each leaseholder also decides itself](https://docs.cockroachlabs.com/docs/stable/architecture/replication-layer) whether another replica should take over. In TiKV, [a scheduler in the separate Placement Driver](https://github.com/tikv/pd/blob/master/pkg/schedule/schedulers/balance_leader.go) decides, which would be another process to run.
+
+The nodes can act on slightly different views. Two of them can then give a range each to the same third node, and it hands one on. A random wait between checks makes that rare. The nodes count ranges and not load, so one busy range among many idle ones still weighs as much as the others. This has to change once a node can hold only some of the ranges, because a node then no longer knows all leaders.

@@ -7,6 +7,7 @@ import com.dashbrains.stoneforge.raft.Replica
 import com.dashbrains.stoneforge.raft.ReplicaConfig
 import com.dashbrains.stoneforge.raft.ReplicaRuntime
 import com.dashbrains.stoneforge.raft.ReplicaTransport
+import com.dashbrains.stoneforge.range.LeaderBalancer
 import com.dashbrains.stoneforge.range.NodeReplicas
 import com.dashbrains.stoneforge.range.RangeExecutors
 import com.dashbrains.stoneforge.storage.KeyRange
@@ -61,6 +62,7 @@ class StoneforgeNode private constructor(
     private val executors: RangeExecutors,
     private val connections: PeerConnections,
     private val replicas: NodeReplicas,
+    private val balancer: LeaderBalancer,
     private val server: Server,
 ) : KeyValueStore by replicas.store, AutoCloseable {
 
@@ -90,6 +92,7 @@ class StoneforgeNode private constructor(
     private fun closeOnce(timeoutSeconds: Long) {
         if (isClosed) return
 
+        balancer.close()
         server.shutdownNow().awaitTermination(timeoutSeconds, TimeUnit.SECONDS)
         release(replicas, executors, connections, database, timeoutSeconds)
         isClosed = true
@@ -108,13 +111,14 @@ class StoneforgeNode private constructor(
             try {
                 val raft = raftConfig(options)
                 val random = SecureRandom()
+                val clock = Clock.systemUTC()
                 replicas = NodeReplicas.open(identity, database) { range, onRangesAdded ->
                     val transport = ReplicaTransport { target, message -> connections.send(target, range.id, message) }
 
                     Replica.open(
                         ReplicaConfig(options.nodeId, options.members.keys, range, raft),
                         database,
-                        ReplicaRuntime(executors.forRange(range), transport, Clock.systemUTC(), random, options.openTelemetry),
+                        ReplicaRuntime(executors.forRange(range), transport, clock, random, options.openTelemetry),
                         onRangesAdded,
                     )
                 }
@@ -130,7 +134,18 @@ class StoneforgeNode private constructor(
                     .start()
                 logger.info("node {} listens for other nodes on {}", options.nodeId, address)
 
-                return StoneforgeNode(database, executors, connections, replicas, server)
+                val balancer = LeaderBalancer(
+                    nodeId = identity.nodeId,
+                    members = identity.members,
+                    replicas = replicas::activeReplicas,
+                    executor = executors.forUpkeep(),
+                    clock = clock,
+                    random = random,
+                )
+                replicas.stopped.thenRun(balancer::close)
+                balancer.start()
+
+                return StoneforgeNode(database, executors, connections, replicas, balancer, server)
             } catch (failure: Throwable) {
                 try {
                     release(replicas, executors, connections, database, STOP_TIMEOUT_SECONDS)
