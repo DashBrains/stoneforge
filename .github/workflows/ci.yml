@@ -26,5 +26,26 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build and test all modules
-        run: ./gradlew build --console=plain
+      # The job below runs the tests of MicroRaft.
+      - name: Build all modules and test ours
+        run: ./gradlew build -x :microraft:test --console=plain
+
+  microraft:
+    name: Test MicroRaft
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # These tests mostly wait for timers, so more of them can run at once than the machine has cores.
+      - name: Test MicroRaft
+        run: ./gradlew :microraft:test --max-workers=4 --console=plain

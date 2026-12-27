@@ -11,6 +11,7 @@ Stoneforge uses the copy because it needs a fix that no release contains. [Decis
 | `impl/handler/PreVoteResponseHandler.java` | A node takes over the later term that a refused pre-vote names. Before, two of three nodes could refuse to elect each other forever. |
 | `impl/PreVoteTermTest.java` | New tests for that fix. |
 | `impl/LaggingStateMachineQueryTest.java` | One test waits for the first commit of the new leader. It failed about once in 800 runs without that. |
+| `impl/RaftStoreFailureTest.java` | One test waits for the report of a terminated node. The node publishes it just after it changes its status. |
 | `build.gradle.kts`, `src/test/resources` | Replaced to fit the build of Stoneforge. |
 
 To see all changes, compare `src` with the same folder at the tag.
