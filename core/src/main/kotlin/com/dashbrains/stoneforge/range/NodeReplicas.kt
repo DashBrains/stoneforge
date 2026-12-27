@@ -24,7 +24,9 @@ internal fun interface ReplicaOpener {
  * The replicas of all ranges on one node. They take part in the cluster together. If one stops, for
  * example because its storage failed, the others stop as well. A split adds a replica.
  */
-internal class NodeReplicas private constructor(private val nodeId: String, ranges: List<KeyRange>, private val opener: ReplicaOpener) {
+internal class NodeReplicas private constructor(identity: NodeIdentity, ranges: List<KeyRange>, private val opener: ReplicaOpener) {
+
+    private val nodeId = identity.nodeId
 
     /** Guards the change of [table] together with [isStopping]. */
     private val lock = Any()
@@ -36,7 +38,7 @@ internal class NodeReplicas private constructor(private val nodeId: String, rang
     @Volatile
     private var table = ReplicaTable(ranges.map { opener.open(it, ::add) })
 
-    private val members = RangeMembers { table.replicas }
+    private val members = RangeMembers(identity) { table.replicas }
 
     /** Sends each call to its range. */
     val store: KeyValueStore = RangedStore { key -> table.holderOf(key) }
@@ -65,6 +67,9 @@ internal class NodeReplicas private constructor(private val nodeId: String, rang
      * the members of all ranges again only after those of one have changed.
      */
     fun members(): Map<String, InetSocketAddress?> = members.current().addresses
+
+    /** Whether the [members] cover every range. A node that joined later lacks those of the ranges that have not added it yet. */
+    fun knowsAllMembers(): Boolean = members.areComplete()
 
     /** The nodes among the [members] that vote in any range. It reads the same and is as safe and cheap. */
     fun voters(): Set<String> = members.current().voting
@@ -138,7 +143,7 @@ internal class NodeReplicas private constructor(private val nodeId: String, rang
         fun open(identity: NodeIdentity, database: NodeDatabase, opener: ReplicaOpener): NodeReplicas {
             identity.claim(database)
 
-            return NodeReplicas(identity.nodeId, RangeList.read(database).map { it.range }, opener)
+            return NodeReplicas(identity, RangeList.read(database).map { it.range }, opener)
         }
 
         private fun allOf(futures: List<CompletableFuture<Unit>>): CompletableFuture<Unit> =

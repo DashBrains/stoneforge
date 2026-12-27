@@ -86,7 +86,7 @@ class NodeJoiningTest {
             assertEquals(founders.keys, identity.members)
 
             KnownPeers(database).use { knownPeers ->
-                val directory = PeerDirectory("new", identity.members, restarted.members, identity.contacts, { founders }, { emptyMap() }, System::nanoTime)
+                val directory = PeerDirectory(identity.members, restarted.members, identity.contacts, { emptyMap() }, { false }, { emptyMap() }, System::nanoTime)
                 val handled = CompletableFuture<String>()
                 val service = PeerService(
                     "new", identity.members, directory, knownPeers, splitKeysHash,

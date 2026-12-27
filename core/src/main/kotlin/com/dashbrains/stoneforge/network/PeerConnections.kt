@@ -32,6 +32,10 @@ const val MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 private const val MAX_WAITING_BYTES = 16 * 1024 * 1024
 private const val RECONNECT_SECONDS = 1L
 private const val PROBE_TIMEOUT_SECONDS = 5L
+
+/** A node that nobody sends anything to anymore learns within this time that it was removed. */
+private const val STANDING_CHECK_SECONDS = 10L
+
 /** How long a connection may be silent before gRPC checks it. gRPC raises lower values to 10 seconds. */
 private const val KEEP_ALIVE_SECONDS = 10L
 private const val KEEP_ALIVE_TIMEOUT_SECONDS = 5L
@@ -90,7 +94,7 @@ internal class PeerConnections(
         }
 
         retired.forEach(Connection::close)
-        current.forEach(Connection::probeWhenReady)
+        current.forEach(Connection::checkStanding)
 
         askAboutStrangers(current)
     }
@@ -143,6 +147,7 @@ internal class PeerConnections(
         private val sendLock = Any()
         private val stream = AtomicReference<OpenStream?>()
         private var lastReconnect = nanoTime()
+        private var lastCheck = nanoTime()
         private var nextProbe = true
         private var refusedAt: Long? = null
 
@@ -152,8 +157,14 @@ internal class PeerConnections(
             channel.shutdownNow()
         }
 
-        fun probeWhenReady() = synchronized(sendLock) {
-            if (stream.get() == null && nextProbe) probe()
+        /** Asks whether the other node still accepts this one. It answers only if it does not. */
+        fun checkStanding() = synchronized(sendLock) {
+            val open = stream.get() ?: return@synchronized if (nextProbe) probe() else Unit
+            val requests = open.requests?.takeIf { !open.probe && !open.isFinished && it.isReady } ?: return@synchronized
+            if (nanoTime() - lastCheck < TimeUnit.SECONDS.toNanos(STANDING_CHECK_SECONDS)) return@synchronized
+
+            lastCheck = nanoTime()
+            requests.onNext(envelope(PeerMessage.newBuilder()))
         }
 
         fun isReady(): Boolean = channel.getState(false) == ConnectivityState.READY

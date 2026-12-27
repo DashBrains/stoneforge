@@ -14,6 +14,7 @@ import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.LockSupport
 import kotlin.concurrent.thread
@@ -33,6 +34,7 @@ class PeerConnectionsTest {
     private val receivingMembers = AtomicReference(setOf("n1", "n2"))
     private val received = LinkedBlockingQueue<Received>()
     private val results = LinkedBlockingQueue<Refusal>()
+    private val skippedNanos = AtomicLong()
     private val connections = newConnections()
     private val waiting = LinkedBlockingQueue<() -> Unit>()
     private var server: Server? = null
@@ -216,13 +218,26 @@ class PeerConnectionsTest {
         assertEquals("n1", awaitMessage().sender)
     }
 
+    /** A learner sends nothing by itself, so it would never hear that it was removed. */
+    @Test
+    fun `a node learns that it was removed even if it has nothing to send`() {
+        startServer("n2")
+        awaitMessage()
+        results.clear()
+
+        receivingMembers.set(setOf("n2"))
+        skippedNanos.set(TimeUnit.SECONDS.toNanos(11))
+
+        assertEquals(Refusal.REMOVED, awaitResponse())
+    }
+
     private fun newConnections() = PeerConnections(
         "n1", instanceId = 20, directory = directory("n1", remoteMembers::get),
-        splitKeysHash = 1, nanoTime = System::nanoTime, knownInstance = { null }, onResponse = { _, response -> results.add(response.refusal) },
+        splitKeysHash = 1, nanoTime = { System.nanoTime() + skippedNanos.get() }, knownInstance = { null }, onResponse = { _, response -> results.add(response.refusal) },
     )
 
     private fun directory(nodeId: String, members: () -> Map<String, InetSocketAddress?>) =
-        PeerDirectory(nodeId, founders = setOf("n1", nodeId), emptyMap(), emptyMap(), members, { emptyMap() }, System::nanoTime)
+        PeerDirectory(founders = setOf("n1", nodeId), emptyMap(), emptyMap(), members, { true }, { emptyMap() }, System::nanoTime)
 
     private fun awaitResponse(): Refusal? {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)

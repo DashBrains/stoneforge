@@ -103,18 +103,18 @@ class StoneforgeNode private constructor(
                     val running = checkNotNull(replicas)
                     if (!running.isStopping && failed.compareAndSet(false, true)) {
                         logger.error(
-                            "Node {} was refused by a majority of the current voters, because it was removed or lost its data. Start the machine as a new node with an empty directory and a new ID, and replace the old ID with it if that has not happened yet.",
+                            "Node {} was refused by a majority of the current voters, because it was replaced or lost its data. Do not start it with this data again. Start the machine as a new node with an empty directory and a new ID if you still need it, and replace the old ID with it if no other node has done so.",
                             identity.nodeId,
                         )
                         running.stop()
                     }
                 }
                 val directory = PeerDirectory(
-                    nodeId = identity.nodeId,
                     founders = identity.members,
                     settings = options.members,
                     contacts = identity.contacts,
                     members = { replicas?.members().orEmpty() },
+                    knowsAllMembers = { replicas?.knowsAllMembers() ?: false },
                     judges = refusals::judges,
                     nanoTime = System::nanoTime,
                 )

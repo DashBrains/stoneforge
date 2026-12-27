@@ -7,6 +7,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /** Every node has to learn where a new node is, on whichever way the news reaches it, and has to know it after a restart. */
@@ -20,9 +21,13 @@ class MemberAddressTest {
         val old = cluster.awaitLeader().id
         cluster.store(bytes("a"))
         cluster.join("n4")
+        val new = checkNotNull(cluster.node("n4")).replicas
+        assertEquals(emptySet(), new.members().keys, "it takes those that created the cluster for its members")
+        assertFalse(new.knowsAllMembers())
         cluster.addLearner(old)
 
         cluster.loop.runFor(2_000)
+        assertTrue(new.knowsAllMembers())
         cluster.requireAddress(nodeCount = 4)
         for (node in cluster.runningNodes) {
             assertEquals(cluster.nodeIds.toSet(), node.replicas.members().keys)

@@ -2,13 +2,17 @@ package com.dashbrains.stoneforge.range
 
 import com.dashbrains.stoneforge.raft.Replica
 import com.dashbrains.stoneforge.storage.GroupMembers
+import com.dashbrains.stoneforge.storage.NodeIdentity
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Joins the members of all [replicas] of a node. A node can have a thousand ranges and asks for this with every
  * message, so it keeps the result until [onChange]. Any thread may use it.
+ *
+ * A node that joined later starts every range with the members that created the cluster. They can be long gone,
+ * so a range counts only once its members include this node.
  */
-internal class RangeMembers(private val replicas: () -> List<Replica>) {
+internal class RangeMembers(private val identity: NodeIdentity, private val replicas: () -> List<Replica>) {
 
     private val changeCount = AtomicLong()
 
@@ -21,16 +25,21 @@ internal class RangeMembers(private val replicas: () -> List<Replica>) {
     }
 
     /** The committed and the effective members of all ranges together. */
-    fun current(): GroupMembers {
+    fun current(): GroupMembers = joined().members
+
+    /** Whether the members of every range count. */
+    fun areComplete(): Boolean = joined().areComplete
+
+    private fun joined(): Joined {
         // Read before the members, so that a change meanwhile makes the next call join them again.
         val count = changeCount.get()
-        newest?.let { if (it.changeCount == count) return it.members }
+        newest?.let { if (it.changeCount == count) return it }
 
-        val members = GroupMembers.unionOf(replicas().flatMap { listOf(it.committedMembers, it.effectiveMembers) })
-        newest = Joined(count, members)
+        val ranges = replicas().map { listOf(it.committedMembers, it.effectiveMembers) }
+        val current = ranges.filter { lists -> identity.isFounder || lists.any { identity.nodeId in it.all } }
 
-        return members
+        return Joined(count, GroupMembers.unionOf(current.flatten()), areComplete = current.size == ranges.size).also { newest = it }
     }
 
-    private class Joined(val changeCount: Long, val members: GroupMembers)
+    private class Joined(val changeCount: Long, val members: GroupMembers, val areComplete: Boolean)
 }

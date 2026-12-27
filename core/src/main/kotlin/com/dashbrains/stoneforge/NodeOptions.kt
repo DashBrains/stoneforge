@@ -48,8 +48,8 @@ data class NodeOptions(
     internal fun claimIdentity(database: NodeDatabase): NodeIdentity {
         val stored = NodeIdentity.read(database, nodeId)
         if (stored != null && !stored.isFounder) return stored
-        if (joinThrough == null) return NodeIdentity(nodeId, members.keys, splitKeys.toList(), founderAddresses = members).claim(database)
+        if (joinThrough == null || stored != null) return NodeIdentity(nodeId, members.keys, splitKeys.toList(), founderAddresses = members).claim(database)
 
-        return stored ?: joinIdentity(nodeId, joinThrough).claim(database)
+        return joinIdentity(nodeId, joinThrough).claim(database)
     }
 }

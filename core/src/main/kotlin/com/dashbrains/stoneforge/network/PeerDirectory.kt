@@ -11,23 +11,22 @@ private const val INTRODUCTION_SECONDS = 60L
  * Knows who belongs to the cluster and where to find them. The ranges of this node decide that. Two others
  * can be missing in its ranges.
  *
- * - A node that joins relies on the [contacts] that it got when it joined, until its own ranges contain it. The
- *   first part of a log can still name members that have been replaced since.
+ * - A node that joins relies on the [contacts] that it got when it joined, until all its ranges have
+ *   added it. The first part of a log can still name members that have been replaced since.
  * - A node that was away while another one was replaced does not know the new node. If the new one leads all
  *   ranges, nobody else could tell. The node therefore asks those it knows about each stranger, see
  *   [noteStranger] and [introduce].
  */
 internal class PeerDirectory(
-    private val nodeId: String,
     private val founders: Set<String>,
     private val settings: Map<String, InetSocketAddress>,
     private val contacts: Map<String, InetSocketAddress?>,
     private val members: () -> Map<String, InetSocketAddress?>,
+    private val knowsAllMembers: () -> Boolean,
     /** Nodes to ask whether this one still belongs to the cluster. This node does not listen to them. */
     private val judges: () -> Map<String, InetSocketAddress?>,
     private val nanoTime: () -> Long,
 ) {
-    private val isFounder = nodeId in founders
     private val strangers = ConcurrentHashMap.newKeySet<String>()
     private val introduced = ConcurrentHashMap<String, Introduction>()
 
@@ -72,7 +71,7 @@ internal class PeerDirectory(
     }
 
     private fun idsForTraffic(current: Map<String, InetSocketAddress?>): Set<String> {
-        val known = if (isFounder || nodeId in current) current.keys else contacts.keys
+        val known = if (knowsAllMembers()) current.keys else current.keys + contacts.keys
 
         return if (introduced.isEmpty()) known else known + introduced.keys
     }

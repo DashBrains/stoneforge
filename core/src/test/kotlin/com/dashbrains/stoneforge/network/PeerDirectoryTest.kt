@@ -9,6 +9,7 @@ import kotlin.test.assertNull
 class PeerDirectoryTest {
 
     private var members = mapOf<String, InetSocketAddress?>("n1" to address(7100), "n2" to address(7200))
+    private var knowsAllMembers = true
     private var judges = emptyMap<String, InetSocketAddress?>()
     private var nanoTime = 0L
 
@@ -32,15 +33,20 @@ class PeerDirectoryTest {
 
     /** The log starts with the founders. If they were replaced since, following it would cut the node off from everyone. */
     @Test
-    fun `a joining node relies on its contacts until its ranges contain it`() {
+    fun `a joining node relies on its contacts until every range contains it`() {
         val contact = address(7400)
-        val directory = directory(nodeId = "new", contacts = mapOf("later" to contact))
+        val directory = directory(contacts = mapOf("later" to contact))
+        members = emptyMap()
+        knowsAllMembers = false
 
         assertEquals(setOf("later"), directory.membersForTraffic())
         assertEquals(contact, directory.reachableAddress("later"))
         assertNull(directory.reachableAddress("n1"))
 
         members = mapOf("next" to address(7300), "new" to address(7500))
+        assertEquals(setOf("later", "next", "new"), directory.membersForTraffic(), "another range may need the contact")
+
+        knowsAllMembers = true
         assertEquals(setOf("next", "new"), directory.membersForTraffic())
         assertNull(directory.reachableAddress("later"))
     }
@@ -103,10 +109,9 @@ class PeerDirectoryTest {
     }
 
     private fun directory(
-        nodeId: String = "n1",
         settings: Map<String, InetSocketAddress> = emptyMap(),
         contacts: Map<String, InetSocketAddress?> = emptyMap(),
-    ) = PeerDirectory(nodeId, founders = setOf("n1", "n2", "n3"), settings, contacts, { members }, { judges }, { nanoTime })
+    ) = PeerDirectory(founders = setOf("n1", "n2", "n3"), settings, contacts, { members }, { knowsAllMembers }, { judges }, { nanoTime })
 
     private fun address(port: Int) = InetSocketAddress.createUnresolved("localhost", port)
 }
