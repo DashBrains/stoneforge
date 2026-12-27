@@ -34,7 +34,7 @@ internal class ServerConnection(address: InetSocketAddress, timer: ScheduledExec
         ReadBatcher(timer) { keys, deadline -> readNow(keys, consistency, deadline) }
     }
 
-    /** Shares requests with other reads, so it can wait for the answer to the request before. */
+    /** Shares requests with other reads when all slots for this consistency are in use. */
     fun readTogether(key: Bytes, consistency: Consistency, deadline: Deadline): ListenableFuture<Bytes?> =
         batchers.getValue(consistency).read(key, deadline)
 

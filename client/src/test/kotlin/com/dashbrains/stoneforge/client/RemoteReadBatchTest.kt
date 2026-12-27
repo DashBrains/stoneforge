@@ -44,7 +44,7 @@ class RemoteReadBatchTest {
         val requests = start("n1")
         store.awaitConnections(servers.keys)
 
-        val active = occupy(requests)
+        val active = fillSlots(requests).first()
         val strong = store.get(key)
         val bestEffort = store.get(key, Consistency.BEST_EFFORT)
         val eventual = store.get(key, Consistency.EVENTUAL)
@@ -71,7 +71,7 @@ class RemoteReadBatchTest {
         val working = start("n2") { request -> request.answers(request.keys.map { valueFor(it) }) }
         store.awaitConnections()
 
-        val active = occupy(failing)
+        val active = fillSlots(failing).first()
         val keys = (0..3).map { Bytes.ofUtf8("failed $it") }
         val reads = keys.map { store.get(it) }
         active.answers(listOf(null))
@@ -101,21 +101,21 @@ class RemoteReadBatchTest {
         }
     }
 
-    /** A server without a leader needs a second for every best-effort read. */
     @Test
-    fun `a best-effort read has time to wait for the one before it`() {
-        val later = CompletableFuture.delayedExecutor(1, TimeUnit.SECONDS)
-        start("n1") { request -> later.execute { request.answers(request.keys.map(::valueFor)) } }
+    fun `best-effort reads that wait for a slot share the next request`() {
+        val requests = start("n1")
+        store.awaitConnections(servers.keys)
+        val active = fillSlots(requests, Consistency.BEST_EFFORT)
+        val keys = List(6) { Bytes.ofUtf8("queued $it") }
+        val reads = keys.map { store.get(it, Consistency.BEST_EFFORT) }
 
-        RemoteStore(addresses.filterKeys { it == "n1" }, timeout = Duration.ofSeconds(3)).use { store ->
-            store.awaitConnections()
-            val reads = List(10) {
-                Thread.sleep(20)
-                store.get(key, Consistency.BEST_EFFORT)
-            }
+        active.first().answers(listOf(null))
+        val next = requests.takeRequest()
+        assertEquals(Consistency.BEST_EFFORT, next.consistency)
+        assertEquals(keys, next.keys)
+        next.answers(next.keys.map(::valueFor))
 
-            for (read in reads) assertEquals(valueFor(key), read.await())
-        }
+        assertEquals(keys.map(::valueFor), reads.map { it.await() })
     }
 
     @Test
@@ -141,7 +141,7 @@ class RemoteReadBatchTest {
         val requests = start("n1")
         store.awaitConnections(servers.keys)
 
-        val active = occupy(requests)
+        val active = fillSlots(requests).first()
         val secondKey = Bytes.ofUtf8("second")
         val first = store.get(key)
         val second = store.get(secondKey)
@@ -164,6 +164,10 @@ class RemoteReadBatchTest {
         Context.ROOT.withCancellation().use { context ->
             val active = context.call { store.get(key) }
             val first = requests.takeRequest()
+            repeat(3) {
+                store.get(key)
+                requests.takeRequest()
+            }
             val secondKey = Bytes.ofUtf8("second")
             val queued = store.get(secondKey)
 
@@ -183,7 +187,7 @@ class RemoteReadBatchTest {
         val requests = start("n1")
         store.awaitConnections(servers.keys)
 
-        val active = store.get(key).also { requests.takeRequest() }
+        val active = List(4) { store.get(key).also { requests.takeRequest() } }
         val queued = listOf(store.get(key), store.getMany(listOf(key, Bytes.EMPTY)))
 
         store.close()
@@ -240,12 +244,12 @@ class RemoteReadBatchTest {
         return requests
     }
 
-    /** The request that later strong reads wait for. */
-    private fun occupy(requests: LinkedBlockingQueue<Request>): Request {
-        store.get(key)
+    private fun fillSlots(requests: LinkedBlockingQueue<Request>, consistency: Consistency = Consistency.STRONG): List<Request> =
+        List(4) {
+            store.get(key, consistency)
 
-        return requests.takeRequest()
-    }
+            requests.takeRequest()
+        }
 
     private fun LinkedBlockingQueue<Request>.takeRequest(): Request =
         assertNotNull(poll(10, TimeUnit.SECONDS), "no request reached the server")

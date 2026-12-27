@@ -16,6 +16,7 @@ import java.util.concurrent.CompletableFuture
 internal class LocalRaft(private val node: RaftNode) {
 
     val leaderId: String? get() = node.term.leaderEndpoint?.nodeId
+    val termNumber: Int get() = node.term.term
 
     /** Works only while this node leads. Fails with [StoreException.Unavailable] only if the change had no effect. */
     fun replicate(change: LogOperation.Change): CompletableFuture<ChangeResult> {
