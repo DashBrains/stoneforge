@@ -3,6 +3,7 @@ package com.dashbrains.stoneforge.raft
 import com.dashbrains.stoneforge.raft.proto.SnapshotRecord
 import com.dashbrains.stoneforge.raft.proto.TermRecord
 import com.dashbrains.stoneforge.storage.FIRST_SPLIT_INDEX
+import com.dashbrains.stoneforge.storage.GroupMembers
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.startsWith
@@ -15,6 +16,7 @@ import io.microraft.model.persistence.RaftEndpointPersistentState
 import io.microraft.model.persistence.RaftTermPersistentState
 import io.microraft.persistence.RaftStore
 import io.microraft.persistence.RestoredRaftState
+import org.rocksdb.ReadOptions
 import org.rocksdb.WriteBatch
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -30,20 +32,29 @@ internal class RocksRaftStore(
     private val database: NodeDatabase,
     private val range: KeyRange,
     private val nodeId: String,
-    private val members: Set<String>,
+    /** The nodes that created the cluster. */
+    private val founders: Set<String>,
 ) : RaftStore {
 
     private val models = DefaultRaftModelFactory()
     private val termKey = termKeyOf(range)
     private val snapshotPrefix = snapshotPrefixOf(range)
 
-    /** All ranges have the same nodes. The node stores its ID and theirs before it opens a range. */
+    private val foundingMembers get() = GroupMembers(founders, voting = founders)
+
+    /** Who kept the range before the first entry of its log. */
+    private val firstMembers = ReadOptions().use { GroupMembers.readFirst(database, range, it) } ?: foundingMembers
+
+    /**
+     * Stores nothing. Whether the node votes follows from the members in the log and the snapshot. MicroRaft
+     * sets its flag after it has stored those, so a crash in between would leave a record that contradicts them.
+     */
     override fun persistAndFlushLocalEndpoint(state: RaftEndpointPersistentState) {
-        if (state.localEndpoint.nodeId != nodeId || !state.isVoting) throw IOException("the identity of a node cannot change")
+        if (state.localEndpoint.nodeId != nodeId) throw IOException("the identity of a node cannot change")
     }
 
     override fun persistAndFlushInitialGroupMembers(members: RaftGroupMembersView) {
-        if (members.members.map { it.nodeId }.toSet() != this.members) throw IOException("the members of a cluster cannot change")
+        if (members.toGroupMembers() != firstMembers) throw IOException("the first members of a range cannot change")
     }
 
     override fun persistAndFlushTerm(state: RaftTermPersistentState) {
@@ -98,11 +109,17 @@ internal class RocksRaftStore(
      * Adds what the Raft group of [newRange] starts with to the [batch] that creates the range. It is a
      * snapshot of the state right after the split, which every node has in common. The data can hold
      * later entries as well. This node has not confirmed those, so nobody relies on it for them.
+     *
+     * The [members] are those of the range that was cut, as of the split. They are `null` if another node sent
+     * the range and split it before nodes could be replaced, when only the founders kept ranges. A node without the data of the
+     * new range must not claim to hold the snapshot either, so it stores only them.
      */
-    fun putFirstState(batch: WriteBatch, newRange: KeyRange) {
-        val nodeIds = members.map(::NodeId)
-        val view = models.createRaftGroupMembersViewBuilder().setLogIndex(0).setMembers(nodeIds).setVotingMembers(nodeIds).build()
-        val snapshot = SnapshotRecord.newBuilder().setTerm(FIRST_SPLIT_TERM).setMembers(view.toRecord()).setMembersIndex(0).build()
+    fun putFirstState(batch: WriteBatch, newRange: KeyRange, members: GroupMembers?, hasData: Boolean) {
+        val firstMembers = members ?: foundingMembers
+        GroupMembers.putFirst(batch, database, newRange, firstMembers)
+        if (!hasData) return
+
+        val snapshot = SnapshotRecord.newBuilder().setTerm(FIRST_SPLIT_TERM).setMembers(firstMembers.toRecord()).setMembersIndex(0).build()
 
         batch.put(database.metadata, termKeyOf(newRange), TermRecord.newBuilder().setTerm(FIRST_SPLIT_TERM).build().toByteArray())
         batch.put(database.metadata, snapshotPrefixOf(newRange) + encode(FIRST_SPLIT_INDEX), snapshot.toByteArray())
@@ -110,23 +127,26 @@ internal class RocksRaftStore(
 
     /** Returns what this node knew about the range before it stopped. Before the first start, that is only the members. */
     fun restore(): RestoredRaftState {
-        val nodeIds = members.map(::NodeId)
         // The term is first stored when the node joins or starts an election.
         val term = metadata(termKey)?.let(TermRecord::parseFrom) ?: TermRecord.getDefaultInstance()
         val snapshot = readSnapshot()
+        val entries = entriesAfter(snapshot)
+        val newestMembers = entries.map { it.operation }.filterIsInstance<LogOperation.MembersChange>().lastOrNull()?.result
+            ?: snapshot?.groupMembersView?.toGroupMembers()
+            ?: firstMembers
 
         return RestoredRaftState(
             models.createRaftEndpointPersistentStateBuilder()
                 .setLocalEndpoint(NodeId(nodeId))
-                .setVoting(true)
+                .setVoting(nodeId in newestMembers.voting)
                 .build(),
-            models.createRaftGroupMembersViewBuilder().setLogIndex(0).setMembers(nodeIds).setVotingMembers(nodeIds).build(),
+            firstMembers.toView(logIndex = 0),
             models.createRaftTermPersistentStateBuilder()
                 .setTerm(term.term)
                 .setVotedFor(if (term.hasVotedFor()) NodeId(term.votedFor) else null)
                 .build(),
             snapshot,
-            entriesAfter(snapshot),
+            entries,
         )
     }
 

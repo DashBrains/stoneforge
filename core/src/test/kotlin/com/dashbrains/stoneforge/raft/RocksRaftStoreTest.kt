@@ -4,9 +4,12 @@ import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Condition
 import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Write
+import com.dashbrains.stoneforge.storage.GroupMembers
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
+import com.dashbrains.stoneforge.storage.ReceivedRange
 import com.dashbrains.stoneforge.storage.copyAfterPowerLoss
+import io.microraft.MembershipChangeMode
 import io.microraft.model.impl.DefaultRaftModelFactory
 import io.microraft.model.log.LogEntry
 import io.microraft.model.log.SnapshotChunk
@@ -14,11 +17,14 @@ import io.microraft.persistence.RestoredRaftState
 import org.junit.jupiter.api.io.TempDir
 import org.rocksdb.WriteBatch
 import java.io.IOException
+import java.net.InetSocketAddress
 import java.nio.file.Path
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class RocksRaftStoreTest {
 
@@ -27,6 +33,9 @@ class RocksRaftStoreTest {
 
     private val models = DefaultRaftModelFactory()
     private val nodes = listOf("n1", "n2", "n3").map(::NodeId)
+
+    /** The members after a node was replaced. */
+    private val later = GroupMembers(mapOf("n1" to null, "n2" to null, "n4" to InetSocketAddress.createUnresolved("n4.example", 7_000)), voting = setOf("n1", "n2"))
     private val key = Bytes.ofUtf8("key")
     private val value = Bytes.ofUtf8("value")
     private val database by lazy { NodeDatabase.open(directory.resolve("original")) }
@@ -176,13 +185,16 @@ class RocksRaftStoreTest {
 
     @Test
     fun `restores where received data waits`() {
-        val received = listOf(SnapshotContent.ReceivedData(9, "data.sst"), SnapshotContent.ReceivedData(12, fileName = null))
+        val following = listOf(ReceivedRange(-5, key, 1, "upper.sst", later), ReceivedRange(-6, value, 0, fileName = null, firstMembers = null))
+        val received = listOf(SnapshotContent.ReceivedData(9, "data.sst"), SnapshotContent.ReceivedData(12, fileName = null, following))
         received.forEachIndexed { position, content ->
             store.persistSnapshotChunk(snapshotChunk(index = 8L + position, term = 1, content))
             store.flush()
 
             val chunks = checkNotNull(store.restore().snapshotEntry).operation as List<*>
-            assertEquals(content, (chunks.single() as SnapshotChunk).operation)
+            val restored = (chunks.single() as SnapshotChunk).operation as SnapshotContent.ReceivedData
+            assertEquals(content, restored)
+            assertEquals(content.following.map { it.firstMembers?.addresses }, restored.following.map { it.firstMembers?.addresses })
         }
     }
 
@@ -190,10 +202,7 @@ class RocksRaftStoreTest {
     @Test
     fun `a new range starts with a snapshot of the split and continues after it`() {
         val upper = KeyRange(id = -5, key, end = null)
-        WriteBatch().use { batch ->
-            store.putFirstState(batch, upper)
-            database.write(batch)
-        }
+        putFirstState(upper, later, hasData = true)
         val newStore = store(database, upper.id)
         newStore.persistLogEntries(listOf(entry(2, term = 1, LogOperation.NewTerm)))
         newStore.flush()
@@ -203,8 +212,62 @@ class RocksRaftStoreTest {
         assertEquals(null, restored.termPersistentState.votedFor)
         val snapshot = checkNotNull(restored.snapshotEntry)
         assertEquals(1L to 1, snapshot.index to snapshot.term)
-        assertEquals(nodes.toSet(), snapshot.groupMembersView.votingMembers.toSet())
         assertEquals(listOf(2L), restored.logEntries.map { it.index })
+        for (view in listOf(snapshot.groupMembersView, restored.initialGroupMembers)) {
+            assertEquals(later.voting, view.votingMembers.map { it.nodeId }.toSet())
+            assertEquals(later.addresses, view.toGroupMembers().addresses)
+        }
+    }
+
+    /** It must not claim that it holds the state after the split, because the leader would then send only later entries. */
+    @Test
+    fun `a new range without data starts with an empty log and its members`() {
+        val upper = KeyRange(id = -5, key, end = null)
+        putFirstState(upper, later, hasData = false)
+
+        val restored = afterPowerLoss { store(it, upper.id).restore() }
+
+        assertEquals(null, restored.snapshotEntry)
+        assertEquals(0, restored.termPersistentState.term)
+        assertEquals(later.addresses, restored.initialGroupMembers.toGroupMembers().addresses)
+    }
+
+    @Test
+    fun `a new range without first members belongs to the nodes that created the cluster`() {
+        val upper = KeyRange(id = -5, key, end = null)
+        putFirstState(upper, members = null, hasData = true)
+
+        val restored = afterPowerLoss { store(it, upper.id).restore() }
+
+        assertEquals(nodes.toSet(), restored.initialGroupMembers.votingMembers.toSet())
+        assertEquals(nodes.toSet(), checkNotNull(restored.snapshotEntry).groupMembersView.votingMembers.toSet())
+    }
+
+    /** MicroRaft would let a learner start elections if this were wrong, and would keep a voter from them. */
+    @Test
+    fun `whether the node votes follows from the newest members it has stored`() {
+        val withLearner = GroupMembers(all = setOf("n1", "n2", "n3"), voting = setOf("n2", "n3"))
+        val joined = GroupMembers(all = setOf("n1", "n2", "n3"), voting = setOf("n1", "n2", "n3"))
+        val promotion = LogOperation.MembersChange(joined, "n1", MembershipChangeMode.ADD_OR_PROMOTE_TO_FOLLOWER)
+        assertTrue(store.restore().localEndpointPersistentState.isVoting)
+
+        store.persistSnapshotChunk(snapshotChunk(index = 5, term = 1, members = withLearner.toView(logIndex = 3)))
+        store.flush()
+        assertFalse(restoreAfterPowerLoss().localEndpointPersistentState.isVoting)
+
+        store.persistLogEntries(listOf(entry(6, term = 1, promotion), entry(7, term = 1, LogOperation.NewTerm)))
+        store.flush()
+        assertTrue(store.restore().localEndpointPersistentState.isVoting)
+
+        store.truncateLogEntriesFrom(6)
+        store.flush()
+        assertFalse(store.restore().localEndpointPersistentState.isVoting)
+    }
+
+    private fun putFirstState(range: KeyRange, members: GroupMembers?, hasData: Boolean) = WriteBatch().use { batch ->
+        store.putFirstState(batch, range, members, hasData)
+        database.write(batch)
+        store.flush()
     }
 
     private fun takeSnapshot(index: Long, term: Int, truncateUntil: Long = index) {

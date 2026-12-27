@@ -2,7 +2,9 @@ package com.dashbrains.stoneforge.raft
 
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.storage.AppliedState
+import com.dashbrains.stoneforge.storage.GroupMembers
 import com.dashbrains.stoneforge.storage.KeyRange
+import io.microraft.impl.statemachine.InternalCommitAware
 import io.microraft.statemachine.StateMachine
 import org.rocksdb.WriteBatch
 import org.slf4j.LoggerFactory
@@ -12,6 +14,11 @@ import java.nio.file.Path
 import java.util.function.Consumer
 
 private val logger = LoggerFactory.getLogger(ReplicatedStateMachine::class.java)
+
+/** Adds to a batch what the Raft group of a new range starts with. See [RocksRaftStore.putFirstState]. */
+internal fun interface FirstRaftState {
+    fun add(batch: WriteBatch, newRange: KeyRange, members: GroupMembers?, hasData: Boolean)
+}
 
 /**
  * Applies committed log entries to [state]. Reads of user data do not pass through here.
@@ -23,10 +30,11 @@ private val logger = LoggerFactory.getLogger(ReplicatedStateMachine::class.java)
 internal class ReplicatedStateMachine(
     private val state: AppliedState,
     private val receivedDirectory: Path,
-    /** Adds what the Raft group of a new range starts with. */
-    private val addRaftState: (WriteBatch, KeyRange) -> Unit,
+    private val addRaftState: FirstRaftState,
     private val onApplyFailure: (Throwable) -> Unit,
-) : StateMachine {
+    /** The members of the range as of the entry that is being applied. */
+    private val currentMembers: () -> GroupMembers,
+) : StateMachine, InternalCommitAware {
 
     private var failure: Throwable? = null
 
@@ -38,6 +46,15 @@ internal class ReplicatedStateMachine(
             AppliedIndexQuery -> null
             else -> error("unknown operation ${operation.javaClass.name}")
         }
+    }
+
+    /**
+     * MicroRaft applies a change of the members by itself. The index still has to move, because a snapshot
+     * at this entry would otherwise claim more than the data holds.
+     */
+    override fun onInternalCommit(commitIndex: Long) {
+        requireNoFailure()
+        if (commitIndex > state.appliedIndex) stopOnFailure { state.applyEmpty(commitIndex) }
     }
 
     override fun getNewTermOperation(): Any = LogOperation.NewTerm
@@ -62,7 +79,11 @@ internal class ReplicatedStateMachine(
                 "the data ends at entry ${state.appliedIndex}, before the snapshot at $commitIndex"
             }
 
-            state.replaceWith(received.fileName?.let(receivedDirectory::resolve), received.appliedIndex, received.following, addRaftState)
+            val following = received.following.associateBy { it.id }
+            state.replaceWith(received.fileName?.let(receivedDirectory::resolve), received.appliedIndex, received.following) { batch, range ->
+                val source = following.getValue(range.id)
+                addRaftState.add(batch, range, source.firstMembers, source.hasData)
+            }
             received.fileNames.map(receivedDirectory::resolve)
         }
 
@@ -84,7 +105,7 @@ internal class ReplicatedStateMachine(
         return stopOnFailure {
             when (operation) {
                 is LogOperation.Change -> applyChange(index, operation)
-                LogOperation.NewTerm -> state.applyEmpty(index)
+                is LogOperation.MembersChange, LogOperation.NewTerm -> state.applyEmpty(index)
             }
         }
     }
@@ -99,10 +120,17 @@ internal class ReplicatedStateMachine(
         return when (change) {
             is LogOperation.ApplyWrite -> ChangeResult.Done(state.apply(index, change.write))
             is LogOperation.Split -> {
-                if (change.key == state.range.start) state.applyEmpty(index) else state.split(index, change.key, change.newRangeId, addRaftState)
+                if (change.key == state.range.start) state.applyEmpty(index) else split(index, change)
                 ChangeResult.Done(WriteResult.Applied)
             }
         }
+    }
+
+    /** The new range has the members that the old one has at this entry, which is the same on every node. */
+    private fun split(index: Long, split: LogOperation.Split) {
+        val members = currentMembers()
+
+        state.split(index, split.key, split.newRangeId) { batch, range -> addRaftState.add(batch, range, members, hasData = true) }
     }
 
     private fun <T> stopOnFailure(change: () -> T): T = try {

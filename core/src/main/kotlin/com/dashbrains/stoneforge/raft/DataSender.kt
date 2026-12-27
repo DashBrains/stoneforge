@@ -40,7 +40,7 @@ internal class DataSender(
     private fun start(requester: String, request: ReplicaMessage.DataRequest): Transfer? {
         transfers.remove(requester)?.view?.close()
 
-        val transfer = Transfer(request.transferId, state.openView(request.end) ?: return null, viewId = random.nextLong())
+        val transfer = Transfer(request.transferId, state.openView(request.end, request.onlyFirstRange) ?: return null, viewId = random.nextLong())
         transfers[requester] = transfer
         closeWhenIdle(requester, transfer)
 

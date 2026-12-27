@@ -10,7 +10,7 @@ import java.nio.ByteBuffer
 
 private val PREFIX = "range/".encodeToByteArray()
 
-/** A range on this node. While its data [isHalfReplaced], nobody may use that data. */
+/** A range on this node. While it [isHalfReplaced], nobody may use its data. A node that joined later has none at first. */
 internal data class LocalRange(val range: KeyRange, val isHalfReplaced: Boolean)
 
 /**

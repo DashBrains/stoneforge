@@ -140,7 +140,6 @@ class StoneforgeNode private constructor(
 
                 val balancer = LeaderBalancer(
                     nodeId = identity.nodeId,
-                    members = identity.members,
                     replicas = replicas::activeReplicas,
                     executor = executors.forUpkeep(),
                     clock = clock,

@@ -3,6 +3,10 @@ package com.dashbrains.stoneforge.raft
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
+import com.dashbrains.stoneforge.storage.GroupMembers
+import io.microraft.MembershipChangeMode
+import io.microraft.RaftEndpoint
+import io.microraft.model.groupop.UpdateRaftGroupMembersOp
 
 /** An operation stored in the replicated log. */
 internal sealed interface LogOperation {
@@ -19,6 +23,17 @@ internal sealed interface LogOperation {
     /** Cuts the range at [key], unless it starts there. The new range [newRangeId] takes over the keys from there on. */
     data class Split(val key: Bytes, val newRangeId: Long) : Change {
         override val keys: List<Bytes> get() = listOf(key)
+    }
+
+    /** Changes the part of [nodeId] and leaves [result] as the members of the range. MicroRaft makes it and applies it by itself. */
+    data class MembersChange(val result: GroupMembers, val nodeId: String, val kind: MembershipChangeMode) : LogOperation, UpdateRaftGroupMembersOp {
+        override fun getMembers(): Collection<RaftEndpoint> = result.endpoints
+
+        override fun getVotingMembers(): Collection<RaftEndpoint> = result.votingEndpoints
+
+        override fun getEndpoint(): RaftEndpoint = NodeId(nodeId)
+
+        override fun getMode(): MembershipChangeMode = kind
     }
 
     /** Committed by each new leader so that it knows how far the log is committed. */

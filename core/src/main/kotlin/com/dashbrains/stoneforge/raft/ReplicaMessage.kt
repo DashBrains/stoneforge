@@ -11,8 +11,9 @@ internal sealed interface ReplicaMessage {
     /**
      * Asks for the part of the receiver's data that starts at [start]. An empty key starts a new
      * transfer. The answers cover the keys up to [end], also if the receiver has cut its range before.
+     * With [onlyFirstRange], the ranges that the receiver has cut off come without their data.
      */
-    data class DataRequest(val transferId: Long, val start: Bytes, val end: Bytes?) : ReplicaMessage
+    data class DataRequest(val transferId: Long, val start: Bytes, val end: Bytes?, val onlyFirstRange: Boolean = false) : ReplicaMessage
 
     /**
      * All parts with the same [viewId] show the data as it was at one moment. A sender that restarted

@@ -6,12 +6,15 @@ import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.simulation.EventLoop
 import com.dashbrains.stoneforge.storage.AppliedState
+import com.dashbrains.stoneforge.storage.GroupMembers
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.NodeIdentity
 import com.dashbrains.stoneforge.storage.StatePart
 import io.microraft.model.message.InstallSnapshotRequest
 import org.junit.jupiter.api.io.TempDir
+import org.rocksdb.WriteBatch
+import java.net.InetSocketAddress
 import java.nio.file.Path
 import java.util.Random
 import kotlin.io.path.createDirectories
@@ -32,6 +35,8 @@ class DataTransferTest {
 
     private val loop = EventLoop()
     private var term = 1
+    private var isNew = false
+    private val members = GroupMembers(mapOf("n1" to null, "n4" to InetSocketAddress.createUnresolved("n4.example", 7_000)), voting = setOf("n1"))
     private val sent = mutableListOf<ReplicaMessage>()
     private val targets = mutableListOf<String>()
     private val passedOn = mutableListOf<InstallSnapshotRequest>()
@@ -41,7 +46,7 @@ class DataTransferTest {
         AppliedState(database, KeyRange.ALL)
     }
     private val sender by lazy { DataSender(state, maxPartBytes = 1, Random(2), ::send, ::runAfterSeconds) }
-    private val receiver by lazy { DataReceiver(state, database.receivedDirectory, Random(1), { term }, ::send, ::runAfterSeconds, passedOn::add) }
+    private val receiver by lazy { receiver(state, database) }
 
     @AfterTest
     fun close() = database.close()
@@ -162,7 +167,7 @@ class DataTransferTest {
     @Test
     fun `the receiver refuses data with a key of another range`() {
         val ownRange = AppliedState(database, KeyRange(id = 1, Bytes.EMPTY, end = bytes("b")))
-        val receiver = DataReceiver(ownRange, database.receivedDirectory, Random(1), { term }, ::send, ::runAfterSeconds, passedOn::add)
+        val receiver = receiver(ownRange, database)
         receiver.onOffer(offer(snapshotIndex = 5))
 
         receiver.onData("n1", data(lastRequest().transferId, 7, start = "", "b", next = null))
@@ -174,33 +179,78 @@ class DataTransferTest {
     /** Both sides start with one range, and the sender has cut it twice. */
     @Test
     fun `a transfer goes on with the ranges that the sender has cut off`() = NodeDatabase.open(directory.resolve("behind")).use { behind ->
-        val receiver = DataReceiver(AppliedState(behind, KeyRange.ALL), behind.receivedDirectory, Random(1), { term }, ::send, ::runAfterSeconds, passedOn::add)
+        val receiver = receiver(AppliedState(behind, KeyRange.ALL), behind)
         put(1, "a", "b", "z")
-        state.split(2, bytes("m"), newRangeId = 7) { _, _ -> }
-        state.split(3, bytes("b"), newRangeId = 8) { _, _ -> }
+        state.split(2, bytes("m"), newRangeId = 7, ::addFirstMembers)
+        state.split(3, bytes("b"), newRangeId = 8, ::addFirstMembers)
         receiver.onOffer(offer(snapshotIndex = 3))
-        val request = lastRequest()
 
-        var next: Bytes? = Bytes.EMPTY
-        while (next != null) {
-            check(sent.size < 20) { "the transfer does not end" }
-            sender.onRequest("n2", request.copy(start = next))
-            val data = assertIs<ReplicaMessage.Data>(sent.last())
-            receiver.onData("n1", data)
-            next = data.part.nextKey
-        }
-
-        val received = assertIs<SnapshotContent.ReceivedData>(passedOn.single().snapshotChunk?.operation)
+        val received = transferTo(receiver)
         assertEquals(3, received.appliedIndex)
         assertEquals(listOf(8L to bytes("b"), 7L to bytes("m")), received.following.map { it.id to it.start })
         assertEquals(listOf(1L, 1L), received.following.map { it.appliedIndex })
+        assertEquals(listOf(members, members).map { it.addresses }, received.following.map { it.firstMembers?.addresses })
         assertEquals(received.fileNames.toSet(), behind.receivedDirectory.listDirectoryEntries().map { it.name }.toSet())
+    }
+
+    /** An earlier version did not store who first kept a range, because that never changed. */
+    @Test
+    fun `a transfer brings a range that was split before nodes could be replaced`() = NodeDatabase.open(directory.resolve("behind")).use { behind ->
+        val receiver = receiver(AppliedState(behind, KeyRange.ALL), behind)
+        put(1, "a", "z")
+        state.split(2, bytes("m"), newRangeId = 7) { _, _ -> }
+        receiver.onOffer(offer(snapshotIndex = 2))
+
+        val upper = transferTo(receiver).following.single()
+
+        assertEquals(7L to null, upper.id to upper.firstMembers)
+    }
+
+    /** Its leader may not hold the data of the ranges that were cut off, so the node fetches each of them by itself. */
+    @Test
+    fun `a new node takes over the ranges that the sender has cut off without their data`() = NodeDatabase.open(directory.resolve("new")).use { new ->
+        isNew = true
+        val receiver = receiver(AppliedState(new, KeyRange.ALL), new)
+        put(1, "a", "m", "z")
+        state.split(2, bytes("m"), newRangeId = 7, ::addFirstMembers)
+        receiver.onOffer(offer(snapshotIndex = 2))
+
+        val received = transferTo(receiver)
+
+        val upper = received.following.single()
+        assertEquals(7L to bytes("m"), upper.id to upper.start)
+        assertEquals(false, upper.hasData)
+        assertEquals(null, upper.fileName)
+        assertEquals(members.addresses, upper.firstMembers?.addresses)
+        assertEquals(listOf(received.fileName), new.receivedDirectory.listDirectoryEntries().map { it.name })
+    }
+
+    /** A leader that joined later can lack a range that was cut off, while the others need this node to elect a leader for that. */
+    @Test
+    fun `the receiver asks another voter after the leader refused or went silent`() {
+        receiver.onOffer(offer(snapshotIndex = 5))
+        receiver.onExpired("n1", ReplicaMessage.DataExpired(lastRequest().transferId))
+
+        receiver.onOffer(offer(snapshotIndex = 5))
+        assertEquals("n3", targets.last())
+        loop.runFor(20_000)
+
+        // Nobody else is left, so it starts with the leader again.
+        receiver.onOffer(offer(snapshotIndex = 5))
+        assertEquals("n1", targets.last())
+        receiver.onExpired("n1", ReplicaMessage.DataExpired(lastRequest().transferId))
+        receiver.onOffer(offer(snapshotIndex = 5))
+        receiver.onData("n3", data(lastRequest().transferId, 7, start = "", "a", next = null))
+        assertEquals(7, assertIs<SnapshotContent.ReceivedData>(passedOn.single().snapshotChunk?.operation).appliedIndex)
+
+        receiver.onOffer(offer(snapshotIndex = 10))
+        assertEquals("n1", targets.last(), "it forgot what the leader could not do after the data had arrived")
     }
 
     /** The network delivers the first request again after the sender has lost the transfer and applied a split. */
     @Test
     fun `the receiver never mixes data from before and after a split`() = NodeDatabase.open(directory.resolve("behind")).use { behind ->
-        val receiver = DataReceiver(AppliedState(behind, KeyRange.ALL), behind.receivedDirectory, Random(1), { term }, ::send, ::runAfterSeconds, passedOn::add)
+        val receiver = receiver(AppliedState(behind, KeyRange.ALL), behind)
         put(1, "a", "z")
         receiver.onOffer(offer(snapshotIndex = 1))
         val firstRequest = lastRequest()
@@ -210,7 +260,7 @@ class DataTransferTest {
         assertEquals(bytes("z"), secondRequest.start)
 
         sender.close()
-        state.split(2, bytes("m"), newRangeId = 7) { _, _ -> }
+        state.split(2, bytes("m"), newRangeId = 7, ::addFirstMembers)
         sender.onRequest("n2", firstRequest)
         sender.onRequest("n2", secondRequest)
         receiver.onData("n1", assertIs<ReplicaMessage.Data>(sent.last()))
@@ -330,10 +380,27 @@ class DataTransferTest {
         assertEquals(SnapshotContent.AppliedData, passedOn.single().snapshotChunk?.operation)
     }
 
+    private fun receiver(state: AppliedState, database: NodeDatabase) =
+        DataReceiver("n2", state, database.receivedDirectory, Random(1), { term }, ::send, ::runAfterSeconds, passedOn::add, isNew = { isNew })
+
     private fun send(target: String, message: ReplicaMessage) {
         targets += target
         sent += message
     }
+
+    /** Lets the sender answer the last request, and the receiver ask for the next part until it has them all. */
+    private fun transferTo(receiver: DataReceiver): SnapshotContent.ReceivedData {
+        while (passedOn.isEmpty()) {
+            check(sent.size < 20) { "the transfer does not end" }
+            sender.onRequest("n2", lastRequest())
+            receiver.onData("n1", assertIs<ReplicaMessage.Data>(sent.last()))
+        }
+
+        return assertIs<SnapshotContent.ReceivedData>(passedOn.single().snapshotChunk?.operation)
+    }
+
+    /** What the state machine stores for a new range. */
+    private fun addFirstMembers(batch: WriteBatch, range: KeyRange) = GroupMembers.putFirst(batch, database, range, members)
 
     private fun lastRequest() = sent.last() as ReplicaMessage.DataRequest
 

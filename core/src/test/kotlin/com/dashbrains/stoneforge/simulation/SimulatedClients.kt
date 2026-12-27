@@ -112,12 +112,19 @@ internal class SimulatedClients(
     /** A read that accepts outdated data never waits for the cluster, and still shows data that some node held. */
     private fun attemptWeak(node: SimulatedCluster.Node, requests: List<Request>, consistency: Consistency) {
         var answers: List<Any?>? = null
-        node.execute(requests, consistency) { values, _ -> answers = values }
+        val mustAnswer = cluster.hasData(node)
+        node.execute(requests, consistency) { values, _ ->
+            answers = values
+            // Before its data arrives, a new node would find that no key exists.
+            val answered = requests.take(values.orEmpty().size)
+            if (!answered.all { cluster.hasData(node, it.firstKey) }) fail("${node.id} answered a $consistency read without the data")
+        }
 
         loop.after(if (consistency == Consistency.EVENTUAL) 0 else BEST_EFFORT_TIMEOUT_MILLIS) {
-            if (node.isServing) {
-                val received = checkNotNull(answers) { "$consistency read on ${node.id} got no answer" }
-                check(received.size == requests.size) { "$consistency read on ${node.id} got ${received.size} answers to $requests" }
+            val received = answers
+            if (node.isServing && (mustAnswer || received != null)) {
+                checkNotNull(received) { "$consistency read on ${node.id} got no answer" }
+                check(received.size == requests.size || !mustAnswer) { "$consistency read on ${node.id} got ${received.size} answers to $requests" }
                 for ((request, answer) in requests.zip(received)) {
                     check(cluster.agreement.explains(request, answer)) { "$consistency read on ${node.id}: no node held $answer" }
                 }
@@ -159,6 +166,8 @@ internal class SimulatedClients(
     }
 
     private val SimulatedCluster.Node.isServing: Boolean get() = alive && isRunning
+
+    private val Request.firstKey: Bytes get() = if (this is Request.ReadPage) scan.start else (this as Request.Get).key
 
     private val Request.isRead: Boolean get() = this is Request.Get || this is Request.ReadPage
 

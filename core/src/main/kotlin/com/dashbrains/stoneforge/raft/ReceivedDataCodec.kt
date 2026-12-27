@@ -2,6 +2,7 @@ package com.dashbrains.stoneforge.raft
 
 import com.dashbrains.stoneforge.raft.proto.ReceivedDataRecord
 import com.dashbrains.stoneforge.raft.proto.ReceivedRangeRecord
+import com.dashbrains.stoneforge.storage.GroupMembers
 import com.dashbrains.stoneforge.storage.ReceivedRange
 
 /** Converts the note about received data that a node still has to install. */
@@ -17,6 +18,7 @@ internal object ReceivedDataCodec {
                 .setStart(range.start.toByteString())
                 .setAppliedIndex(range.appliedIndex)
             range.fileName?.let(following::setFile)
+            range.firstMembers?.let { following.setFirstMembers(it.toRecord()) }
             record.addFollowing(following)
         }
 
@@ -26,6 +28,14 @@ internal object ReceivedDataCodec {
     fun decode(record: ReceivedDataRecord) = SnapshotContent.ReceivedData(
         appliedIndex = record.appliedIndex,
         fileName = if (record.hasFile()) record.file else null,
-        following = record.followingList.map { ReceivedRange(it.id, it.start.toBytes(), it.appliedIndex, if (it.hasFile()) it.file else null) },
+        following = record.followingList.map {
+            ReceivedRange(
+                it.id,
+                it.start.toBytes(),
+                it.appliedIndex,
+                fileName = if (it.hasFile()) it.file else null,
+                firstMembers = if (it.hasFirstMembers()) GroupMembers.of(it.firstMembers) else null,
+            )
+        },
     )
 }

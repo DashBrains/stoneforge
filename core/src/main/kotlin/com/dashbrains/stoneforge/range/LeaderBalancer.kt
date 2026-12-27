@@ -20,14 +20,15 @@ private const val FAILED_TARGET_DELAY_MILLIS = 5_000L
 private val logger = LoggerFactory.getLogger(LeaderBalancer::class.java)
 
 /**
- * Spreads the leaders of the ranges over the [members]. Every node has a replica of every range, so it
+ * Spreads the leaders of the ranges over the nodes. Every node has a replica of every range, so it
  * knows all leaders and decides alone which of its own ranges to hand over, one at a time.
+ *
+ * Only a voter can lead a range. While a node is being replaced, the ranges have different voters.
  *
  * Everything except [close] runs on [executor].
  */
 internal class LeaderBalancer(
     private val nodeId: String,
-    private val members: Set<String>,
     private val replicas: () -> List<Replica>,
     private val executor: RaftNodeExecutor,
     private val clock: Clock,
@@ -80,11 +81,13 @@ internal class LeaderBalancer(
     private fun balance() {
         val byLeader = replicas().groupBy { it.leaderId }
         val ownRanges = byLeader[nodeId] ?: return
-        val otherCounts = (members - nodeId).shuffled(random).associateWith { byLeader[it]?.size ?: 0 }
+        val ownRangesByVoter = ownRanges.flatMap { range -> (range.committedMembers.voting - nodeId).map { it to range } }.groupBy({ it.first }, { it.second })
+        val otherCounts = ownRangesByVoter.keys.shuffled(random).associateWith { byLeader[it]?.size ?: 0 }
         val target = leadershipTargets(ownRanges.size, otherCounts, unknownCount = byLeader[null]?.size ?: 0)
             .firstOrNull { clock.millis() >= (retryAfter[it] ?: Long.MIN_VALUE) } ?: return
 
-        val replica = ownRanges[random.nextInt(ownRanges.size)]
+        val candidates = ownRangesByVoter.getValue(target)
+        val replica = candidates[random.nextInt(candidates.size)]
         transfer = Transfer(target, replica.range.label, replica.transferLeadershipTo(target))
     }
 

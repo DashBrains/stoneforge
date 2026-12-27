@@ -20,6 +20,7 @@ import com.dashbrains.stoneforge.raft.LogRecordCodec
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.raft.toByteString
 import com.dashbrains.stoneforge.raft.toBytes
+import com.dashbrains.stoneforge.storage.GroupMembers
 import com.dashbrains.stoneforge.storage.StatePart
 
 /** Converts what replicas send each other to and from the messages on the network. */
@@ -52,7 +53,7 @@ internal object PeerMessageCodec {
     fun decode(message: PeerMessage): ReplicaMessage = when (message.contentCase) {
         PeerMessage.ContentCase.RAFT -> ReplicaMessage.Raft(RaftMessageCodec.decode(message.from, message.rangeId, message.raft))
         PeerMessage.ContentCase.DATA_REQUEST -> message.dataRequest.run {
-            ReplicaMessage.DataRequest(transferId, start.toBytes(), if (hasEnd()) end.toBytes() else null)
+            ReplicaMessage.DataRequest(transferId, start.toBytes(), if (hasEnd()) end.toBytes() else null, onlyFirstRange)
         }
         PeerMessage.ContentCase.DATA -> decode(message.data)
         PeerMessage.ContentCase.DATA_EXPIRED -> ReplicaMessage.DataExpired(message.dataExpired.transferId)
@@ -70,6 +71,7 @@ internal object PeerMessageCodec {
 
     private fun encode(request: ReplicaMessage.DataRequest): DataRequestMessage {
         val encoded = DataRequestMessage.newBuilder().setTransferId(request.transferId).setStart(request.start.toByteString())
+            .setOnlyFirstRange(request.onlyFirstRange)
         request.end?.let { encoded.setEnd(it.toByteString()) }
 
         return encoded.build()
@@ -111,6 +113,7 @@ internal object PeerMessageCodec {
             encoded.addEntries(DataEntry.newBuilder().setKey(key.toByteString()).setValue(value.toByteString()))
         }
         data.part.nextKey?.let { encoded.setNextKey(it.toByteString()) }
+        data.part.firstMembers?.let { encoded.setFirstMembers(it.toRecord()) }
 
         return encoded.build()
     }
@@ -119,6 +122,9 @@ internal object PeerMessageCodec {
         val entries = data.entriesList.map { Entry(it.key.toBytes(), it.value.toBytes()) }
         val nextKey = if (data.hasNextKey()) data.nextKey.toBytes() else null
 
-        return ReplicaMessage.Data(data.transferId, data.viewId, data.start.toBytes(), StatePart(data.rangeId, data.appliedIndex, entries, nextKey))
+        val firstMembers = if (data.hasFirstMembers()) GroupMembers.of(data.firstMembers) else null
+        val part = StatePart(data.rangeId, data.appliedIndex, entries, nextKey, firstMembers)
+
+        return ReplicaMessage.Data(data.transferId, data.viewId, data.start.toBytes(), part)
     }
 }

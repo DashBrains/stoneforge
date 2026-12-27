@@ -7,6 +7,7 @@ import com.dashbrains.stoneforge.history.Request
 import com.dashbrains.stoneforge.history.StoreModel
 import com.dashbrains.stoneforge.storage.AppliedState
 import com.dashbrains.stoneforge.storage.KeyRange
+import com.dashbrains.stoneforge.storage.RangeList
 
 /**
  * Checks that all nodes have the same limits and the same data of a range after the same entry of its
@@ -22,7 +23,8 @@ internal class ReplicaAgreement {
         for (range in node.replicas.ranges) {
             val replica = node.replicas[range.id]
             val index = replica.appliedIndex
-            if (index == node.lastCheckedIndexes[range.id] || !replica.isRunning) continue
+            // A node that joined can know a range before it has its data.
+            if (index == node.lastCheckedIndexes[range.id] || !replica.isRunning || RangeList.isHalfReplaced(node.database, range)) continue
             node.lastCheckedIndexes[range.id] = index
 
             val state = State(range, AppliedState(node.database, range).scan(Scan(range.start, end = null, limit = 1_000)).entries)

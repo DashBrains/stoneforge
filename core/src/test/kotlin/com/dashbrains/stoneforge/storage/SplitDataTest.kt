@@ -35,6 +35,7 @@ class SplitDataTest {
         AppliedState(database, KeyRange.ALL, added::addAll).apply { put(1, "a", "g", "m", "z") }
     }
     private val upper = KeyRange(77, bytes("m"), end = null)
+    private val members = GroupMembers(all = setOf("n1"), voting = setOf("n1"))
 
     @AfterTest
     fun close() = database.close()
@@ -120,6 +121,17 @@ class SplitDataTest {
         checkNotNull(state.openView(bytes("m"))).close()
     }
 
+    /** Another node that missed the split would otherwise replace its own keys with nothing. */
+    @Test
+    fun `a node does not pass on a range whose data it has not received yet`() {
+        state.replaceWith(file = null, index = 20, listOf(ReceivedRange(upper.id, upper.start, NO_DATA_INDEX, fileName = null, members)))
+
+        assertEquals(listOf(upper), added)
+        assertEquals(null, state.openView(end = null))
+        checkNotNull(state.openView(upper.start)).close()
+        assertFailsWith<IllegalStateException>("a missing key is not an absent one") { AppliedState(database, upper).get(bytes("m")) }
+    }
+
     @Test
     fun `data from after two splits replaces everything and brings the new ranges`() {
         val received = receive()
@@ -181,7 +193,7 @@ class SplitDataTest {
                 }
             }
         }
-        val following = listOf(1, 2).map { ReceivedRange(ranges[it].id, ranges[it].start, appliedIndex = 10L * it, files[it].name) }
+        val following = listOf(1, 2).map { ReceivedRange(ranges[it].id, ranges[it].start, appliedIndex = 10L * it, files[it].name, members) }
 
         return Received(files[0], following, ranges, listOf(20L, 10L, 20L).zip(keys))
     }

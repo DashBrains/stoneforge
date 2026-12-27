@@ -13,6 +13,7 @@ import com.dashbrains.stoneforge.raft.membersView
 import com.dashbrains.stoneforge.raft.snapshotChunk
 import com.dashbrains.stoneforge.storage.AppliedState
 import com.dashbrains.stoneforge.storage.FIRST_SPLIT_INDEX
+import com.dashbrains.stoneforge.storage.GroupMembers
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.NodeIdentity
@@ -81,7 +82,8 @@ class InterruptedInstallationTest {
                 }
             }
         }
-        val following = listOf(ReceivedRange(77, bytes("m"), FIRST_SPLIT_INDEX, names[1]), ReceivedRange(9, bytes("t"), FIRST_SPLIT_INDEX, names[2]))
+        val members = GroupMembers(all = setOf("n1"), voting = setOf("n1"))
+        val following = listOf(ReceivedRange(77, bytes("m"), FIRST_SPLIT_INDEX, names[1], members), ReceivedRange(9, bytes("t"), FIRST_SPLIT_INDEX, names[2], members))
 
         return SnapshotContent.ReceivedData(SNAPSHOT_INDEX, names[0], following)
     }

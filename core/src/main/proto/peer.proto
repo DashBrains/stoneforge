@@ -121,12 +121,15 @@ message DataRequestMessage {
   // Where the range ends on the node that asks. Absent for the last range. The range can end earlier
   // on the sender, which then adds the ranges that follow, so that the whole answer covers these keys.
   optional bytes end = 3;
+  // Set by a node that never held anything of the range. It gets the ranges after the first one
+  // without their data, and fetches each of them later from its leader.
+  bool only_first_range = 4;
 }
 
 // A part of the data. It never holds entries of two ranges.
 message DataMessage {
   fixed64 transfer_id = 1;
-  // The last log entry of the range below that the data holds.
+  // The last log entry of the range below that the data holds. 0 if the range comes without its data.
   uint64 applied_index = 2;
   bytes start = 3;
   repeated DataEntry entries = 4;
@@ -137,6 +140,8 @@ message DataMessage {
   fixed64 range_id = 6;
   // Names the database snapshot that the part comes from. All parts of a transfer need the same one.
   fixed64 view_id = 7;
+  // Who kept the range when a split created it. Absent for the nodes that created the cluster.
+  optional com.dashbrains.stoneforge.raft.MembersRecord first_members = 8;
 }
 
 message DataEntry {

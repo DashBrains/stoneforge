@@ -135,10 +135,10 @@ internal class AppliedState(
 
     /**
      * Pins the current data up to [end] so that it can be sent to another node while new writes are
-     * applied. If the range was cut before [end], the view goes on with the ranges after it. See
-     * [StateView.open] for when it is `null`.
+     * applied. If the range was cut before [end], the view goes on with the ranges after it. With
+     * [onlyFirstRange], these show without their data. See [StateView.open] for when it is `null`.
      */
-    fun openView(end: Bytes?): StateView? = StateView.open(database, range, end)
+    fun openView(end: Bytes?, onlyFirstRange: Boolean = false): StateView? = StateView.open(database, range, end, onlyFirstRange)
 
     /**
      * Replaces all data of the range with [file], or with nothing if that is `null`, and moves to
@@ -146,7 +146,8 @@ internal class AppliedState(
      *
      * If the range was cut on the other node, its data ends where the first of the [following] ranges
      * starts. This node then adds these ranges with their data, so that it never gives up a key
-     * without a replacement. [addRaftState] adds what the Raft group of each starts with.
+     * without a replacement. Only a node that never held any data of the range may add one without its
+     * data. [addRaftState] adds what the Raft group of each starts with.
      *
      * A crash part way leaves a mixture behind, with the old index and the old end. The caller must
      * have stored durably that this has to run, and must run it again before it uses the data. If this
@@ -247,7 +248,8 @@ internal class AppliedState(
             RangeList.put(batch, database, remaining)
 
             for ((range, appliedIndex) in added) {
-                RangeList.put(batch, database, range)
+                // Nobody may read or send this range before its data has arrived.
+                RangeList.put(batch, database, range, isHalfReplaced = appliedIndex == NO_DATA_INDEX)
                 batch.putAppliedIndex(range, appliedIndex)
                 addRaftState(batch, range)
             }

@@ -7,6 +7,7 @@ import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.storage.AppliedState
+import com.dashbrains.stoneforge.storage.GroupMembers
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.NodeIdentity
@@ -27,6 +28,7 @@ class ReplicatedStateMachineTest {
     lateinit var directory: Path
 
     private val key = Bytes.ofUtf8("key")
+    private val members = GroupMembers(all = setOf("n1"), voting = setOf("n1"))
 
     @Test
     fun `replaying the log after a restart does not apply entries again`() {
@@ -153,7 +155,7 @@ class ReplicatedStateMachineTest {
     }
 
     private fun stateMachine(database: NodeDatabase, onFailure: (Throwable) -> Unit = { throw it }) =
-        ReplicatedStateMachine(AppliedState(database, KeyRange.ALL), database.receivedDirectory, addRaftState = { _, _ -> }, onFailure)
+        ReplicatedStateMachine(AppliedState(database, KeyRange.ALL), database.receivedDirectory, addRaftState = { _, _, _, _ -> }, onFailure) { members }
 
     private fun put(value: String) = LogOperation.ApplyWrite(Write(listOf(Mutation.Put(key, Bytes.ofUtf8(value)))))
 }

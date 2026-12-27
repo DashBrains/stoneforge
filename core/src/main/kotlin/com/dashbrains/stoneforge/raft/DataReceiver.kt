@@ -2,6 +2,7 @@ package com.dashbrains.stoneforge.raft
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.storage.AppliedState
+import com.dashbrains.stoneforge.storage.GroupMembers
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.ReceivedFile
 import com.dashbrains.stoneforge.storage.ReceivedRange
@@ -27,6 +28,7 @@ private const val MAX_RETRIES = 5
  * is safe, because it holds only committed entries and the replay skips those already applied.
  */
 internal class DataReceiver(
+    private val nodeId: String,
     private val state: AppliedState,
     private val directory: Path,
     private val random: Random,
@@ -34,6 +36,11 @@ internal class DataReceiver(
     private val send: (target: String, message: ReplicaMessage) -> Unit,
     private val runAfterSeconds: (seconds: Long, task: () -> Unit) -> Unit,
     private val passOn: (InstallSnapshotRequest) -> Unit,
+    /**
+     * Whether this node is a learner without any entry of the range. It then has nothing that others rely
+     * on, so it may take over the first range and fetch those that were cut off it one by one.
+     */
+    private val isNew: () -> Boolean,
 ) : AutoCloseable {
 
     private val models = DefaultRaftModelFactory()
@@ -41,6 +48,9 @@ internal class DataReceiver(
 
     /** The last data given to MicroRaft, which may not have installed it yet. */
     private var handedOver: SnapshotContent.ReceivedData? = null
+
+    /** The nodes that did not have the data or stopped sending it since the last transfer that worked. */
+    private val unableSources = mutableSetOf<String>()
 
     /** Handles the message that would carry the snapshot's content. MicroRaft repeats it until it is answered. */
     fun onOffer(offer: InstallSnapshotRequest) {
@@ -109,12 +119,15 @@ internal class DataReceiver(
         newest?.file?.finish()
         val fileName = ReceivedFile.nameOf(current.range, current.id, current.pieces.size)
 
-        return Piece(data.part.rangeId, data.start, data.part.appliedIndex, fileName, ReceivedFile(directory.resolve(fileName)))
+        return Piece(data.part.rangeId, data.start, data.part.appliedIndex, data.part.firstMembers, fileName, ReceivedFile(directory.resolve(fileName)))
             .also(current.pieces::add)
     }
 
     fun onExpired(sender: String, expired: ReplicaMessage.DataExpired) {
-        transfer?.takeIf { it.source == sender && it.id == expired.transferId }?.let(::abandon)
+        val current = transfer?.takeIf { it.source == sender && it.id == expired.transferId } ?: return
+
+        unableSources += sender
+        abandon(current)
     }
 
     override fun close() {
@@ -127,21 +140,36 @@ internal class DataReceiver(
 
         // Random, because a restarted node must not reuse the number of a transfer that is still running.
         val id = random.nextLong()
-        val started = Transfer(id, state.range, offer.sender.nodeId, offer)
+        val started = Transfer(id, state.range, sourceFor(offer), offer, onlyFirstRange = isNew())
         transfer = started
         logger.info("fetching data of range {} from {} for the snapshot at {}", state.range.label, started.source, offer.snapshotIndex)
         request(started)
         retryUntilDone(started)
     }
 
+    /**
+     * Returns the leader, or the next voter if that one could not help. The data of every voter holds only
+     * committed entries, and [onOffer] checks that it is new enough.
+     *
+     * A leader that replaced another node may still lack a range that was cut off this one. That range
+     * can depend on this node to elect a leader, and nobody would get its data if this node only waited.
+     */
+    private fun sourceFor(offer: InstallSnapshotRequest): String {
+        val leader = offer.sender.nodeId
+        val sources = listOf(leader) + offer.groupMembersView.votingMembers.map { it.nodeId }.filter { it != leader && it != nodeId }
+
+        return sources.firstOrNull { it !in unableSources } ?: leader.also { unableSources.clear() }
+    }
+
     private fun request(current: Transfer) =
-        send(current.source, ReplicaMessage.DataRequest(current.id, current.nextKey, current.range.end))
+        send(current.source, ReplicaMessage.DataRequest(current.id, current.nextKey, current.range.end, current.onlyFirstRange))
 
     private fun retryUntilDone(current: Transfer): Unit = runAfterSeconds(RETRY_SECONDS) {
         if (transfer !== current) return@runAfterSeconds
 
         if (current.retries++ == MAX_RETRIES) {
             logger.warn("{} stopped sending data of range {}", current.source, state.range.label)
+            unableSources += current.source
             abandon(current)
         } else {
             if (current.retries > 1) request(current)
@@ -151,9 +179,10 @@ internal class DataReceiver(
 
     private fun finish(current: Transfer) {
         val own = current.pieces.first()
-        val following = current.pieces.drop(1).map { ReceivedRange(it.rangeId, it.start, it.appliedIndex, it.storedFileName) }
+        val following = current.pieces.drop(1).map { it.toReceivedRange() }
         val received = SnapshotContent.ReceivedData(own.appliedIndex, own.storedFileName, following)
         transfer = null
+        unableSources.clear()
         handedOver = received
         logger.info("received data of range {} as of entry {} from {}", state.range.label, received.appliedIndex, current.source)
 
@@ -200,7 +229,7 @@ internal class DataReceiver(
     }
 
     /** The [range] is what this node had when the transfer began. */
-    private class Transfer(val id: Long, val range: KeyRange, val source: String, var offer: InstallSnapshotRequest) {
+    private class Transfer(val id: Long, val range: KeyRange, val source: String, var offer: InstallSnapshotRequest, val onlyFirstRange: Boolean) {
         var nextKey = Bytes.EMPTY
 
         /** Which view of its data the source sends. Parts of two views do not fit together. Unknown until the first part arrives. */
@@ -211,7 +240,16 @@ internal class DataReceiver(
         val pieces = mutableListOf<Piece>()
     }
 
-    private class Piece(val rangeId: Long, val start: Bytes, val appliedIndex: Long, private val fileName: String, val file: ReceivedFile) {
+    private class Piece(
+        val rangeId: Long,
+        val start: Bytes,
+        val appliedIndex: Long,
+        val firstMembers: GroupMembers?,
+        private val fileName: String,
+        val file: ReceivedFile,
+    ) {
         val storedFileName: String? get() = fileName.takeUnless { file.isEmpty }
+
+        fun toReceivedRange() = ReceivedRange(rangeId, start, appliedIndex, storedFileName, firstMembers)
     }
 }

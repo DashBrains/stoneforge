@@ -9,7 +9,8 @@ import java.util.Random
 
 internal data class ReplicaConfig(
     val nodeId: String,
-    val members: Set<String>,
+    /** The nodes that created the cluster. A node that joined later is not one of them. */
+    val founders: Set<String>,
     /** The range as this node opens it. A split can move its end later. */
     val range: KeyRange,
     val raft: RaftConfig = RaftConfig.newBuilder().setTransferSnapshotsFromFollowersEnabled(false).build(),
@@ -22,7 +23,6 @@ internal data class ReplicaConfig(
         require(maxDataPartBytes > 0) { "a data part needs a positive size, got $maxDataPartBytes" }
         require(maxLogBatchBytes > 0) { "a log batch needs a positive size, got $maxLogBatchBytes" }
         require(!raft.isTransferSnapshotsFromFollowersEnabled) { "data is fetched from one node, so disable transfers from followers" }
-        require(nodeId in members) { "node $nodeId is not one of the members $members" }
     }
 }
 
