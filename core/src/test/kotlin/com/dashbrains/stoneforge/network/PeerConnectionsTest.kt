@@ -6,16 +6,17 @@ import com.dashbrains.stoneforge.StoneforgeNode
 import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.network.proto.PeerEnvelope
 import com.dashbrains.stoneforge.network.proto.PeerMessage
-import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
 import com.dashbrains.stoneforge.raft.NodeId
 import com.dashbrains.stoneforge.raft.PeerStream
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.raft.raftGroupId
-import com.dashbrains.stoneforge.range.JoinedMembers
-import com.dashbrains.stoneforge.storage.GroupMembers
+import com.dashbrains.stoneforge.storage.ClusterNode
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.KnownPeers
 import com.dashbrains.stoneforge.storage.NodeDatabase
+import com.dashbrains.stoneforge.storage.NodeIdentity
+import com.dashbrains.stoneforge.storage.NodeList
+import com.dashbrains.stoneforge.storage.StoredNodeList
 import io.grpc.Attributes
 import io.grpc.Server
 import io.grpc.ServerTransportFilter
@@ -30,7 +31,6 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.LockSupport
 import kotlin.concurrent.thread
 import kotlin.test.AfterTest
@@ -48,17 +48,21 @@ class PeerConnectionsTest {
     lateinit var path: Path
 
     private val addresses = localAddresses(listOf("n1", "n2"))
-    private val remoteMembers = AtomicReference<Map<String, InetSocketAddress?>>(addresses)
-    private val receivingMembers = AtomicReference(setOf("n1", "n2"))
+    private val splitKeys = listOf(Bytes.ofUtf8("m"))
     private val received = LinkedBlockingQueue<Received>()
-    private val results = LinkedBlockingQueue<Refusal>()
+
+    /** The lists that came back with answers. */
+    private val answered = LinkedBlockingQueue<NodeList>()
     private val broken = LinkedBlockingQueue<PeerStream>()
     private val skippedNanos = AtomicLong()
-    private val connections = newConnections()
+    private val connections by lazy(::newConnections)
     private val waiting = LinkedBlockingQueue<() -> Unit>()
     private var server: Server? = null
-    private val database by lazy { NodeDatabase.open(path) }
-    private val knownPeers by lazy { KnownPeers(database) }
+    private val databases = mutableListOf<NodeDatabase>()
+
+    /** What the node that sends and the one that receives know about the nodes. */
+    private val sending by lazy { TestNode("n1", instanceId = 20) }
+    private val receiving by lazy { TestNode("n2", instanceId = 21) }
 
     @Volatile
     private var isBusy = false
@@ -67,8 +71,7 @@ class PeerConnectionsTest {
     fun close() {
         connections.close()
         stopServer()
-        knownPeers.close()
-        database.close()
+        databases.forEach(NodeDatabase::close)
     }
 
     @Test
@@ -141,7 +144,7 @@ class PeerConnectionsTest {
     fun `a message that cannot be read does not harm those before it and drops those behind it`() {
         startServer("n2")
         val good = List(2) { PeerMessageCodec.encode(rangeId = 1, ReplicaMessage.DataExpired(it.toLong())) }
-        val envelope = PeerEnvelope.newBuilder().setFrom("n1").setTo("n2").setInstanceId(20).setSplitKeysHash(1)
+        val envelope = PeerEnvelope.newBuilder().setFrom("n1").setTo("n2").setInstanceId(20).setSplitKeysHash(KeyRange.fingerprint(splitKeys))
             .addAllMessages(good + PeerMessage.getDefaultInstance() + good).build()
 
         assertFailsWith<ExecutionException> { deliverToPeer(addresses.getValue("n2"), envelope) }
@@ -152,7 +155,7 @@ class PeerConnectionsTest {
     @Test
     fun `a follower stops waiting for a sent write when the leader goes down`() {
         val splitKeysHash = KeyRange.fingerprint(emptyList())
-        startServer("n2", splitKeysHash = splitKeysHash)
+        startServer("n2", splitKeys = emptyList())
         val heartbeat = DefaultRaftModelFactory().createAppendEntriesRequestBuilder()
             .setGroupId(raftGroupId(1)).setSender(NodeId("n2")).setTerm(1)
             .setPreviousLogTerm(0).setPreviousLogIndex(0).setCommitIndex(0).setLogEntries(emptyList())
@@ -160,8 +163,8 @@ class PeerConnectionsTest {
 
         StoneforgeNode.start(NodeOptions("n1", addresses, path.resolve("follower"))).use { follower ->
             PeerConnections(
-                "n2", instanceId = 21, directory = directory("n2") { addresses }, splitKeysHash, System::nanoTime,
-                knownInstance = { null }, onResponse = { _, _ -> }, onDisconnect = {},
+                "n2", instanceId = 21, directory = receiving.directory(settings = addresses), splitKeysHash, System::nanoTime,
+                nodes = { NodeList.EMPTY }, onNodeList = {}, onDisconnect = {},
             ).use { leader ->
                 val readyBy = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
                 while (true) {
@@ -254,48 +257,80 @@ class PeerConnectionsTest {
     }
 
     @Test
-    fun `connections follow a member as it joins moves and leaves`() {
+    fun `connections follow a node as it joins moves and leaves`() {
         val old = addresses.getValue("n2")
         val message = ReplicaMessage.DataExpired(1)
         val oldClosed = CompletableFuture<Unit>()
-        remoteMembers.set(emptyMap())
+        val follower = newConnections(settings = emptyMap())
+        val awaitArrival = {
+            (1..100).firstNotNullOf {
+                follower.send("n2", rangeId = 1, message)
+                received.poll(100, TimeUnit.MILLISECONDS)
+            }
+        }
+        receiving.learn(4, "n1" to null, "n2" to null)
         startServer("n2", onDisconnect = { oldClosed.complete(Unit) })
         val oldServer = checkNotNull(server)
-        assertEquals(null, connections.send("n2", rangeId = 1, message))
-        remoteMembers.set(mapOf("n2" to null))
-        assertEquals(null, connections.send("n2", rangeId = 1, message))
+        assertEquals(null, follower.send("n2", rangeId = 1, message))
+        sending.learn(1, "n1" to null, "n2" to null)
+        assertEquals(null, follower.send("n2", rangeId = 1, message))
 
-        remoteMembers.set(mapOf("n2" to old))
-        assertEquals(old, awaitMessage().address)
+        sending.learn(2, "n1" to null, "n2" to old)
+        assertEquals(old, awaitArrival().address)
 
         val moved = localAddresses(listOf("n2")).getValue("n2")
         val movedClosed = CompletableFuture<Unit>()
         try {
             startServer("n2", address = moved, onDisconnect = { movedClosed.complete(Unit) })
-            remoteMembers.set(mapOf("n2" to moved))
-            connections.refresh()
+            sending.learn(3, "n1" to null, "n2" to moved)
+            follower.refresh()
             oldClosed.get(10, TimeUnit.SECONDS)
-            assertEquals(moved, awaitMessage().address)
+            assertEquals(moved, awaitArrival().address)
 
-            remoteMembers.set(emptyMap())
-            connections.refresh()
+            sending.learn(5, "n1" to null, "n2" to moved, removed = setOf("n2"))
+            follower.refresh()
             movedClosed.get(10, TimeUnit.SECONDS)
-            assertEquals(null, connections.send("n2", rangeId = 1, message))
+            assertEquals(null, follower.send("n2", rangeId = 1, message))
         } finally {
+            follower.close()
             oldServer.shutdownNow().awaitTermination(5, TimeUnit.SECONDS)
         }
     }
 
+    /** The receiver knows the sender only from the list that the sender brings along. */
     @Test
-    fun `a refused connection eventually reports a later acceptance`() {
-        receivingMembers.set(setOf("n2"))
-        startServer("n2")
-        assertEquals(Refusal.REMOVED, awaitResponse())
-        assertTrue(received.isEmpty())
+    fun `a node that is unknown introduces itself with a newer list`() {
+        receiving.learn(1, "n2" to null)
+        startServer("n2", founders = setOf("n2"))
+        assertEquals(emptyList(), List(20) { sendAndWait(50) }.filterNotNull(), "the receiver listens to a stranger")
 
-        receivingMembers.set(setOf("n1", "n2"))
-        assertEquals(Refusal.NONE, awaitResponse())
+        sending.learn(2, "n1" to null, "n2" to null)
         assertEquals("n1", awaitMessage().sender)
+        assertEquals(2, receiving.nodes.current.version)
+    }
+
+    /** Nothing else has to be sent, because a node that keeps no range may have nothing to say. */
+    @Test
+    fun `a new list reaches the other node at once and over a new stream`() {
+        startServer("n2")
+        for (version in 1L..3L) {
+            sending.learn(version, "n1" to null, "n2" to null)
+            awaitCondition("version $version") { receiving.nodes.current.version == version }
+        }
+
+        stopServer()
+        sending.learn(4, "n1" to null, "n2" to null)
+        startServer("n2")
+        awaitCondition("version 4") { receiving.nodes.current.version == 4L }
+        assertTrue(received.isEmpty(), "a list went to a replica")
+    }
+
+    @Test
+    fun `an answer brings a newer list back`() {
+        receiving.learn(7, "n1" to null, "n2" to null)
+        startServer("n2")
+
+        assertEquals(7, awaitAnswer { true }?.version)
     }
 
     /** The other node ends the stream with an answer here, not with an error. */
@@ -305,11 +340,11 @@ class PeerConnectionsTest {
         awaitMessage()
         assertTrue(broken.isEmpty())
 
-        receivingMembers.set(setOf("n2"))
+        receiving.learn(2, "n1" to null, "n2" to null, removed = setOf("n1"))
         val stream = assertNotNull(connections.send("n2", rangeId = 1, ReplicaMessage.DataExpired(1)))
 
         assertEquals(stream, broken.poll(10, TimeUnit.SECONDS))
-        assertTrue(Refusal.REMOVED in results)
+        assertEquals(true, awaitAnswer { true }?.get("n1")?.isRemoved)
     }
 
     /** A learner sends nothing by itself, so it would never hear that it was removed. */
@@ -317,39 +352,57 @@ class PeerConnectionsTest {
     fun `a node learns that it was removed even if it has nothing to send`() {
         startServer("n2")
         awaitMessage()
-        results.clear()
 
-        receivingMembers.set(setOf("n2"))
+        receiving.learn(2, "n1" to null, "n2" to null, removed = setOf("n1"))
         skippedNanos.set(TimeUnit.SECONDS.toNanos(11))
 
-        assertEquals(Refusal.REMOVED, awaitResponse())
+        assertNotNull(awaitAnswer { it["n1"]?.isRemoved == true })
     }
 
     @Test
     fun `a node that only checked once and never sent anything learns that it was removed`() {
+        receiving.learn(1, "n1" to null, "n2" to null)
         startServer("n2")
-        assertEquals(Refusal.NONE, awaitResponse())
+        assertNotNull(awaitAnswer { it["n1"]?.isRemoved == false })
 
-        receivingMembers.set(setOf("n2"))
+        receiving.learn(2, "n1" to null, "n2" to null, removed = setOf("n1"))
         skippedNanos.set(TimeUnit.SECONDS.toNanos(11))
 
-        assertEquals(Refusal.REMOVED, awaitResponse())
+        assertNotNull(awaitAnswer { it["n1"]?.isRemoved == true })
     }
 
-    private fun newConnections() = PeerConnections(
-        "n1", instanceId = 20, directory = directory("n1", remoteMembers::get),
-        splitKeysHash = 1, nanoTime = { System.nanoTime() + skippedNanos.get() }, knownInstance = { null }, onResponse = { _, response -> results.add(response.refusal) },
-        onDisconnect = broken::add,
+    private fun newConnections(settings: Map<String, InetSocketAddress> = addresses) = PeerConnections(
+        "n1", instanceId = 20, directory = sending.directory(settings),
+        splitKeysHash = KeyRange.fingerprint(splitKeys), nanoTime = { System.nanoTime() + skippedNanos.get() },
+        nodes = { sending.nodes.current }, onNodeList = answered::add, onDisconnect = broken::add,
     )
 
-    private fun directory(nodeId: String, members: () -> Map<String, InetSocketAddress?>) =
-        PeerDirectory(founders = setOf("n1", nodeId), emptyMap(), emptyMap(), { JoinedMembers(GroupMembers(members(), emptySet()), areComplete = true) }, { emptyMap() }, System::nanoTime)
+    private inner class TestNode(id: String, private val instanceId: Long) {
+        private val identity = NodeIdentity(id, setOf("n1", "n2"), emptyList(), instanceId)
+        private val database = NodeDatabase.open(path.resolve(id)).also(databases::add)
+        val nodes = StoredNodeList(database, identity)
 
-    private fun awaitResponse(): Refusal? {
+        fun directory(settings: Map<String, InetSocketAddress> = emptyMap(), founders: Set<String> = identity.members) =
+            PeerDirectory(identity.copy(members = founders), settings, nodes, KnownPeers(database))
+
+        fun learn(version: Long, vararg known: Pair<String, InetSocketAddress?>, removed: Set<String> = emptySet()) =
+            nodes.offer(NodeList(version, known.associate { (id, address) -> id to ClusterNode(id, address, if (id == "n1") 20 else 21, id in removed) }))
+    }
+
+    private fun awaitCondition(what: String, condition: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        while (!condition()) {
+            check(System.nanoTime() < deadline) { "$what did not arrive within 10 seconds" }
+            connections.refresh()
+            Thread.sleep(20)
+        }
+    }
+
+    private fun awaitAnswer(isExpected: (NodeList) -> Boolean): NodeList? {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
         while (System.nanoTime() < deadline) {
             connections.refresh()
-            results.poll(25, TimeUnit.MILLISECONDS)?.let { return it }
+            answered.poll(25, TimeUnit.MILLISECONDS)?.takeIf(isExpected)?.let { return it }
         }
 
         return null
@@ -380,7 +433,7 @@ class PeerConnectionsTest {
     /** The two nodes would look for some keys in different ranges. */
     @Test
     fun `a node refuses messages from one with other split keys`() {
-        startServer("n2", splitKeysHash = 2)
+        startServer("n2", splitKeys = emptyList())
 
         val arrived = List(20) { sendAndWait(50) }
 
@@ -390,8 +443,9 @@ class PeerConnectionsTest {
     private fun startServer(
         nodeId: String,
         maxUnhandledBytes: Int = 16 * 1024 * 1024,
-        splitKeysHash: Long = 1,
+        splitKeys: List<Bytes> = this.splitKeys,
         address: InetSocketAddress = addresses.getValue("n2"),
+        founders: Set<String> = setOf("n1", nodeId),
         onDisconnect: () -> Unit = {},
     ) {
         server = NettyServerBuilder.forAddress(address)
@@ -400,9 +454,9 @@ class PeerConnectionsTest {
             })
             .addService(
                 PeerService(
-                    nodeId, founders = setOf("n1", nodeId), directory = directory(nodeId) { receivingMembers.get().associateWith { null } }, knownPeers = knownPeers,
-                    splitKeysHash = splitKeysHash, voters = { emptyMap() }, description = { null }, onStorageFailure = { throw it },
-                    maxUnhandledBytes = maxUnhandledBytes,
+                    nodeId, directory = receiving.directory(founders = founders), nodes = { receiving.nodes.current },
+                    onJoin = { error("nobody joins here") }, splitKeys = splitKeys, onStorageFailure = { throw it }, maxUnhandledBytes = maxUnhandledBytes,
+                    onNodeMessage = { _, message -> receiving.nodes.offer((message as NodeMessage.Nodes).list) },
                 ) { sender, rangeId, message, onHandled ->
                     // First, so that a message which the test has seen already counts as unhandled.
                     if (isBusy) waiting += onHandled else onHandled()

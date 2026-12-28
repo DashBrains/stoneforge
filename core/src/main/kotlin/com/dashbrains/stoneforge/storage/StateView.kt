@@ -9,7 +9,7 @@ import org.rocksdb.Snapshot
 /** Stands for a range that a node knows but holds no data of. Every range that a split created has a higher index. */
 internal const val NO_DATA_INDEX = 0L
 
-/** The user data of consecutive [ranges] as it was at one moment. Later changes do not show. */
+/** The data of consecutive [ranges] as it was at one moment. Later changes do not show. */
 internal class StateView private constructor(
     private val database: NodeDatabase,
     private val snapshot: Snapshot,
@@ -34,7 +34,7 @@ internal class StateView private constructor(
 
             val appliedIndex = AppliedState.readAppliedIndex(database, range, options)
 
-            database.rocks.newIterator(database.userData, options).use { iterator ->
+            database.rocks.newIterator(database.dataOf(range), options).use { iterator ->
                 iterator.seek(maxOf(start, range.start).toByteArray())
 
                 while (iterator.isValid) {
@@ -68,7 +68,8 @@ internal class StateView private constructor(
             val ranges = mutableListOf<KeyRange>()
 
             try {
-                for ((next, isHalfReplaced) in RangeList.read(database, snapshot)) {
+                val stored = if (range.isCluster) listOf(LocalRange(range, RangeList.isHalfReplaced(database, range))) else RangeList.read(database, snapshot)
+                for ((next, isHalfReplaced) in stored) {
                     if (next.start < range.start) continue
                     if (isHalfReplaced) break
 

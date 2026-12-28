@@ -146,12 +146,32 @@ Load does not count. A small range that gets most of the calls is not split.
 
 A node that lost its data has also lost its votes and what it acknowledged. If it came back under its old ID, it could help to elect a leader without acknowledged writes. A replacement therefore always gets a new ID, and an ID never comes back. etcd also tells its operators [to remove a failed member and add a new one](https://etcd.io/docs/v3.5/op-guide/runtime-configuration/), and a member exits if it starts with the data of one that was removed.
 
-An ID in the settings cannot tell an empty disk from the old one. Every data directory therefore has a random instance ID that the others remember. It costs one small record for each node and eight bytes in each message.
+An ID in the settings cannot tell an empty disk from the old one. Every data directory therefore has a random instance ID, which the [list of the nodes](#19-the-cluster-keeps-a-list-of-its-nodes-in-a-range-of-its-own) holds. It costs eight bytes in each message.
 
 The new node first receives the data without a vote. Then the old one leaves, and then the new one votes. etcd recommends [to remove the old member first](https://etcd.io/docs/v3.5/faq/), because adding a voter raises the majority. Here the data is copied before that, so the time in which every voter has to answer is short. The alternative of changing both in one step needs joint consensus, which MicroRaft does not have.
 
-Nothing stores that a replacement is running. Any node can repeat the call, and each step follows from the members of the range. The price is that nothing stops two operators from replacing two nodes at the same time. An operator starts the call. The cluster never decides by itself that a node is lost, because it cannot tell that from a node that is slow or cut off.
+Nothing stores that a replacement is running. Any node can repeat the call, and each step follows from the members of the range. The list of the nodes only changes at the end, when it marks the old node as removed. The price is that nothing stops two operators from replacing two nodes at the same time. An operator starts the call. The cluster never decides by itself that a node is lost, because it cannot tell that from a node that is slow or cut off.
 
-The list of nodes in the settings keeps its first meaning, the nodes that created the cluster. Changing it on every node after a replacement would need a restart of all of them, and a mistake there would be hard to notice.
+The members in the settings keep their first meaning, the nodes that created the cluster. Changing them on every node after a replacement would need a restart of all of them, and a mistake there would be hard to notice.
 
 A server has no users or passwords, so the call has an address of its own that is off by default. Whoever can reach the client address cannot replace nodes.
+
+## 19. The cluster keeps a list of its nodes in a range of its own
+
+At first, a node belonged to the cluster if any range had it as a member. That cannot work once a node can hold only some ranges, because a node without a range would count as removed. The cluster now has an explicit list of its nodes. It lies in an internal range with the ID 0, which the same nodes hold as every other range.
+
+The internal range uses the same Raft, storage and data transfer as the ranges of users. The list therefore survives the same failures as user data, and no other process has to run. Each node also keeps the newest list that it has seen, and nodes send it to each other. A node can then judge a sender while the internal range has no leader, or without being a member of it.
+
+TiKV keeps the list of its stores in the Placement Driver, which [consists of at least three more servers](https://docs.pingcap.com/tidb/stable/tidb-architecture/). An operator would have to run and watch them, and library mode has no place for them.
+
+In CockroachDB, [nodes spread what they know by gossip](https://github.com/cockroachdb/cockroach/blob/master/docs/design.md), and each node has a record in a system table that shows whether it is alive. Gossip suits large clusters, because no node talks to all others. Here every node has a connection to every other node anyway, so it sends the list directly.
+
+One committed list proves that a node was removed or lost its data. Before this, a node stopped only when a majority of the voters refused it. It had to ask all of them, and a node that came back after all others were replaced could not find out whom to trust. This and the addresses in the logs of the ranges are gone.
+
+It has these costs.
+
+- A new node, a new address and a removal need a majority of the internal range. User ranges do not need it.
+- Every node has one more Raft group with its own log and heartbeats.
+- The list never gets shorter, because the records of removed nodes stay. A record takes less than 100 bytes with a short ID and host name.
+- A founder that lost its data before it was registered no longer stops by itself. The others refuse it and log that.
+- A node that joined later and moves needs a majority without itself to store its new address.

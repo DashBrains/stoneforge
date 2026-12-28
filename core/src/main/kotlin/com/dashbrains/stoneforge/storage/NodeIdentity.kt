@@ -8,7 +8,7 @@ import java.net.InetSocketAddress
 import java.security.SecureRandom
 
 /** Raise this when a change to the stored data would mislead older code or needs data that older code did not write. */
-private const val FORMAT_VERSION = 4
+private const val FORMAT_VERSION = 5
 
 /** No range uses this key, because the keys of ranges start with their ID and end in other names. */
 private val IDENTITY_KEY = "node_identity".encodeToByteArray()
@@ -22,7 +22,6 @@ internal data class NodeIdentity(
     val members: Set<String>,
     val splitKeys: List<Bytes>,
     val instanceId: Long = 0,
-    val contacts: Map<String, InetSocketAddress?> = emptyMap(),
     val founderAddresses: Map<String, InetSocketAddress?> = emptyMap(),
 ) {
     val isFounder: Boolean get() = nodeId in members
@@ -34,10 +33,11 @@ internal data class NodeIdentity(
     /**
      * Stores this identity and the first ranges durably if the database is new. Otherwise checks the
      * node, founders and split keys, then returns its existing identity. Call before opening any range.
-     * A new database also gets the [peers], which are the instance IDs of the nodes that others have met.
+     * A new database also gets [nodes], which is the list that the cluster gave a node that joined,
+     * and [metFounders], which are the instances of the founders that this list lacks.
      */
-    fun claim(database: NodeDatabase, peers: Map<String, Long> = emptyMap()): NodeIdentity {
-        val stored = read(database, nodeId) ?: return withInstanceId().also { it.store(database, peers) }
+    fun claim(database: NodeDatabase, nodes: NodeList? = null, metFounders: Map<String, Long> = emptyMap()): NodeIdentity {
+        val stored = read(database, nodeId) ?: return withInstanceId().also { it.store(database, nodes, metFounders) }
 
         check(stored.members == members) { "this data belongs to a cluster of ${stored.members}, not $members" }
         check(stored.splitKeys == splitKeys) {
@@ -48,36 +48,62 @@ internal data class NodeIdentity(
         return stored
     }
 
-    private fun withInstanceId(): NodeIdentity {
-        if (instanceId != 0L) return this
+    private fun withInstanceId(): NodeIdentity = if (instanceId != 0L) this else copy(instanceId = newInstanceId())
 
-        val random = SecureRandom()
-        return copy(instanceId = generateSequence(random::nextLong).first { it != 0L })
-    }
-
-    private fun store(database: NodeDatabase, peers: Map<String, Long>) {
-        val record = NodeIdentityRecord.newBuilder()
-            .setFormatVersion(FORMAT_VERSION)
-            .setNodeId(nodeId)
+    private fun store(database: NodeDatabase, nodes: NodeList?, metFounders: Map<String, Long>) {
+        val record = recordOf(nodeId, instanceId)
             .addAllMembers(members)
             .addAllSplitKeys(splitKeys.map { ByteString.copyFrom(it.toByteArray()) })
-            .setInstanceId(instanceId)
-            .addAllContacts(contacts.toPeerRecords())
             .addAllFounderAddresses(founderAddresses.toPeerRecords())
             .build()
 
         WriteBatch().use { batch ->
             batch.put(database.metadata, IDENTITY_KEY, record.toByteArray())
-            for (range in KeyRange.cutAt(splitKeys)) RangeList.put(batch, database, range)
-            for ((id, instanceId) in peers) KnownPeers.put(batch, database, id, instanceId)
+            for (range in KeyRange.cutAt(splitKeys) + KeyRange.CLUSTER) RangeList.put(batch, database, range)
+            nodes?.let { StoredNodeList.put(batch, database, it) }
+            for ((id, instanceId) in metFounders) KnownPeers.put(batch, database, id, instanceId)
             database.write(batch)
         }
         database.sync()
     }
 
     companion object {
-        /** Returns null only for a fresh database. */
+        /** Returns `null` for a fresh database and for one whose node has not finished to join a cluster. */
         fun read(database: NodeDatabase, nodeId: String): NodeIdentity? {
+            val stored = readRecord(database, nodeId)?.takeIf { it.membersCount > 0 } ?: return null
+
+            return NodeIdentity(
+                nodeId, stored.membersList.toSet(), stored.splitKeysList.map { Bytes.of(it.toByteArray()) },
+                instanceId = stored.instanceId, founderAddresses = stored.founderAddressesList.toPeerAddresses(),
+            )
+        }
+
+        /**
+         * Returns the instance ID with which the node asks to join a cluster. It is on the disk before the cluster
+         * hears of it. A node that crashed while it joined therefore asks again as the same instance.
+         */
+        fun prepareToJoin(database: NodeDatabase, nodeId: String): Long {
+            readRecord(database, nodeId)?.let { return it.instanceId }
+            val instanceId = newInstanceId()
+
+            WriteBatch().use { batch ->
+                batch.put(database.metadata, IDENTITY_KEY, recordOf(nodeId, instanceId).build().toByteArray())
+                database.write(batch)
+            }
+            database.sync()
+
+            return instanceId
+        }
+
+        /** Whether [prepareToJoin] ran on this database, but the node has not joined since. */
+        fun isJoining(database: NodeDatabase, nodeId: String): Boolean = readRecord(database, nodeId)?.membersCount == 0
+
+        private fun newInstanceId(): Long = generateSequence(SecureRandom()::nextLong).first { it != 0L }
+
+        private fun recordOf(nodeId: String, instanceId: Long): NodeIdentityRecord.Builder =
+            NodeIdentityRecord.newBuilder().setFormatVersion(FORMAT_VERSION).setNodeId(nodeId).setInstanceId(instanceId)
+
+        private fun readRecord(database: NodeDatabase, nodeId: String): NodeIdentityRecord? {
             val stored = database.rocks.get(database.metadata, IDENTITY_KEY)?.let(NodeIdentityRecord::parseFrom)
             if (stored == null) {
                 check(isUnused(database)) { "this data has an older format that this version cannot read, so start with an empty data directory" }
@@ -88,11 +114,7 @@ internal data class NodeIdentity(
             check(stored.nodeId == nodeId) { "this data belongs to node ${stored.nodeId}, not $nodeId" }
             check(stored.instanceId != 0L) { "this data has no instance ID for node $nodeId" }
 
-            return NodeIdentity(
-                nodeId, stored.membersList.toSet(), stored.splitKeysList.map { Bytes.of(it.toByteArray()) },
-                instanceId = stored.instanceId, contacts = stored.contactsList.toPeerAddresses(),
-                founderAddresses = stored.founderAddressesList.toPeerAddresses(),
-            )
+            return stored
         }
 
         /** The first format had no identity record, but a node wrote other metadata before anything else. */

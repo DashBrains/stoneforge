@@ -4,24 +4,40 @@ import com.dashbrains.stoneforge.network.proto.PeerEnvelope
 import com.dashbrains.stoneforge.network.proto.PeerGrpc
 import com.dashbrains.stoneforge.network.proto.SendResponse
 import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
-import com.dashbrains.stoneforge.raft.Replacement
+import com.dashbrains.stoneforge.storage.NodeIdentity
+import com.dashbrains.stoneforge.storage.NodeList
 import io.grpc.Status
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder
 import io.grpc.stub.StreamObserver
+import java.net.InetSocketAddress
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 
 private const val ANSWER_TIMEOUT_SECONDS = 5L
 
 /**
- * Finds out whether a new node runs at its address and has joined this cluster. Otherwise it could be added
- * before it asked who the members are. It would then find itself among them and could not start.
+ * Finds out whether a new node is in the list of nodes and answers. Otherwise the ranges would wait for a
+ * node that is not there.
  */
-internal class NewNodeCheck(private val nodeId: String, private val instanceId: Long, private val splitKeysHash: Long) {
+internal class NewNodeCheck(
+    private val identity: NodeIdentity,
+    private val splitKeysHash: Long,
+    private val nodes: () -> NodeList,
+    private val addressOf: (String) -> InetSocketAddress?,
+) {
 
-    /** Returns what is wrong, or `null` if the new node is ready. */
-    fun problemWith(replacement: Replacement): CompletableFuture<String?> {
-        val address = replacement.address
+    /** Returns what is wrong, or `null` if the new node is ready. Fails if it never can be. */
+    fun problemWith(newNodeId: String): CompletableFuture<String?> {
+        val list = nodes()
+        if (list[newNodeId]?.isRemoved == true) {
+            return CompletableFuture.failedFuture(IllegalArgumentException("node $newNodeId was removed from the cluster, so the new node needs another ID"))
+        }
+
+        val address = addressOf(newNodeId)
+        if (list[newNodeId] == null || address == null) {
+            return CompletableFuture.completedFuture("$newNodeId has not joined this cluster, so start it with the address of a running member that holds data")
+        }
+
         val channel = NettyChannelBuilder.forAddress(address.hostString, address.port).usePlaintext().build()
         val result = CompletableFuture<String?>()
         val place = "${address.hostString}:${address.port}"
@@ -29,20 +45,21 @@ internal class NewNodeCheck(private val nodeId: String, private val instanceId: 
         val requests = PeerGrpc.newStub(channel).withDeadlineAfter(ANSWER_TIMEOUT_SECONDS, TimeUnit.SECONDS).deliverTogether(
             object : StreamObserver<SendResponse> {
                 override fun onNext(response: SendResponse) {
-                    val hasJoined = response.refusal == Refusal.NONE
-                    result.complete(if (hasJoined) null else "${replacement.new} at $place has not joined this cluster, so start it with the address of a running member")
+                    result.complete(if (response.refusal == Refusal.NONE) null else "$newNodeId at $place refuses node ${identity.nodeId}")
                 }
 
                 override fun onError(cause: Throwable) {
                     val isOther = Status.fromThrowable(cause).code == Status.Code.INVALID_ARGUMENT
-                    result.complete(if (isOther) "the node at $place is not ${replacement.new} or belongs to another cluster" else "${replacement.new} does not answer at $place")
+                    result.complete(if (isOther) "the node at $place is not $newNodeId or belongs to another cluster" else "$newNodeId does not answer at $place")
                 }
 
                 override fun onCompleted() = Unit
             },
         )
         requests.onNext(
-            PeerEnvelope.newBuilder().setFrom(nodeId).setTo(replacement.new).setSplitKeysHash(splitKeysHash).setInstanceId(instanceId).build(),
+            PeerEnvelope.newBuilder().setFrom(identity.nodeId).setTo(newNodeId).setSplitKeysHash(splitKeysHash).setInstanceId(identity.instanceId)
+                .addMessages(NodeMessageCodec.encode(NodeMessage.Nodes(list)))
+                .build(),
         )
         requests.onCompleted()
 

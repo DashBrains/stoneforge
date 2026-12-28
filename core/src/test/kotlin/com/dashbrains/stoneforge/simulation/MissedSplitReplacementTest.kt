@@ -3,6 +3,7 @@ package com.dashbrains.stoneforge.simulation
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Consistency
 import com.dashbrains.stoneforge.raft.ReplacementStep
+import com.dashbrains.stoneforge.storage.KeyRange
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
 import kotlin.test.Test
@@ -40,7 +41,7 @@ class MissedSplitReplacementTest {
         replacement.hostIds = { holders().map { it.id } }
         replacement.start()
         assertTrue(cluster.loop.runUntil(60_000) { replacement.isPaused }, "stopped after ${replacement.steps}")
-        assertEquals(setOf(lowerId), replacement.steps.map { it.first }.toSet())
+        assertEquals(setOf(KeyRange.CLUSTER.id, lowerId), replacement.steps.map { it.first }.toSet())
         assertTrue(cluster.loop.runUntil(30_000) { cluster.lastLeadOf(lowerId)?.first == "n6" || handOver(cluster, lowerId, "n6") }, "the new node does not lead")
 
         cluster.crash(down)

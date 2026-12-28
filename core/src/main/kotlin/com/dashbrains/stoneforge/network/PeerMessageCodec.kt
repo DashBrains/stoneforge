@@ -69,7 +69,7 @@ internal object PeerMessageCodec {
         PeerMessage.ContentCase.READ_INDEX_REQUEST -> ReplicaMessage.ReadIndexRequest(message.readIndexRequest.callId)
         PeerMessage.ContentCase.READ_INDEX -> message.readIndex.run { ReplicaMessage.ReadIndex(callId, index) }
         PeerMessage.ContentCase.CALL_FAILED -> message.callFailed.run { ReplicaMessage.CallFailed(callId, hadNoEffect) }
-        PeerMessage.ContentCase.CONTENT_NOT_SET, null -> throw IllegalArgumentException("unknown message from $from")
+        PeerMessage.ContentCase.NODE_LIST, PeerMessage.ContentCase.CONTENT_NOT_SET, null -> throw IllegalArgumentException("unknown message from $from")
     }
 
     private fun encode(request: ReplicaMessage.DataRequest): DataRequestMessage {

@@ -105,7 +105,7 @@ class NodeReplicasTest {
     fun `drops a message for a range that the node does not have`() = runNode(directory.resolve("data")) { _, replicas ->
         val handled = AtomicInteger()
 
-        for (unknown in listOf(0L, ranges.size + 1L)) replicas.receive("n2", unknown, ReplicaMessage.DataExpired(1), handled::incrementAndGet)
+        for (unknown in listOf(-1L, ranges.size + 1L)) replicas.receive("n2", unknown, ReplicaMessage.DataExpired(1), handled::incrementAndGet)
 
         assertEquals(2, handled.get(), "the messages would take up memory forever")
         assertEquals(false, replicas.stopped.isDone)
@@ -122,6 +122,21 @@ class NodeReplicasTest {
         assertEquals(false, handled.await(100, TimeUnit.MILLISECONDS))
         unblock.countDown()
         assertTrue(handled.await(10, TimeUnit.SECONDS))
+    }
+
+    /** It can stop because it lost its data. A vote that waits behind other tasks would then still count. */
+    @Test
+    fun `a node that stops takes no more messages`() = runNode(directory.resolve("data")) { _, replicas ->
+        val unblock = CountDownLatch(1)
+        replicas[2].afterEarlierTasks { unblock.await(20, TimeUnit.SECONDS) }
+        val stopped = replicas.stop()
+        val handled = AtomicInteger()
+
+        replicas.receive("n2", 2, ReplicaMessage.DataExpired(1), handled::incrementAndGet)
+
+        assertEquals(1, handled.get(), "the message waits for the range")
+        unblock.countDown()
+        stopped.get(10, TimeUnit.SECONDS)
     }
 
     /** A recovered replica applies the entries of its log only once it leads, so the test waits for a write of each range. */

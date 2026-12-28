@@ -24,3 +24,10 @@ internal fun SimulatedCluster.awaitLeader(range: KeyRange = ranges.single()): Si
 
     error("no leader within 30 simulated seconds")
 }
+
+/** Runs the cluster until every node that runs knows that all founders are registered. */
+internal fun SimulatedCluster.awaitRegistration() {
+    val isRegistered = { runningNodes.all { node -> founders.all { node.membership.nodes[it] != null } } }
+
+    check(loop.runUntil(60_000, isRegistered)) { "not every founder registered: ${runningNodes.map { it.id to it.membership.nodes }}" }
+}

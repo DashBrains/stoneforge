@@ -18,7 +18,7 @@ class NodeInstanceTest {
     lateinit var directory: Path
 
     @Test
-    fun `a wiped node with its former ID stops after two peers refuse it`() {
+    fun `a wiped node with its former ID stops and the others go on`() {
         val ids = listOf("n1", "n2", "n3")
         val addresses = localAddresses(ids)
         val original = NodeOptions("n1", addresses, directory.resolve("original"))
@@ -32,6 +32,7 @@ class NodeInstanceTest {
                             .setSplitKeysHash(KeyRange.fingerprint(emptyList())).build()
                         assertEquals(Refusal.NONE, deliverToPeer(addresses.getValue(peer), probe))
                     }
+                    awaitRegistration(n2, n3)
                 }
 
                 StoneforgeNode.start(original.copy(dataDirectory = directory.resolve("empty"))).use { wiped ->
@@ -41,6 +42,15 @@ class NodeInstanceTest {
                     assertEquals(WriteResult.Applied, n2.put(Bytes.ofUtf8("key"), Bytes.EMPTY).get(10, TimeUnit.SECONDS))
                 }
             }
+        }
+    }
+
+    /** Without a record, the others refuse the empty node, but nothing proves to it that it has lost its data. */
+    private fun awaitRegistration(vararg nodes: StoneforgeNode) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+        while (nodes.any { it.nodes.current["n1"] == null }) {
+            check(System.nanoTime() < deadline) { "n1 was not registered within 20 seconds" }
+            Thread.sleep(20)
         }
     }
 }

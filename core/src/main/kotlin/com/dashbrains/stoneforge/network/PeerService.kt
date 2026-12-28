@@ -1,21 +1,25 @@
 package com.dashbrains.stoneforge.network
 
-import com.dashbrains.stoneforge.network.proto.DescribeRequest
-import com.dashbrains.stoneforge.network.proto.DescribeResponse
+import com.dashbrains.stoneforge.Bytes
+import com.dashbrains.stoneforge.network.proto.JoinRequest
+import com.dashbrains.stoneforge.network.proto.JoinResponse
 import com.dashbrains.stoneforge.network.proto.PeerEnvelope
 import com.dashbrains.stoneforge.network.proto.PeerGrpc
 import com.dashbrains.stoneforge.network.proto.SendResponse
 import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
 import com.dashbrains.stoneforge.raft.ReplicaMessage
-import com.dashbrains.stoneforge.storage.KnownPeers
-import com.dashbrains.stoneforge.storage.toPeerRecords
+import com.dashbrains.stoneforge.range.JoinRefused
+import com.dashbrains.stoneforge.storage.ClusterNode
+import com.dashbrains.stoneforge.storage.KeyRange
+import com.dashbrains.stoneforge.storage.NodeList
+import com.dashbrains.stoneforge.storage.addressOf
 import io.grpc.Status
 import io.grpc.stub.ServerCallStreamObserver
 import io.grpc.stub.StreamObserver
 import org.rocksdb.RocksDBException
 import org.slf4j.LoggerFactory
 import java.io.IOException
-import java.net.InetSocketAddress
+import java.util.concurrent.CompletableFuture
 
 private val logger = LoggerFactory.getLogger(PeerService::class.java)
 
@@ -28,7 +32,8 @@ internal fun interface PeerMessageReceiver {
 }
 
 /**
- * Receives the messages of the other nodes and hands them to [receiver].
+ * Receives the messages of the other nodes and hands them to [receiver], or to [onNodeMessage] if they are
+ * for the node as a whole.
  *
  * It asks gRPC for the next message of a node only while the unhandled ones of that node take up
  * less than [maxUnhandledBytes]. A slow node then makes the others hold their messages back, instead
@@ -36,24 +41,37 @@ internal fun interface PeerMessageReceiver {
  */
 internal class PeerService(
     private val nodeId: String,
-    private val founders: Set<String>,
     private val directory: PeerDirectory,
-    private val knownPeers: KnownPeers,
-    /** See [PeerEnvelope.getSplitKeysHash]. */
-    private val splitKeysHash: Long,
-    private val voters: () -> Map<String, InetSocketAddress?>,
-    private val description: () -> DescribeResponse?,
+    private val nodes: () -> NodeList,
+    /** Adds a node to the list and passes on the answer, or a [JoinRefused]. After any other failure the node may ask again. */
+    private val onJoin: (ClusterNode) -> CompletableFuture<NodeList>,
+    private val splitKeys: List<Bytes>,
     private val onStorageFailure: (Exception) -> Unit,
     private val maxUnhandledBytes: Int = MAX_UNHANDLED_BYTES,
+    private val onNodeMessage: (String, NodeMessage) -> Unit,
     private val receiver: PeerMessageReceiver,
 ) : PeerGrpc.PeerImplBase() {
 
-    override fun describe(request: DescribeRequest, responses: StreamObserver<DescribeResponse>) {
-        val response = description()
-            ?: return responses.onError(Status.FAILED_PRECONDITION.withDescription("node $nodeId is not a member").asException())
+    override fun join(request: JoinRequest, responses: StreamObserver<JoinResponse>) {
+        val address = try {
+            addressOf(request.host, request.port)
+        } catch (invalid: IllegalArgumentException) {
+            null
+        }
+        if (address == null || request.nodeId.isBlank() || request.instanceId == 0L) {
+            return responses.onError(Status.INVALID_ARGUMENT.withDescription("a node that joins needs an ID, an address and an instance ID").asException())
+        }
 
-        responses.onNext(response)
-        responses.onCompleted()
+        onJoin(ClusterNode(request.nodeId, address, request.instanceId)).whenComplete { answer, failure ->
+            when (failure) {
+                null -> {
+                    responses.onNext(JoinAnswer(directory.founderAddresses(), splitKeys, answer, directory.metFounders(answer)).toResponse())
+                    responses.onCompleted()
+                }
+                is JoinRefused -> responses.onError(Status.FAILED_PRECONDITION.withDescription(failure.message).asException())
+                else -> responses.onError(Status.UNAVAILABLE.withDescription("node $nodeId cannot change the list of nodes now").asException())
+            }
+        }
     }
 
     override fun deliverTogether(responses: StreamObserver<SendResponse>): StreamObserver<PeerEnvelope> {
@@ -63,6 +81,9 @@ internal class PeerService(
 
         return Receiver(stream)
     }
+
+    /** See [PeerEnvelope.getSplitKeysHash]. */
+    private val splitKeysHash = KeyRange.fingerprint(splitKeys)
 
     private inner class Receiver(private val stream: ServerCallStreamObserver<SendResponse>) : StreamObserver<PeerEnvelope> {
         private val window = ReceiveWindow(maxUnhandledBytes) { stream.request(1) }
@@ -81,32 +102,42 @@ internal class PeerService(
                 return reject("node $nodeId got a message from ${envelope.from} without an instance ID")
             }
 
-            val knownInstance = knownPeers[envelope.from]
-            val standing = peerStanding(envelope.from, envelope.instanceId, directory.membersForTraffic(), founders, knownInstance)
-            if (standing == Refusal.UNKNOWN || standing == Refusal.REMOVED) directory.noteStranger(envelope.from)
-            if (standing != Refusal.NONE) return finish(standing)
+            val nodeMessages = try {
+                envelope.messagesList.map(NodeMessageCodec::decode)
+            } catch (failure: RuntimeException) {
+                return reject("node $nodeId cannot read a message from ${envelope.from}")
+            }
 
-            val instance = try {
-                knownInstance ?: knownPeers.remember(envelope.from, envelope.instanceId)
+            val standing = try {
+                nodeMessages.filterNotNull().filter(NodeMessage::isForAnyone).forEach { onNodeMessage(envelope.from, it) }
+                directory.admit(envelope.from, envelope.instanceId)
             } catch (failure: Exception) {
                 if (failure !is RocksDBException && failure !is IOException) throw failure
 
                 isClosed = true
                 onStorageFailure(failure)
-                return stream.onError(Status.INTERNAL.withDescription("node $nodeId could not record a peer").asException())
+                return stream.onError(Status.INTERNAL.withDescription("node $nodeId could not store the list of nodes or a peer").asException())
             }
-            if (instance != envelope.instanceId) return finish(Refusal.OTHER_INSTANCE)
+            if (standing != Refusal.NONE) return finish(standing)
             if (envelope.messagesCount == 0) return stream.request(1)
 
-            receiveAll(envelope)
+            receiveAll(envelope, nodeMessages)
         }
 
         /** Hands over the messages one by one. A message that this node cannot read ends the stream, but not those before it. */
-        private fun receiveAll(envelope: PeerEnvelope) {
+        private fun receiveAll(envelope: PeerEnvelope, nodeMessages: List<NodeMessage?>) {
             val sizes = envelope.messagesList.map { it.serializedSize + MESSAGE_OVERHEAD_BYTES }
             window.onReceived(sizes.sum())
 
-            for ((message, size) in envelope.messagesList.zip(sizes)) {
+            for ((index, message) in envelope.messagesList.withIndex()) {
+                val size = sizes[index]
+                val nodeMessage = nodeMessages[index]
+                if (nodeMessage != null) {
+                    if (!nodeMessage.isForAnyone) onNodeMessage(envelope.from, nodeMessage)
+                    window.onHandled(size)
+                    continue
+                }
+
                 val decoded = try {
                     PeerMessageCodec.decode(envelope.from, message)
                 } catch (failure: RuntimeException) {
@@ -128,7 +159,7 @@ internal class PeerService(
         private fun finish(refusal: Refusal) {
             isClosed = true
             val response = SendResponse.newBuilder().setRefusal(refusal)
-            if (refusal == Refusal.REMOVED || refusal == Refusal.OTHER_INSTANCE) response.addAllVoters(voters().toPeerRecords())
+            nodes().takeIf { it.version > 0 }?.let { response.setNodeList(it.toRecord()) }
             stream.onNext(response.build())
             stream.onCompleted()
         }

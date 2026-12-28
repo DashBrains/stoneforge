@@ -1,7 +1,5 @@
 package com.dashbrains.stoneforge.network
 
-import com.dashbrains.stoneforge.network.proto.DescribeRequest
-import com.dashbrains.stoneforge.network.proto.DescribeResponse
 import com.dashbrains.stoneforge.network.proto.PeerEnvelope
 import com.dashbrains.stoneforge.network.proto.PeerGrpc
 import com.dashbrains.stoneforge.network.proto.PeerMessage
@@ -9,7 +7,7 @@ import com.dashbrains.stoneforge.network.proto.SendResponse
 import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
 import com.dashbrains.stoneforge.raft.PeerStream
 import com.dashbrains.stoneforge.raft.ReplicaMessage
-import com.dashbrains.stoneforge.storage.toPeerAddresses
+import com.dashbrains.stoneforge.storage.NodeList
 import io.grpc.ConnectivityState
 import io.grpc.Status
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder
@@ -42,12 +40,11 @@ private const val STANDING_CHECK_SECONDS = 10L
 private const val KEEP_ALIVE_SECONDS = 10L
 private const val KEEP_ALIVE_TIMEOUT_SECONDS = 5L
 
-/** More than a node hears from others while its own connections are still being made. */
-private const val LOST_AFTER_MEETINGS = 30
-
 /**
  * Sends the messages of all ranges to the other nodes, one stream to each node. It drops a message to a node that is not
  * connected or too slow, because the sender learns of it or repeats what gets no answer.
+ *
+ * Each stream starts with the newest list of the nodes, and a newer one follows as soon as this node has it.
  */
 internal class PeerConnections(
     private val nodeId: String,
@@ -56,17 +53,15 @@ internal class PeerConnections(
     /** See [PeerEnvelope.getSplitKeysHash]. */
     private val splitKeysHash: Long,
     private val nanoTime: () -> Long,
-    private val knownInstance: (String) -> Long?,
-    private val onResponse: (String, SendResponse) -> Unit,
+    private val nodes: () -> NodeList,
+    /** Gets the list that comes with an answer. It runs on a thread of gRPC, so it must not call back into this class. */
+    private val onNodeList: (NodeList) -> Unit,
     private val onDisconnect: (PeerStream) -> Unit,
 ) : AutoCloseable {
 
     /** Guards the changes of [connections]. Sending over one that exists does not need it. */
     private val lock = Any()
     private val connections = ConcurrentHashMap<String, Connection>()
-
-    /** How often this node heard from strangers since it last reached a node it knows. Only [refresh] uses it. */
-    private var meetingsWhileLost = 0
 
     @Volatile
     private var isClosed = false
@@ -81,11 +76,12 @@ internal class PeerConnections(
         }, RECONNECT_SECONDS, TimeUnit.SECONDS)
     }
 
+    /** Connects to the nodes of the current list and brings it to them. Call it after the list has changed. */
     fun refresh() {
         val (current, retired) = synchronized(lock) {
             if (isClosed) return
 
-            val addresses = directory.reachableNodes() - nodeId
+            val addresses = directory.reachableNodes()
             val retired = connections.values.filter { !it.isAt(addresses[it.peerId]) }
             retired.forEach { connections.remove(it.peerId) }
             for ((id, address) in addresses) {
@@ -97,31 +93,20 @@ internal class PeerConnections(
         }
 
         retired.forEach(Connection::close)
-        current.forEach(Connection::checkStanding)
-
-        askAboutStrangers(current)
-    }
-
-    private fun askAboutStrangers(current: List<Connection>) {
-        val strangers = directory.takeStrangers()
-        val asked = strangers + directory.introducedNodes()
-        if (asked.isNotEmpty()) current.forEach { it.askAbout(asked) }
-
-        if (current.any(Connection::isAccepted)) meetingsWhileLost = 0 else if (strangers.isNotEmpty()) meetingsWhileLost++
-        if (meetingsWhileLost == LOST_AFTER_MEETINGS && strangers.isNotEmpty()) {
-            logger.error(
-                "node {} reaches none of the members it knows and hears from {} nodes it does not know. If the cluster replaced all others while this node was away, replace this node as well.",
-                nodeId, strangers.size,
-            )
+        for (connection in current) {
+            connection.checkStanding()
+            connection.shareNodes()
         }
     }
 
     /** Returns the stream that accepted the message, or null if it cannot arrive. */
-    fun send(target: String, rangeId: Long, message: ReplicaMessage): PeerStream? {
-        val connection = connections[target] ?: connect(target) ?: return null
+    fun send(target: String, rangeId: Long, message: ReplicaMessage): PeerStream? =
+        connectionTo(target)?.send { PeerMessageCodec.encode(rangeId, message) }
 
-        return connection.send(rangeId, message)
-    }
+    /** Like the other [send], for a message that no replica receives. */
+    fun send(target: String, message: NodeMessage): PeerStream? = connectionTo(target)?.send { NodeMessageCodec.encode(message) }
+
+    private fun connectionTo(target: String): Connection? = connections[target] ?: connect(target)
 
     /** Does not wait for the next [refresh], because a new member waits for its first message. */
     private fun connect(target: String): Connection? = synchronized(lock) {
@@ -180,31 +165,16 @@ internal class PeerConnections(
             due?.write(emptyList())
         }
 
-        private fun isReady(): Boolean = channel.getState(false) == ConnectivityState.READY
+        /** Opens a stream for the list if there is none, because no range may have anything to send to that node. */
+        fun shareNodes(): Unit = synchronized(sendLock) {
+            val list = nodes()
+            if (list.version == 0L || nextProbe) return
 
-        /** Another node can have taken over the address, so an open connection alone says nothing. */
-        fun isAccepted(): Boolean = isReady() && !nextProbe
-
-        /** The answer comes later. Without one, the strangers send again and are asked about again. */
-        fun askAbout(strangers: Set<String>) {
-            if (!isReady()) return
-
-            PeerGrpc.newStub(channel).withDeadlineAfter(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS).describe(
-                DescribeRequest.getDefaultInstance(),
-                object : StreamObserver<DescribeResponse> {
-                    override fun onNext(value: DescribeResponse) {
-                        val known = knownInstance(peerId)
-                        if (known == null || known == value.instanceId) directory.introduce(peerId, strangers, value.membersList.toPeerAddresses())
-                    }
-
-                    override fun onError(cause: Throwable) = logger.debug("node {} got no list of the members from {}", nodeId, peerId, cause)
-
-                    override fun onCompleted() = Unit
-                },
-            )
+            val open = stream.get() ?: openStream(probe = false)
+            open?.takeIf { !it.probe && !it.isFinished }?.share(list)
         }
 
-        fun send(rangeId: Long, message: ReplicaMessage): PeerStream? = synchronized(sendLock) {
+        fun send(encode: () -> PeerMessage): PeerStream? = synchronized(sendLock) {
             val current = stream.get()
             if (current == null && nextProbe) {
                 probe()
@@ -214,14 +184,14 @@ internal class PeerConnections(
             val open = if (current == null) openStream(probe = false) else current.takeIf { !it.probe && it.requests?.isReady == true }
             if (open?.requests == null || open.isFinished) return null
 
-            return open.identity.takeIf { open.outgoing.add(PeerMessageCodec.encode(rangeId, message)) }
+            return open.identity.takeIf { open.outgoing.add(encode()) }
         }
 
         private fun probe() {
             val requests = openStream(probe = true)?.requests ?: return
 
             lastCheck = nanoTime()
-            requests.onNext(envelope(emptyList()))
+            requests.onNext(envelope(listOfNotNull(nodes().takeIf { it.version > 0 }?.let(::encodeNodes))))
             requests.onCompleted()
         }
 
@@ -232,6 +202,8 @@ internal class PeerConnections(
             .setInstanceId(instanceId)
             .addAllMessages(messages)
             .build()
+
+        private fun encodeNodes(list: NodeList): PeerMessage = NodeMessageCodec.encode(NodeMessage.Nodes(list))
 
         private fun openStream(probe: Boolean): OpenStream? {
             val lastRefusal = refusedAt
@@ -245,7 +217,10 @@ internal class PeerConnections(
             var stub = PeerGrpc.newStub(channel).withOnReadyThreshold(MAX_WAITING_BYTES)
             if (opened.probe) stub = stub.withDeadlineAfter(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             opened.requests = stub.deliverTogether(opened) as ClientCallStreamObserver<PeerEnvelope>
-            if (!opened.probe) logger.info("node {} connected to {}", nodeId, peerId)
+            if (!opened.probe) {
+                logger.info("node {} connected to {}", nodeId, peerId)
+                opened.share(nodes())
+            }
 
             return opened.takeIf { stream.get() === it }
         }
@@ -265,9 +240,16 @@ internal class PeerConnections(
             val outgoing = OutgoingMessages(MAX_WAITING_BYTES, ::write)
             private var response: SendResponse? = null
 
+            /** The version of the newest list that went into this stream. The [sendLock] guards it. */
+            private var sharedVersion = 0L
+
             @Volatile
             var isFinished = false
                 private set
+
+            fun share(list: NodeList) {
+                if (list.version > sharedVersion && outgoing.add(encodeNodes(list))) sharedVersion = list.version
+            }
 
             /** Messages that still wait when the stream ends are lost, like those that are on their way. */
             @Synchronized
@@ -303,7 +285,7 @@ internal class PeerConnections(
                     if (result != null) {
                         nextProbe = result.refusal != Refusal.NONE
                         refusedAt = if (nextProbe) nanoTime() else null
-                        if (!channel.isShutdown) onResponse(peerId, result)
+                        if (!channel.isShutdown && result.hasNodeList()) onNodeList(NodeList.of(result.nodeList))
                     } else {
                         nextProbe = true
                     }

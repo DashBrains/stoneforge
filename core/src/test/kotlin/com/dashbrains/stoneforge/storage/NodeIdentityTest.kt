@@ -9,7 +9,10 @@ import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class NodeIdentityTest {
 
@@ -53,6 +56,28 @@ class NodeIdentityTest {
         }
     }
 
+    @Test
+    fun `a node that crashed while it joined goes on as the same instance`() {
+        val original = directory.resolve("original")
+        val copy = directory.resolve("copy")
+        val instanceId = NodeDatabase.open(original).use { database ->
+            NodeIdentity.prepareToJoin(database, "n4").also { database.copyAfterPowerLoss(original, copy) }
+        }
+
+        NodeDatabase.open(copy).use { database ->
+            assertEquals(instanceId, NodeIdentity.prepareToJoin(database, "n4"))
+            assertTrue(NodeIdentity.isJoining(database, "n4"))
+            assertNull(NodeIdentity.read(database, "n4"), "it does not belong to a cluster yet")
+            assertFailsWith<IllegalStateException> { NodeIdentity.prepareToJoin(database, "n5") }
+
+            val nodes = NodeList(9, mapOf("n4" to ClusterNode("n4", address = null, instanceId)))
+            val joined = identity.copy(nodeId = "n4", instanceId = instanceId).claim(database, nodes)
+            assertEquals(joined, NodeIdentity.read(database, "n4"))
+            assertEquals(nodes, StoredNodeList(database, joined).current)
+            assertFalse(NodeIdentity.isJoining(database, "n4"))
+        }
+    }
+
     /** Before the first format with an identity, a node stored its endpoint first. */
     @Test
     fun `refuses data in an older format`() = NodeDatabase.open(directory).use { database ->
@@ -65,17 +90,17 @@ class NodeIdentityTest {
     }
 
     @Test
-    fun `refuses the earlier format without an instance ID`() = NodeDatabase.open(directory).use { database ->
+    fun `refuses the earlier format without a list of nodes`() = NodeDatabase.open(directory).use { database ->
         identity.claim(database)
         val key = "node_identity".encodeToByteArray()
         val older = NodeIdentityRecord.parseFrom(database.rocks.get(database.metadata, key)).toBuilder()
-            .setFormatVersion(3).clearInstanceId().build()
+            .setFormatVersion(4).build()
         WriteBatch().use { batch ->
             batch.put(database.metadata, key, older.toByteArray())
             database.write(batch)
         }
 
-        assertRefused(database, identity, "this data has format 3, but this version reads only format 4")
+        assertRefused(database, identity, "this data has format 4, but this version reads only format 5")
     }
 
     @Test

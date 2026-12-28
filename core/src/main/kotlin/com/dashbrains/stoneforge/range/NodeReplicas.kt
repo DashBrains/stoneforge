@@ -10,7 +10,6 @@ import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.NodeIdentity
 import com.dashbrains.stoneforge.storage.RangeList
 import org.slf4j.LoggerFactory
-import java.net.InetSocketAddress
 import java.util.TreeMap
 import java.util.concurrent.CompletableFuture
 
@@ -24,10 +23,10 @@ internal fun interface ReplicaOpener {
 /**
  * The replicas of all ranges on one node. They take part in the cluster together. If one stops, for
  * example because its storage failed, the others stop as well. A split adds a replica.
+ *
+ * The [cluster] range stays apart, because it holds no keys of applications.
  */
-internal class NodeReplicas private constructor(identity: NodeIdentity, ranges: List<KeyRange>, private val opener: ReplicaOpener) {
-
-    private val nodeId = identity.nodeId
+internal class NodeReplicas private constructor(private val nodeId: String, ranges: List<KeyRange>, private val opener: ReplicaOpener) {
 
     /** Guards the change of [table] together with [isStopping]. */
     private val lock = Any()
@@ -39,7 +38,8 @@ internal class NodeReplicas private constructor(identity: NodeIdentity, ranges: 
     @Volatile
     private var table = ReplicaTable(ranges.map { opener.open(it, ::add) })
 
-    private val members = RangeMembers(identity) { table.replicas }
+    /** The replica of [KeyRange.CLUSTER], which holds the list of the nodes. */
+    val cluster: Replica = opener.open(KeyRange.CLUSTER) { error("nothing can split the cluster range") }
 
     /** Sends each call to its range. */
     val store: KeyValueStore = RangedStore { key -> table.holderOf(key) }
@@ -57,28 +57,13 @@ internal class NodeReplicas private constructor(identity: NodeIdentity, ranges: 
     fun activeReplicas(): List<Replica> = if (isStopping) emptyList() else all
 
     init {
-        table.replicas.forEach(::watch)
+        (all + cluster).forEach(::stopAllAfter)
     }
 
-    /**
-     * Every node that keeps any range here, with its address if one of the ranges knows it. Learners count, and
-     * so does everyone who is only in the committed or only in the effective members of a range.
-     *
-     * Any thread may call this, also for each message. It returns a map that never changes, and reads
-     * the members of all ranges again only after those of one have changed.
-     */
-    fun members(): Map<String, InetSocketAddress?> = members.current().members.addresses
-
-    /** The same members, and whether they cover every range. A node that joined later lacks those of the ranges that have not added it yet. */
-    fun joinedMembers(): JoinedMembers = members.current()
-
-    /** The nodes among the [members] that vote in any range. It reads the same and is as safe and cheap. */
-    fun voters(): Set<String> = members.current().members.voting
-
-    operator fun get(rangeId: Long): Replica = checkNotNull(table.find(rangeId)) { "node $nodeId has no range ${KeyRange.labelOf(rangeId)}" }
+    operator fun get(rangeId: Long): Replica = checkNotNull(find(rangeId)) { "node $nodeId has no range ${KeyRange.labelOf(rangeId)}" }
 
     /** Completes when every replica has recovered from what is on the disk. */
-    fun start(): CompletableFuture<Unit> = allOf(table.replicas.map(Replica::start))
+    fun start(): CompletableFuture<Unit> = allOf((all + cluster).map(Replica::start))
 
     /** Stops taking part in the cluster. The caller still owns the database and closes it afterwards. */
     fun stop(): CompletableFuture<Unit> {
@@ -88,15 +73,18 @@ internal class NodeReplicas private constructor(identity: NodeIdentity, ranges: 
         }
 
         // One of them can still have applied a split before it stopped.
-        return allOf(current.map(Replica::stop)).thenCompose { if (table.replicas.size > current.size) stop() else CompletableFuture.completedFuture(Unit) }
+        return allOf((current + cluster).map(Replica::stop)).thenCompose { if (table.replicas.size > current.size) stop() else CompletableFuture.completedFuture(Unit) }
     }
 
     /**
      * Calls [onHandled] once the replica of the range has handled [message], or at once if there is
-     * none. That is normal right after a split, until this node has applied it as well.
+     * none. That is normal right after a split, until this node has applied it as well. A node that stops takes
+     * no more messages, because it can do so after it learned that it must not vote anymore.
      */
     fun receive(sender: String, rangeId: Long, message: ReplicaMessage, onHandled: () -> Unit) {
-        val replica = table.find(rangeId)
+        if (isStopping) return onHandled()
+
+        val replica = find(rangeId)
         if (replica == null) {
             logger.debug("node {} dropped a message from {} for range {}, which it does not have", nodeId, sender, KeyRange.labelOf(rangeId))
             return onHandled()
@@ -107,13 +95,16 @@ internal class NodeReplicas private constructor(identity: NodeIdentity, ranges: 
     }
 
     fun connectionLost(stream: PeerStream) {
-        for (replica in activeReplicas()) replica.connectionLost(stream)
+        if (isStopping) return
+
+        for (replica in all + cluster) replica.connectionLost(stream)
     }
+
+    private fun find(rangeId: Long): Replica? = if (rangeId == KeyRange.CLUSTER.id) cluster else table.find(rangeId)
 
     /** Runs while the replica that was cut applies the split, so it must not wait for the new ones. */
     private fun add(ranges: List<KeyRange>) {
         val added = ranges.map { opener.open(it, ::add) }
-        added.forEach { it.onMembersChanged = members::onChange }
 
         // Before anyone can stop them, because a replica cannot start after its stop.
         for (replica in added) {
@@ -129,14 +120,8 @@ internal class NodeReplicas private constructor(identity: NodeIdentity, ranges: 
             table += added
             isStopping
         }
-        members.onChange()
         added.forEach(::stopAllAfter)
         if (isTooLate) added.forEach(Replica::stop)
-    }
-
-    private fun watch(replica: Replica) {
-        replica.onMembersChanged = members::onChange
-        stopAllAfter(replica)
     }
 
     private fun stopAllAfter(replica: Replica) {
@@ -148,7 +133,7 @@ internal class NodeReplicas private constructor(identity: NodeIdentity, ranges: 
         fun open(identity: NodeIdentity, database: NodeDatabase, opener: ReplicaOpener): NodeReplicas {
             identity.claim(database)
 
-            return NodeReplicas(identity, RangeList.read(database).map { it.range }, opener)
+            return NodeReplicas(identity.nodeId, RangeList.read(database).map { it.range }, opener)
         }
 
         private fun allOf(futures: List<CompletableFuture<Unit>>): CompletableFuture<Unit> =

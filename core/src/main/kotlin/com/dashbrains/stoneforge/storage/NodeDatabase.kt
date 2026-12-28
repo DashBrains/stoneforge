@@ -21,7 +21,7 @@ import kotlin.concurrent.write
  * One node's RocksDB database. RocksDB locks the directory, so a second open fails, whether it
  * comes from this process or another one.
  *
- * All ranges share the database. User data, the Raft logs and the metadata have one write-ahead log.
+ * All ranges share the database. User data, the records of the nodes, the Raft logs and the metadata have one write-ahead log.
  * RocksDB buffers that log in memory until [sync], and recovery keeps a prefix of it, so a crash can
  * lose the newest unsynced writes but never reorder them.
  */
@@ -30,6 +30,7 @@ class NodeDatabase private constructor(
     internal val userData: ColumnFamilyHandle,
     internal val raftLog: ColumnFamilyHandle,
     internal val metadata: ColumnFamilyHandle,
+    private val clusterData: ColumnFamilyHandle,
     /** Holds data files that arrive from other nodes until they are installed. RocksDB ignores it. */
     internal val receivedDirectory: Path,
     private val databaseOptions: DBOptions,
@@ -59,6 +60,9 @@ class NodeDatabase private constructor(
      */
     internal fun <T> exclusively(range: KeyRange, change: () -> T): T = whileOpen { accessTo(range).write(change) }
 
+    /** Where the applied data of [range] lies. */
+    internal fun dataOf(range: KeyRange): ColumnFamilyHandle = if (range.isCluster) clusterData else userData
+
     /** Writes [batch] atomically. It becomes durable at the next [sync]. */
     internal fun write(batch: WriteBatch) = rocks.write(writeOptions, batch)
 
@@ -85,7 +89,7 @@ class NodeDatabase private constructor(
 
         isClosed = true
         openSnapshots.toList().forEach(::releaseSnapshot)
-        listOf(userData, raftLog, metadata).forEach(ColumnFamilyHandle::close)
+        listOf(userData, raftLog, metadata, clusterData).forEach(ColumnFamilyHandle::close)
         writeOptions.close()
         try {
             rocks.closeE()
@@ -114,8 +118,8 @@ class NodeDatabase private constructor(
                 .setWalRecoveryMode(WALRecoveryMode.PointInTimeRecovery)
             statistics?.let(databaseOptions::setStatistics)
             val familyOptions = ColumnFamilyOptions()
-            val families = listOf(RocksDB.DEFAULT_COLUMN_FAMILY, "raft_log".encodeToByteArray(), "metadata".encodeToByteArray())
-                .map { name -> ColumnFamilyDescriptor(name, familyOptions) }
+            val names = listOf("raft_log", "metadata", "cluster").map(String::encodeToByteArray)
+            val families = (listOf(RocksDB.DEFAULT_COLUMN_FAMILY) + names).map { name -> ColumnFamilyDescriptor(name, familyOptions) }
             val handles = mutableListOf<ColumnFamilyHandle>()
 
             val rocks = try {
@@ -131,6 +135,7 @@ class NodeDatabase private constructor(
                 userData = handles[0],
                 raftLog = handles[1],
                 metadata = handles[2],
+                clusterData = handles[3],
                 receivedDirectory = receivedDirectory,
                 databaseOptions = databaseOptions,
                 familyOptions = familyOptions,

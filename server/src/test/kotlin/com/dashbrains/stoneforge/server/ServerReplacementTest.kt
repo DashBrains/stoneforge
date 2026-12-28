@@ -65,7 +65,7 @@ class ServerReplacementTest {
             joinAddress = peers.getValue("n2"),
         ).launch().also(launched::add)
         replacement.awaitLine("server ready")
-        val command = launchServerProgram("replace-node", directory, listOf("replace-node", admin.text, "n1", newId, newPeer.text))
+        val command = launchServerProgram("replace-node", directory, listOf("replace-node", admin.text, "n1", newId))
             .also(launched::add)
         assertTrue(command.process.waitFor(90, TimeUnit.SECONDS), "replacement did not finish:\n${command.text()}")
         assertEquals(0, command.process.exitValue(), command.text())
@@ -82,7 +82,6 @@ class ServerReplacementTest {
             }
         }
 
-        // The removed node still knows the three founders and needs refusals from at least two.
         founders.getValue("n3").launch().also(launched::add).awaitLine("server ready")
         RemoteStore(mapOf("n3" to clients.getValue("n3")), timeout = Duration.ofSeconds(25)).use { store ->
             for ((key, value) in updated) {
@@ -92,7 +91,7 @@ class ServerReplacementTest {
         val removed = founders.getValue("n1").launch().also(launched::add)
         assertTrue(removed.process.waitFor(30, TimeUnit.SECONDS), "removed node kept running:\n${removed.text()}")
         assertEquals(1, removed.process.exitValue(), removed.text())
-        assertContains(removed.text(), "Node n1 was refused by a majority of the current voters")
-        assertContains(removed.text(), "Start the machine as a new node with an empty directory and a new ID")
+        assertContains(removed.text(), "node n1 is stopping because node n1 was removed from the cluster")
+        assertContains(removed.text(), "start it as a new node with an empty directory and a new ID")
     }
 }

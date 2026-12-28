@@ -20,7 +20,7 @@ internal class ReplicaAgreement {
     private val statesOf = mutableMapOf<Long, MutableMap<Long, State>>()
 
     fun check(node: SimulatedCluster.Node) {
-        for (range in node.replicas.ranges) {
+        for (range in node.replicas.ranges + KeyRange.CLUSTER) {
             val replica = node.replicas[range.id]
             val index = replica.appliedIndex
             // A node that joined can know a range before it has its data.
@@ -41,7 +41,7 @@ internal class ReplicaAgreement {
     }
 
     /** Everything that some node held in a range while that range held [key]. */
-    private fun statesWith(key: Bytes): List<State> = statesOf.values.flatMap { it.values }.filter { key in it.range }
+    private fun statesWith(key: Bytes): List<State> = (statesOf - KeyRange.CLUSTER.id).values.flatMap { it.values }.filter { key in it.range }
 
     private data class State(val range: KeyRange, val entries: List<Entry>) {
         fun toModel() = StoreModel(entries.associate { it.key to it.value }, setOfNotNull(range.end))

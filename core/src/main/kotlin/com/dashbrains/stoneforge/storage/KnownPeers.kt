@@ -7,7 +7,11 @@ import java.util.concurrent.ConcurrentHashMap
 // The slash after byte eight distinguishes these keys from names following a range ID.
 private val PEER_PREFIX = "peers/v4/".encodeToByteArray()
 
-/** A node remembers the first instance it met under each member ID. Entries outlive membership changes. */
+/**
+ * The first instance that a node met of each founder that is not registered in the list of nodes yet. Until then,
+ * nothing else shows that a founder has lost its data. A node that joins gets the entries of the member it asks.
+ * An entry stays after the registration, but no longer counts.
+ */
 internal class KnownPeers(private val database: NodeDatabase) : AutoCloseable {
     private val instances = ConcurrentHashMap<String, Long>()
     private var isClosed = false
@@ -28,7 +32,7 @@ internal class KnownPeers(private val database: NodeDatabase) : AutoCloseable {
 
     operator fun get(id: String): Long? = instances[id]
 
-    /** Only call for a member. If two instances arrive together, both calls see the one that won. */
+    /** Only call for a founder. If two instances arrive together, both calls see the one that won. */
     fun remember(id: String, instanceId: Long): Long = instances[id] ?: synchronized(this) {
         check(!isClosed) { "the known peers table is closed" }
 
@@ -50,9 +54,7 @@ internal class KnownPeers(private val database: NodeDatabase) : AutoCloseable {
     }
 
     companion object {
-        fun put(batch: WriteBatch, database: NodeDatabase, id: String, instanceId: Long) {
-            val record = KnownPeerRecord.newBuilder().setInstanceId(instanceId).build()
-            batch.put(database.metadata, PEER_PREFIX + id.encodeToByteArray(), record.toByteArray())
-        }
+        fun put(batch: WriteBatch, database: NodeDatabase, id: String, instanceId: Long) =
+            batch.put(database.metadata, PEER_PREFIX + id.encodeToByteArray(), KnownPeerRecord.newBuilder().setInstanceId(instanceId).build().toByteArray())
     }
 }

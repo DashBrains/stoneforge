@@ -13,7 +13,9 @@ service Peer {
   // Carries messages in one direction. The receiver answers on its own stream.
   // Replaces Deliver, which carried a single message at a time. An older node would not find any in these.
   rpc DeliverTogether(stream PeerEnvelope) returns (SendResponse);
-  rpc Describe(DescribeRequest) returns (DescribeResponse);
+  // Adds a new node to the list of nodes, or changes the address of one that is in it. Any member can answer.
+  // Repeating the call is harmless.
+  rpc Join(JoinRequest) returns (JoinResponse);
 }
 
 message SendResponse {
@@ -24,21 +26,29 @@ message SendResponse {
     UNKNOWN = 3;
   }
   Refusal refusal = 1;
-  // The current voters, if the sender lost its data or was removed. It asks them as well before it stops.
-  repeated com.dashbrains.stoneforge.raft.PeerAddressRecord voters = 2;
+  reserved 2;
+  // The newest list that the receiver knows. It proves a refusal if it names another instance of the sender
+  // or says that the sender was removed. Absent before the first founder is registered.
+  optional com.dashbrains.stoneforge.raft.NodeListRecord node_list = 3;
 }
 
-message DescribeRequest {}
+message JoinRequest {
+  string node_id = 1;
+  // Where the other nodes reach the node.
+  string host = 2;
+  uint32 port = 3;
+  // The node has stored it before it asks, so that no list names an instance that no disk has.
+  fixed64 instance_id = 4;
+}
 
-message DescribeResponse {
+message JoinResponse {
   repeated com.dashbrains.stoneforge.raft.PeerAddressRecord founders = 1;
   repeated bytes split_keys = 2;
-  repeated com.dashbrains.stoneforge.raft.PeerAddressRecord members = 3;
-  // Of the node that answers. A node that lost its data describes the cluster as it was at the start.
-  fixed64 instance_id = 4;
-  // Of the members that the node has met, itself included. A new node would otherwise accept a member that
-  // lost its data as long as it has not met it before.
-  map<string, fixed64> member_instance_ids = 5;
+  // Contains the node that asked.
+  com.dashbrains.stoneforge.raft.NodeListRecord node_list = 3;
+  // The instances of the founders that have no record in the list yet, as far as the member has met them. The
+  // new node would otherwise accept such a founder after it lost its data.
+  map<string, fixed64> met_founders = 4;
 }
 
 // Everything that waited for the connection at the same moment. The messages have nothing else in common.
@@ -73,9 +83,11 @@ message PeerMessage {
     KeysMovedMessage keys_moved = 16;
     ReplacementRequestMessage replacement_request = 18;
     ReplacementAnswerMessage replacement_answer = 19;
+    // Meant for the node and not for one of its replicas, so it has no range ID.
+    com.dashbrains.stoneforge.raft.NodeListRecord node_list = 20;
   }
-  // The range whose replica gets the message. The ranges from the settings count from 1. The others
-  // have random IDs.
+  // The range whose replica gets the message. The internal range has the ID 0. The ranges from the settings
+  // count from 1. The others have random IDs.
   fixed64 range_id = 14;
 }
 
@@ -230,14 +242,17 @@ message CallFailedMessage {
 message ReplacementRequestMessage {
   fixed64 call_id = 1;
   string old_node_id = 2;
-  com.dashbrains.stoneforge.raft.PeerAddressRecord new_node = 3;
+  reserved 3;
   uint64 members_index = 4;
+  string new_node_id = 5;
 }
 
 message ReplacementAnswerMessage {
+  reserved 2;
+
   fixed64 call_id = 1;
   oneof step {
-    com.dashbrains.stoneforge.raft.PeerAddressRecord add_learner = 2;
+    string add_learner = 9;
     string promote = 3;
     string remove = 4;
     string wait_reason = 5;

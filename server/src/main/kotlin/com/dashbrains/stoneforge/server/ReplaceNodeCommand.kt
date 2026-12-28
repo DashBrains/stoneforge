@@ -11,20 +11,19 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 
-private const val USAGE = "Usage: server replace-node <admin host:port> <dead id> <new id> <new host:port>"
+private const val USAGE = "Usage: server replace-node <admin host:port> <dead id> <new id>"
 private const val KEEP_ALIVE_SECONDS = 10L
 private const val KEEP_ALIVE_TIMEOUT_SECONDS = 5L
 private const val ANSWER_TIMEOUT_SECONDS = 15L
 
 internal fun runReplaceNode(args: List<String>, stdout: PrintStream, stderr: PrintStream): Int {
-    if (args.size != 4) {
+    if (args.size != 3) {
         stderr.println(USAGE)
         return 2
     }
 
-    val (admin, deadId, newId, address) = args
+    val (admin, deadId, newId) = args
     val adminAddress = try {
-        parseHostPort("new address", address)
         parseHostPort("admin address", admin)
     } catch (failure: IllegalArgumentException) {
         stderr.println(failure.message?.lineSequence()?.joinToString(" "))
@@ -39,7 +38,6 @@ internal fun runReplaceNode(args: List<String>, stdout: PrintStream, stderr: Pri
     val request = ReplaceNodeRequest.newBuilder()
         .setDeadNodeId(deadId)
         .setNewNodeId(newId)
-        .setNewAddress(address)
         .build()
 
     stdout.println("Replacing $deadId with $newId. If this command stops early, run it again to continue.")

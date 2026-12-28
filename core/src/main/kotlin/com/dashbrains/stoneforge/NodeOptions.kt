@@ -1,9 +1,12 @@
 package com.dashbrains.stoneforge
 
+import com.dashbrains.stoneforge.network.JoinAnswer
 import com.dashbrains.stoneforge.network.joinCluster
+import com.dashbrains.stoneforge.storage.ClusterNode
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.NodeIdentity
+import com.dashbrains.stoneforge.storage.unresolved
 import io.opentelemetry.api.OpenTelemetry
 import java.net.InetSocketAddress
 import java.nio.file.Path
@@ -15,7 +18,8 @@ data class NodeOptions(
      * The address of every node that creates the cluster, this one included. Only the nodes themselves connect
      * to it. Keep the list after a node was replaced. The IDs cannot change, but the addresses can.
      *
-     * A node with [joinThrough] needs only its own address here.
+     * A node with [joinThrough] needs only its own address here. If that has changed at the next start, the node
+     * tells the cluster.
      */
     val members: Map<String, InetSocketAddress>,
     val dataDirectory: Path,
@@ -31,9 +35,9 @@ data class NodeOptions(
     /** Splits ranges that grow too large. Without it, only a caller splits a range. */
     val autoSplit: AutoSplit? = null,
     /**
-     * The address of any running member, for a new node that takes the place of a dead one. The node asks it
-     * for the members and the first split keys when it starts with an empty [dataDirectory], and not again
-     * later. It holds no data until [StoneforgeNode.replaceNode] adds it to the cluster.
+     * The address of a running member that holds data, for a new node. The member adds the node to the list of nodes when the
+     * node starts with an empty [dataDirectory], and is not asked again later. That needs a majority of the
+     * cluster. The node holds no data until [StoneforgeNode.replaceNode] gives it the place of a dead one.
      */
     val joinThrough: InetSocketAddress? = null,
 ) {
@@ -45,16 +49,25 @@ data class NodeOptions(
         KeyRange.requireValid(splitKeys)
     }
 
-    /** Call this before anything else uses the [database]. */
-    internal fun claimIdentity(database: NodeDatabase): NodeIdentity {
+    /** Call this before anything else uses the [database]. A new node calls [join] with its own record and [joinThrough]. */
+    internal fun claimIdentity(database: NodeDatabase, join: (ClusterNode, InetSocketAddress) -> JoinAnswer = ::joinCluster): NodeIdentity {
         val stored = NodeIdentity.read(database, nodeId)
         if (stored != null && !stored.isFounder) return stored
         check(stored == null || joinThrough == null) {
             "node $nodeId has already created a cluster with this data, so it cannot join another one. Use an empty data directory to join"
         }
-        if (joinThrough == null) return NodeIdentity(nodeId, members.keys, splitKeys.toList(), founderAddresses = members).claim(database)
+        if (joinThrough == null) {
+            check(!NodeIdentity.isJoining(database, nodeId)) {
+                "node $nodeId began to join a cluster with this data, so it needs the address of a running member to go on"
+            }
+            return NodeIdentity(nodeId, members.keys, splitKeys.toList(), founderAddresses = members).claim(database)
+        }
 
-        val cluster = joinCluster(nodeId, joinThrough)
-        return cluster.identity.claim(database, cluster.instances)
+        // On the disk before the cluster hears of it, or a crash could leave a registered node that no disk has.
+        val instanceId = NodeIdentity.prepareToJoin(database, nodeId)
+        val own = ClusterNode(nodeId, members.getValue(nodeId).unresolved(), instanceId)
+        val cluster = join(own, joinThrough)
+
+        return cluster.identityOf(own).claim(database, cluster.nodes, cluster.metFounders)
     }
 }

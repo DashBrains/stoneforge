@@ -4,9 +4,9 @@ import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.raft.Replacement
 import com.dashbrains.stoneforge.raft.ReplacementRange
 import com.dashbrains.stoneforge.raft.ReplacementStep
+import com.dashbrains.stoneforge.storage.NodeList
 import io.microraft.executor.RaftNodeExecutor
 import org.slf4j.LoggerFactory
-import java.net.InetSocketAddress
 import java.time.Clock
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
@@ -19,16 +19,22 @@ private const val MAX_NAMED_RANGES = 3
 
 private val logger = LoggerFactory.getLogger(NodeReplacement::class.java)
 
-/** Runs the replacement on the node's upkeep executor. The replica of each range routes its own calls. */
+/**
+ * Runs the replacement on the node's upkeep executor. The replica of each range routes its own calls.
+ *
+ * The dead node leaves the list of nodes last. If this node fails before, the dead one still counts as a node
+ * of the cluster, and the same call goes on from there.
+ */
 internal class NodeReplacement(
     private val nodeId: String,
     private val founders: Set<String>,
-    /** Those whose messages this node accepts. */
-    private val members: () -> Set<String>,
-    private val hasMet: (String) -> Boolean,
+    private val nodes: () -> NodeList,
+    /** Every range of the cluster, the one with the list of nodes included. */
     private val ranges: () -> List<ReplacementRange>,
     /** Returns what keeps the new node from being added, or `null` if it is ready. */
-    private val problemWith: (Replacement) -> CompletableFuture<String?>,
+    private val problemWith: (String) -> CompletableFuture<String?>,
+    /** Marks a node as removed. Repeating it is harmless. */
+    private val remove: (String) -> CompletableFuture<*>,
     private val isStopping: () -> Boolean,
     private val executor: RaftNodeExecutor,
     private val clock: Clock,
@@ -40,14 +46,13 @@ internal class NodeReplacement(
     @Volatile
     private var isClosed = false
 
-    fun start(deadNodeId: String, newNodeId: String, newAddress: InetSocketAddress, onProgress: (String) -> Unit): CompletableFuture<Unit> {
-        val address = InetSocketAddress.createUnresolved(newAddress.hostString, newAddress.port)
+    fun start(deadNodeId: String, newNodeId: String, onProgress: (String) -> Unit): CompletableFuture<Unit> {
         val caller = Caller(onProgress)
         val run = synchronized(lock) {
             if (isClosed || isStopping()) return CompletableFuture.failedFuture(StoreException.Unavailable())
 
             active?.let {
-                if (!it.matches(deadNodeId, newNodeId, address)) {
+                if (!it.matches(deadNodeId, newNodeId)) {
                     return CompletableFuture.failedFuture(IllegalArgumentException("another replacement is already running on node $nodeId"))
                 }
 
@@ -56,19 +61,19 @@ internal class NodeReplacement(
                 return caller.result
             }
 
-            val current = members()
+            val list = nodes()
             val refusal = when {
                 newNodeId.isBlank() -> "the new node needs an ID"
                 deadNodeId == nodeId -> "node $nodeId cannot replace itself"
                 newNodeId == nodeId -> "node $nodeId cannot take the place of another node"
                 deadNodeId == newNodeId -> "the dead and new node IDs must differ"
-                deadNodeId !in current && deadNodeId !in founders && !hasMet(deadNodeId) -> "node $deadNodeId is unknown to node $nodeId"
-                newNodeId !in current && (newNodeId in founders || hasMet(newNodeId)) -> "node $newNodeId was a member before, so the new node needs another ID"
+                list[deadNodeId] == null && deadNodeId !in founders -> "node $deadNodeId is unknown to node $nodeId"
+                list[newNodeId]?.isRemoved ?: (newNodeId in founders) -> "node $newNodeId was a member before, so the new node needs another ID"
                 else -> null
             }
             if (refusal != null) return CompletableFuture.failedFuture(IllegalArgumentException(refusal))
 
-            Run(Replacement(deadNodeId, newNodeId, address), caller).also { active = it }
+            Run(Replacement(deadNodeId, newNodeId), caller).also { active = it }
         }
 
         run.dispatch(run::begin)
@@ -97,11 +102,10 @@ internal class NodeReplacement(
         private val keptByOthers = linkedMapOf<String, Set<String>>()
         private var lastProgress: String? = null
 
-        fun matches(old: String, new: String, address: InetSocketAddress): Boolean =
-            replacement.old == old && replacement.new == new && replacement.address == address
+        fun matches(old: String, new: String): Boolean = replacement.old == old && replacement.new == new
 
         fun begin() {
-            problemWith(replacement).whenComplete { problem, failure ->
+            problemWith(replacement.new).whenComplete { problem, failure ->
                 dispatch {
                     when {
                         failure != null -> finish(failure)
@@ -118,11 +122,13 @@ internal class NodeReplacement(
         private fun next() {
             val range = ranges().firstOrNull { it.range.id !in done }
 
-            when {
-                range != null -> advance(range)
-                keptByOthers.isEmpty() -> finish()
-                else -> finish(IllegalStateException(describeKept()))
-            }
+            if (range != null) advance(range) else removeOld()
+        }
+
+        /** No range has the old node anymore, also if the new one did not take over all of them. */
+        private fun removeOld(): Unit = await("cluster range", operation = { remove(replacement.old) }, repeat = ::removeOld) {
+            progress("removed ${replacement.old} from the list of nodes")
+            finish(if (keptByOthers.isEmpty()) null else IllegalStateException(describeKept()))
         }
 
         private fun describeKept(): String {
@@ -133,9 +139,9 @@ internal class NodeReplacement(
         }
 
         private fun advance(range: ReplacementRange): Unit = await(
-            range, operation = { range.advance(replacement) }, repeat = { advance(range) },
+            range.description, operation = { range.advance(replacement) }, repeat = { advance(range) },
         ) { step ->
-            progress(range, step.description())
+            progress("${range.description}: ${step.description()}")
             if (hasEnded()) return@await
 
             when (step) {
@@ -151,7 +157,7 @@ internal class NodeReplacement(
         }
 
         private fun catchUp(range: ReplacementRange): Unit = await(
-            range, operation = range::catchUp, repeat = { catchUp(range) },
+            range.description, operation = range::catchUp, repeat = { catchUp(range) },
         ) {
             // A split committed before Done can still be missing here. Catch up before looking for it.
             // A split committed after Done inherits the finished members.
@@ -160,8 +166,8 @@ internal class NodeReplacement(
         }
 
         private fun <T> await(
-            range: ReplacementRange,
-            operation: () -> CompletableFuture<T>,
+            part: String,
+            operation: () -> CompletableFuture<out T>,
             repeat: () -> Unit,
             accept: (T) -> Unit,
         ) {
@@ -172,11 +178,11 @@ internal class NodeReplacement(
                     when (failure) {
                         null -> accept(answer)
                         is StoreException.Unavailable -> {
-                            progress(range, "waiting for the range to be available")
+                            progress("$part: waiting for the range to be available")
                             retry(RETRY_MILLIS, repeat)
                         }
                         is StoreException.OutcomeUnknown -> {
-                            progress(range, "waiting to confirm the last step")
+                            progress("$part: waiting to confirm the last step")
                             retry(RETRY_MILLIS, repeat)
                         }
                         else -> finish(failure)
@@ -228,8 +234,6 @@ internal class NodeReplacement(
             for (caller in callers) if (cause == null) caller.result.complete(Unit) else caller.result.completeExceptionally(cause)
         }
 
-        private fun progress(range: ReplacementRange, description: String) = progress("range ${range.range.label}: $description")
-
         private fun progress(message: String) {
             if (message == lastProgress) return
 
@@ -254,6 +258,8 @@ internal class NodeReplacement(
         }
     }
 }
+
+private val ReplacementRange.description: String get() = "range ${range.label}"
 
 private fun ReplacementStep.description(): String = when (this) {
     is ReplacementStep.AddLearner -> "added $nodeId as a learner"

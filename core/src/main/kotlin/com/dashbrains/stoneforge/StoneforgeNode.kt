@@ -2,32 +2,38 @@ package com.dashbrains.stoneforge
 
 import com.dashbrains.stoneforge.network.MAX_MESSAGE_BYTES
 import com.dashbrains.stoneforge.network.NewNodeCheck
+import com.dashbrains.stoneforge.network.NodeMessage
 import com.dashbrains.stoneforge.network.PeerConnections
 import com.dashbrains.stoneforge.network.PeerDirectory
-import com.dashbrains.stoneforge.network.PeerRefusals
 import com.dashbrains.stoneforge.network.PeerService
-import com.dashbrains.stoneforge.network.describeCluster
+import com.dashbrains.stoneforge.network.updateAddress
 import com.dashbrains.stoneforge.raft.Replica
 import com.dashbrains.stoneforge.raft.ReplicaConfig
 import com.dashbrains.stoneforge.raft.ReplicaRuntime
 import com.dashbrains.stoneforge.raft.ReplicaTransport
-import com.dashbrains.stoneforge.range.JoinedMembers
 import com.dashbrains.stoneforge.range.LeaderBalancer
+import com.dashbrains.stoneforge.range.NodeRegistry
 import com.dashbrains.stoneforge.range.NodeReplacement
 import com.dashbrains.stoneforge.range.NodeReplicas
+import com.dashbrains.stoneforge.range.OwnRegistration
 import com.dashbrains.stoneforge.range.RangeExecutors
 import com.dashbrains.stoneforge.range.RangeSplitter
 import com.dashbrains.stoneforge.range.SplitData
+import com.dashbrains.stoneforge.storage.ClusterNode
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.KnownPeers
 import com.dashbrains.stoneforge.storage.NodeDatabase
-import com.dashbrains.stoneforge.storage.NodeIdentity
-import com.dashbrains.stoneforge.storage.toPeerAddresses
+import com.dashbrains.stoneforge.storage.NodeList
+import com.dashbrains.stoneforge.storage.NodeRecords
+import com.dashbrains.stoneforge.storage.StoredNodeList
+import com.dashbrains.stoneforge.storage.unresolved
 import io.grpc.Server
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder
 import io.microraft.RaftConfig
 import io.opentelemetry.api.OpenTelemetry
+import org.rocksdb.RocksDBException
 import org.slf4j.LoggerFactory
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.security.SecureRandom
 import java.time.Clock
@@ -49,9 +55,11 @@ class StoneforgeNode private constructor(
     private val executors: RangeExecutors,
     private val connections: PeerConnections,
     private val knownPeers: KnownPeers,
+    internal val nodes: StoredNodeList,
     internal val replicas: NodeReplicas,
     private val replacement: NodeReplacement,
-    private val balancer: LeaderBalancer,
+    /** What runs from time to time. It ends together with the replicas. */
+    private val upkeep: List<AutoCloseable>,
     private val server: Server,
 ) : KeyValueStore by replicas.store, AutoCloseable {
 
@@ -65,6 +73,7 @@ class StoneforgeNode private constructor(
 
     /**
      * Replaces a dead node across all ranges. Start the new node first with [NodeOptions.joinThrough].
+     * At the end, the dead node leaves the list of nodes forever. If it comes back, it learns that and stops.
      * Run one replacement at a time in the cluster. Until it ends, the cluster cannot tolerate
      * another node failure. The call can be repeated on this node or another one. It waits as
      * long as the new node or a majority does not answer. Cancelling stops after the current step.
@@ -75,9 +84,8 @@ class StoneforgeNode private constructor(
     fun replaceNode(
         deadNodeId: String,
         newNodeId: String,
-        newAddress: InetSocketAddress,
         onProgress: (String) -> Unit = {},
-    ): CompletableFuture<Unit> = replacement.start(deadNodeId, newNodeId, newAddress, onProgress)
+    ): CompletableFuture<Unit> = replacement.start(deadNodeId, newNodeId, onProgress)
 
     /**
      * Stops the node and waits until its data is safe to open again. A callback of a call or of
@@ -98,9 +106,9 @@ class StoneforgeNode private constructor(
     private fun closeOnce(timeoutSeconds: Long) {
         if (isClosed) return
 
-        balancer.close()
+        upkeep.forEach(AutoCloseable::close)
         stopServer(server, timeoutSeconds)
-        release(replicas, executors, connections, knownPeers, database, timeoutSeconds)
+        release(replicas, executors, connections, listOf(knownPeers, nodes), database, timeoutSeconds)
         isClosed = true
     }
 
@@ -110,37 +118,41 @@ class StoneforgeNode private constructor(
             val database = NodeDatabase.open(options.dataDirectory)
             val executors = RangeExecutors(options.nodeId)
             var connections: PeerConnections? = null
-            var knownPeers: KnownPeers? = null
+            val tables = mutableListOf<AutoCloseable>()
             var replicas: NodeReplicas? = null
             var server: Server? = null
 
             try {
                 val identity = options.claimIdentity(database)
                 val splitKeysHash = KeyRange.fingerprint(identity.splitKeys)
-                val peers = KnownPeers(database)
-                knownPeers = peers
+                val peers = KnownPeers(database).also(tables::add)
+                val nodes = StoredNodeList(database, identity).also(tables::add)
+                val upkeep = executors.forUpkeep()
                 val failed = AtomicBoolean()
-                val refusals = PeerRefusals {
-                    val running = checkNotNull(replicas)
-                    if (!running.isStopping && failed.compareAndSet(false, true)) {
-                        logger.error(
-                            "Node {} was refused by a majority of the current voters, because it was replaced or lost its data. Do not start it with this data again. Start the machine as a new node with an empty directory and a new ID if you still need it, and replace the old ID with it if no other node has done so.",
-                            identity.nodeId,
-                        )
-                        running.stop()
+
+                fun stopBecause(reason: String, failure: Throwable? = null) {
+                    val running = replicas ?: return
+                    if (running.isStopping || !failed.compareAndSet(false, true)) return
+
+                    logger.error("node {} is stopping because {}", identity.nodeId, reason, failure)
+                    running.stop()
+                }
+
+                fun learn(list: NodeList) {
+                    try {
+                        nodes.offer(list)
+                    } catch (failure: Exception) {
+                        if (failure !is RocksDBException && failure !is IOException) throw failure
+
+                        stopBecause("it could not store the list of nodes", failure)
                     }
                 }
-                val directory = PeerDirectory(
-                    founders = identity.members,
-                    settings = options.members,
-                    contacts = identity.contacts,
-                    members = { replicas?.joinedMembers() ?: JoinedMembers.NONE },
-                    judges = refusals::judges,
-                    nanoTime = System::nanoTime,
-                )
+
+                val directory = PeerDirectory(identity, options.members, nodes, peers)
                 val transportConnections = PeerConnections(
-                    options.nodeId, identity.instanceId, directory, splitKeysHash, System::nanoTime, peers::get,
-                    onResponse = { peerId, response -> refusals.record(peerId, response.refusal, response.votersList.toPeerAddresses()) },
+                    options.nodeId, identity.instanceId, directory, splitKeysHash, System::nanoTime,
+                    nodes = nodes::current,
+                    onNodeList = ::learn,
                     onDisconnect = { stream -> replicas?.connectionLost(stream) },
                 )
                 connections = transportConnections
@@ -155,26 +167,34 @@ class StoneforgeNode private constructor(
                         database,
                         ReplicaRuntime(executors.forRange(range), transport, clock, random, options.openTelemetry),
                         onRangesAdded,
+                        onDataChanged = { state -> if (range.isCluster) nodes.offer(NodeRecords.read(state)) },
                     )
                 }
                 replicas = running
+                nodes.exclusion?.let(::error)
+                nodes.onChange = {
+                    nodes.exclusion?.let(::stopBecause)
+                    // The thread that brought the list can hold a lock of gRPC.
+                    upkeep.schedule(transportConnections::refresh, 0, TimeUnit.MILLISECONDS)
+                }
                 running.start().join()
 
+                val registry = NodeRegistry(
+                    identity.members,
+                    read = { running.cluster.readState(NodeRecords::read) },
+                    write = running.cluster::write,
+                    onRead = ::learn,
+                )
                 val peerService = PeerService(
                     nodeId = options.nodeId,
-                    founders = identity.members,
                     directory = directory,
-                    knownPeers = peers,
-                    splitKeysHash = splitKeysHash,
-                    voters = { directory.currentMembers().filterKeys(running.voters()::contains) },
-                    description = {
-                        val current = directory.currentMembers()
-                        if (!running.isStopping && identity.nodeId in current) describeCluster(identity, options.members, current, peers::get) else null
-                    },
-                    onStorageFailure = { failure ->
-                        if (!running.isStopping && failed.compareAndSet(false, true)) {
-                            logger.error("node {} is stopping because it could not record a peer", identity.nodeId, failure)
-                            running.stop()
+                    nodes = nodes::current,
+                    onJoin = registry::join,
+                    splitKeys = identity.splitKeys,
+                    onStorageFailure = { failure -> stopBecause("it could not store the list of nodes or a peer", failure) },
+                    onNodeMessage = { _, message ->
+                        when (message) {
+                            is NodeMessage.Nodes -> nodes.offer(message.list)
                         }
                     },
                     receiver = running::receive,
@@ -189,14 +209,13 @@ class StoneforgeNode private constructor(
                 peerServer.start()
                 logger.info("node {} listens for other nodes on {}", options.nodeId, address)
 
-                val upkeep = executors.forUpkeep()
                 val replacement = NodeReplacement(
                     nodeId = identity.nodeId,
                     founders = identity.members,
-                    members = directory::membersForTraffic,
-                    hasMet = { peers[it] != null },
-                    ranges = { running.all },
-                    problemWith = NewNodeCheck(identity.nodeId, identity.instanceId, splitKeysHash)::problemWith,
+                    nodes = nodes::current,
+                    ranges = { listOf(running.cluster) + running.all },
+                    problemWith = NewNodeCheck(identity, splitKeysHash, nodes::current, directory::reachableAddress)::problemWith,
+                    remove = registry::remove,
                     isStopping = { running.isStopping },
                     executor = upkeep,
                     clock = clock,
@@ -208,13 +227,25 @@ class StoneforgeNode private constructor(
                     clock = clock,
                     random = random,
                 )
+                val registration = OwnRegistration(
+                    own = ClusterNode(identity.nodeId, address.unresolved(), identity.instanceId),
+                    nodes = nodes::current,
+                    register = registry::register,
+                    askNode = { id, own ->
+                        directory.reachableAddress(id)?.let { updateAddress(own, it) } ?: CompletableFuture.failedFuture(StoreException.Unavailable())
+                    },
+                    onNodeList = ::learn,
+                    executor = upkeep,
+                )
+                val upkeepTasks = listOf(balancer, registration)
                 running.stopped.thenRun {
                     replacement.close()
-                    balancer.close()
+                    upkeepTasks.forEach(AutoCloseable::close)
                     transportConnections.close()
                     peerServer.shutdownNow()
                 }
                 transportConnections.start(upkeep)
+                registration.start()
                 balancer.start()
 
                 options.autoSplit?.let { settings ->
@@ -229,11 +260,11 @@ class StoneforgeNode private constructor(
                     ).start()
                 }
 
-                return StoneforgeNode(database, executors, transportConnections, peers, running, replacement, balancer, peerServer)
+                return StoneforgeNode(database, executors, transportConnections, peers, nodes, running, replacement, upkeepTasks, peerServer)
             } catch (failure: Throwable) {
                 try {
                     server?.let { stopServer(it, STOP_TIMEOUT_SECONDS) }
-                    release(replicas, executors, connections, knownPeers, database, STOP_TIMEOUT_SECONDS)
+                    release(replicas, executors, connections, tables, database, STOP_TIMEOUT_SECONDS)
                 } catch (cleanupFailure: Exception) {
                     failure.addSuppressed(cleanupFailure)
                 }
@@ -251,7 +282,7 @@ class StoneforgeNode private constructor(
             replicas: NodeReplicas?,
             executors: RangeExecutors,
             connections: PeerConnections?,
-            knownPeers: KnownPeers?,
+            tables: List<AutoCloseable>,
             database: NodeDatabase,
             timeoutSeconds: Long,
         ) {
@@ -266,7 +297,7 @@ class StoneforgeNode private constructor(
 
             // Closing the database under a running task would crash the JVM.
             check(isIdle) { "the node did not stop in time, so its database stays open" }
-            knownPeers?.close()
+            tables.forEach(AutoCloseable::close)
             database.close()
         }
 

@@ -14,7 +14,6 @@ import com.dashbrains.stoneforge.storage.StatePart
 import io.microraft.model.message.InstallSnapshotRequest
 import org.junit.jupiter.api.io.TempDir
 import org.rocksdb.WriteBatch
-import java.net.InetSocketAddress
 import java.nio.file.Path
 import java.util.Random
 import kotlin.io.path.createDirectories
@@ -36,7 +35,7 @@ class DataTransferTest {
     private val loop = EventLoop()
     private var term = 1
     private var isNew = false
-    private val members = GroupMembers(mapOf("n1" to null, "n4" to InetSocketAddress.createUnresolved("n4.example", 7_000)), voting = setOf("n1"))
+    private val members = GroupMembers(setOf("n1", "n4"), voting = setOf("n1"))
     private val sent = mutableListOf<ReplicaMessage>()
     private val targets = mutableListOf<String>()
     private val passedOn = mutableListOf<InstallSnapshotRequest>()
@@ -189,7 +188,7 @@ class DataTransferTest {
         assertEquals(3, received.appliedIndex)
         assertEquals(listOf(8L to bytes("b"), 7L to bytes("m")), received.following.map { it.id to it.start })
         assertEquals(listOf(1L, 1L), received.following.map { it.appliedIndex })
-        assertEquals(listOf(members, members).map { it.addresses }, received.following.map { it.firstMembers?.addresses })
+        assertEquals(listOf(members, members), received.following.map { it.firstMembers })
         assertEquals(received.fileNames.toSet(), behind.receivedDirectory.listDirectoryEntries().map { it.name }.toSet())
     }
 
@@ -221,7 +220,7 @@ class DataTransferTest {
         assertEquals(7L to bytes("m"), upper.id to upper.start)
         assertEquals(false, upper.hasData)
         assertEquals(null, upper.fileName)
-        assertEquals(members.addresses, upper.firstMembers?.addresses)
+        assertEquals(members, upper.firstMembers)
         assertEquals(listOf(received.fileName), new.receivedDirectory.listDirectoryEntries().map { it.name })
     }
 
