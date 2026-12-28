@@ -172,24 +172,6 @@ class PlannerSimulationTest {
         assertTrue(cluster.loop.runUntil(20_000) { cluster.runningNodes.all { it.membership.nodes["n4"]?.isRemoved == true } })
     }
 
-    /** The lost nodes no longer count for the majority that the planner has to reach, because the operator has said that they are gone. */
-    @Test
-    fun `half of the nodes can be removed when they are dead`() = SimulatedCluster(
-        seed = 1, directory, nodeCount = 8, balanceLeaders = true, copies = 3, replaceLostNodesAfter = Duration.ofHours(5),
-    ).use { cluster ->
-        cluster.awaitRegistration()
-        for (key in keys) cluster.store(key)
-        cluster.awaitSpread(cluster.nodeIds.toSet())
-        val (first, second) = cluster.finalReplicas().values.map { copies -> copies.map { it.nodeId }.toSet() }
-        val dead = cluster.nodeIds - first - second + (first - second).first() + (second - first).first()
-        assertEquals(4, dead.size, "the two ranges are on $first and $second")
-        dead.forEach(cluster::lose)
-        for (id in dead) cluster.awaitCall { it.membership.registry.leave(id) }
-
-        cluster.awaitSpread(cluster.nodeIds.toSet())
-        assertTrue(cluster.loop.runUntil(20_000) { cluster.runningNodes.all { node -> dead.all { node.membership.nodes[it]?.isRemoved == true } } })
-    }
-
     @Test
     fun `a founder that is removed before it has registered gives its ranges away first`() = SimulatedCluster(
         seed = 1, directory, nodeCount = 5, splitKeys, balanceLeaders = true, copies = 3, replaceLostNodesAfter = Duration.ofHours(5),

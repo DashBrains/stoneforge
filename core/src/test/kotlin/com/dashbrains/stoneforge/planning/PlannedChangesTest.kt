@@ -253,6 +253,18 @@ class PlannedChangesTest {
         assertEquals(1, plansFor(nodes("a", "b", "c") + mapOf("x" to lost, "y" to lost), ranges).size)
     }
 
+    /** An operator has said that they are gone. If they still counted, removing them could never finish. */
+    @Test
+    fun `lost nodes that leave do not count for the majority`() {
+        val gone = NodeView(NodeState.LEAVING, NodeHealth.LOST)
+        val ranges = listOf(range(1, "a", "b", "x"), range(2, "b", "c", "y"), range(3, "a", "c", "z"))
+
+        val plans = plansFor(nodes("a", "b", "c") + mapOf("x" to gone, "y" to gone, "z" to gone), ranges)
+
+        assertEquals(setOf(Replacement("x", "c"), Replacement("y", "a"), Replacement("z", "b")), plans.map { it.second }.toSet())
+        assertEquals(emptyList(), plansFor(nodes("a", "b") + mapOf("x" to gone, "y" to down, "z" to lost), listOf(range(1, "a", "b", "x"))))
+    }
+
     private fun nodes(vararg ids: String): Map<String, NodeView> = ids.associateWith { up }
 
     private fun range(id: Long, vararg voters: String, learners: Set<String> = emptySet(), size: Long = 0) = RangeView(id, voters.toSet(), learners, size)
