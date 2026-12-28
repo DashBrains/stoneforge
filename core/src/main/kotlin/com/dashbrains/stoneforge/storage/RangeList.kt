@@ -10,13 +10,13 @@ import java.nio.ByteBuffer
 
 private val PREFIX = "range/".encodeToByteArray()
 
-/** A range on this node. While it [isHalfReplaced], nobody may use its data. A node that joined later has none at first. */
+/** A range on this node. While it [isHalfReplaced], nobody may use its data. A node that became a member later has none at first. */
 internal data class LocalRange(val range: KeyRange, val isHalfReplaced: Boolean)
 
 /**
- * The ranges of a node, one record for each. Together they hold every key. Every change is a single
- * batch, so each snapshot of the database shows a complete list. [KeyRange.CLUSTER] has a record as well,
- * but [read] leaves it out, because it holds no key of the store.
+ * The ranges of a node, one record for each. There are gaps between them if other nodes hold the rest. Every
+ * change is a single batch, so each snapshot of the database shows a complete list. If the node holds
+ * [KeyRange.CLUSTER], that has a record as well, but [read] leaves it out, because it holds no key of the store.
  */
 internal object RangeList {
 
@@ -29,8 +29,13 @@ internal object RangeList {
         batch.put(database.metadata, keyOf(range.id), record.build().toByteArray())
     }
 
-    fun isHalfReplaced(database: NodeDatabase, range: KeyRange): Boolean =
-        database.rocks.get(database.metadata, keyOf(range.id))?.let { RangeRecord.parseFrom(it).halfReplaced } ?: false
+    /** Whether this node has a record of [range]. */
+    fun holds(database: NodeDatabase, range: KeyRange): Boolean = record(database, range) != null
+
+    fun isHalfReplaced(database: NodeDatabase, range: KeyRange): Boolean = record(database, range)?.halfReplaced ?: false
+
+    private fun record(database: NodeDatabase, range: KeyRange): RangeRecord? =
+        database.rocks.get(database.metadata, keyOf(range.id))?.let(RangeRecord::parseFrom)
 
     /** Returns the ranges in key order, as they were at [snapshot] or as they are now. */
     fun read(database: NodeDatabase, snapshot: Snapshot? = null): List<LocalRange> {
@@ -53,7 +58,7 @@ internal object RangeList {
         }
 
         ranges.removeAll { it.range.isCluster }
-        return ranges.sortedBy { it.range.start }.also { requireComplete(it.map(LocalRange::range)) }
+        return ranges.sortedBy { it.range.start }.also { requireDisjoint(it.map(LocalRange::range)) }
     }
 
     private fun keyOf(id: Long): ByteArray = ByteBuffer.allocate(PREFIX.size + Long.SIZE_BYTES).put(PREFIX).putLong(id).array()
@@ -66,12 +71,11 @@ internal object RangeList {
         return LocalRange(KeyRange(id, Bytes.of(record.start.toByteArray()), end), record.halfReplaced)
     }
 
-    /** A gap would leave a key without a range, and two ranges with the same key would both change it. */
-    private fun requireComplete(ranges: List<KeyRange>) {
-        val followEachOther = ranges.zipWithNext().all { (range, next) -> range.end == next.start }
-
-        check(followEachOther && ranges.firstOrNull()?.start == Bytes.EMPTY && ranges.last().end == null) {
-            "the list of ranges is damaged: the ranges do not follow each other"
+    /** Two local ranges cannot apply changes to the same key. */
+    private fun requireDisjoint(ranges: List<KeyRange>) {
+        check(ranges.all { it.end == null || it.start < it.end } &&
+            ranges.zipWithNext().all { (range, next) -> range.end?.let { it <= next.start } == true }) {
+            "the list of ranges is damaged: the ranges overlap or have invalid bounds"
         }
     }
 }

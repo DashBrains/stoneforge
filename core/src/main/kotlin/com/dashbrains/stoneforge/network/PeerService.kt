@@ -1,6 +1,5 @@
 package com.dashbrains.stoneforge.network
 
-import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.network.proto.JoinRequest
 import com.dashbrains.stoneforge.network.proto.JoinResponse
 import com.dashbrains.stoneforge.network.proto.PeerEnvelope
@@ -10,7 +9,7 @@ import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.range.JoinRefused
 import com.dashbrains.stoneforge.storage.ClusterNode
-import com.dashbrains.stoneforge.storage.KeyRange
+import com.dashbrains.stoneforge.storage.NodeIdentity
 import com.dashbrains.stoneforge.storage.NodeList
 import com.dashbrains.stoneforge.storage.addressOf
 import io.grpc.Status
@@ -40,17 +39,18 @@ internal fun interface PeerMessageReceiver {
  * of collecting them in its own memory.
  */
 internal class PeerService(
-    private val nodeId: String,
     private val directory: PeerDirectory,
     private val nodes: () -> NodeList,
     /** Adds a node to the list and passes on the answer, or a [JoinRefused]. After any other failure the node may ask again. */
     private val onJoin: (ClusterNode) -> CompletableFuture<NodeList>,
-    private val splitKeys: List<Bytes>,
+    private val identity: NodeIdentity,
     private val onStorageFailure: (Exception) -> Unit,
     private val maxUnhandledBytes: Int = MAX_UNHANDLED_BYTES,
     private val onNodeMessage: (String, NodeMessage) -> Unit,
     private val receiver: PeerMessageReceiver,
 ) : PeerGrpc.PeerImplBase() {
+
+    private val nodeId = identity.nodeId
 
     override fun join(request: JoinRequest, responses: StreamObserver<JoinResponse>) {
         val address = try {
@@ -65,7 +65,7 @@ internal class PeerService(
         onJoin(ClusterNode(request.nodeId, address, request.instanceId)).whenComplete { answer, failure ->
             when (failure) {
                 null -> {
-                    responses.onNext(JoinAnswer(directory.founderAddresses(), splitKeys, answer).toResponse())
+                    responses.onNext(JoinAnswer(directory.founderAddresses(), identity.splitKeys, identity.copies, answer).toResponse())
                     responses.onCompleted()
                 }
                 is JoinRefused -> responses.onError(Status.FAILED_PRECONDITION.withDescription(failure.message).asException())
@@ -82,8 +82,8 @@ internal class PeerService(
         return Receiver(stream)
     }
 
-    /** See [PeerEnvelope.getSplitKeysHash]. */
-    private val splitKeysHash = KeyRange.fingerprint(splitKeys)
+    /** See [PeerEnvelope.getPlacementHash]. */
+    private val placementHash = identity.placementHash()
 
     private inner class Receiver(private val stream: ServerCallStreamObserver<SendResponse>) : StreamObserver<PeerEnvelope> {
         private val window = ReceiveWindow(maxUnhandledBytes) { stream.request(1) }
@@ -95,8 +95,8 @@ internal class PeerService(
             if (envelope.to != nodeId) {
                 return reject("node $nodeId got a message from ${envelope.from} to ${envelope.to}, check the member addresses")
             }
-            if (envelope.splitKeysHash != splitKeysHash) {
-                return reject("node $nodeId got a message from ${envelope.from}, which has other split keys in its settings")
+            if (envelope.placementHash != placementHash) {
+                return reject("node $nodeId got a message from ${envelope.from}, which has other split keys, copies or founders in its settings")
             }
             if (envelope.instanceId == 0L) {
                 return reject("node $nodeId got a message from ${envelope.from} without an instance ID")

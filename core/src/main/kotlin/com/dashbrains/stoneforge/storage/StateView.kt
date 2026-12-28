@@ -6,7 +6,7 @@ import com.dashbrains.stoneforge.entrySize
 import org.rocksdb.ReadOptions
 import org.rocksdb.Snapshot
 
-/** Stands for a range that a node knows but holds no data of. Every range that a split created has a higher index. */
+/** The index of a range before its first entry. A node that has just become a member holds no data then. */
 internal const val NO_DATA_INDEX = 0L
 
 /** The data of consecutive [ranges] as it was at one moment. Later changes do not show. */
@@ -14,8 +14,6 @@ internal class StateView private constructor(
     private val database: NodeDatabase,
     private val snapshot: Snapshot,
     private val ranges: List<KeyRange>,
-    /** Whether the ranges after the first one show without their data. */
-    private val onlyFirstRange: Boolean,
 ) : AutoCloseable {
 
     /**
@@ -30,8 +28,6 @@ internal class StateView private constructor(
         ReadOptions().setSnapshot(snapshot).use { options ->
             val firstMembers = GroupMembers.readFirst(database, range, options)
             val nextRangeStart = range.end.takeIf { range !== ranges.last() }
-            if (onlyFirstRange && range !== ranges.first()) return StatePart(range.id, NO_DATA_INDEX, entries, nextRangeStart, firstMembers)
-
             val appliedIndex = AppliedState.readAppliedIndex(database, range, options)
 
             database.rocks.newIterator(database.dataOf(range), options).use { iterator ->
@@ -51,7 +47,7 @@ internal class StateView private constructor(
                 iterator.status()
             }
 
-            return StatePart(range.id, appliedIndex, entries, nextRangeStart, firstMembers)
+            return StatePart(range.id, appliedIndex, entries, nextRangeStart, firstMembers, viewEnd = range.end.takeIf { nextRangeStart == null })
         }
     }
 
@@ -60,21 +56,26 @@ internal class StateView private constructor(
     companion object {
         /**
          * Pins the data of [range] and of the ranges after it, up to [end]. Returns `null` if this node
-         * cannot tell the state of all these keys, because it replaces the data of one of the ranges or
-         * has not applied the split at [end].
+         * cannot tell the state of all these keys, because it replaces the data of one of the ranges, does not
+         * hold one of them, or has not applied the split at [end].
+         *
+         * With [onlyThisRange], the view holds nothing but [range], even if that ends before [end] by now.
          */
-        fun open(database: NodeDatabase, range: KeyRange, end: Bytes?, onlyFirstRange: Boolean = false): StateView? {
+        fun open(database: NodeDatabase, range: KeyRange, end: Bytes?, onlyThisRange: Boolean = false): StateView? {
             val snapshot = database.openSnapshot()
             val ranges = mutableListOf<KeyRange>()
 
             try {
                 val stored = if (range.isCluster) listOf(LocalRange(range, RangeList.isHalfReplaced(database, range))) else RangeList.read(database, snapshot)
+                var expectedStart = range.start
                 for ((next, isHalfReplaced) in stored) {
                     if (next.start < range.start) continue
-                    if (isHalfReplaced) break
+                    if (isHalfReplaced || next.start != expectedStart || ranges.isEmpty() && next.id != range.id) break
+                    if (end != null && (next.end == null || next.end > end)) break
 
                     ranges += next
-                    if (next.end == end) return StateView(database, snapshot, ranges, onlyFirstRange)
+                    if (next.end == end || onlyThisRange) return StateView(database, snapshot, ranges)
+                    expectedStart = next.end ?: break
                 }
             } catch (failure: Throwable) {
                 database.releaseSnapshot(snapshot)
@@ -98,4 +99,6 @@ internal data class StatePart(
     val nextKey: Bytes?,
     /** Who kept the range when a split created it, or `null` for the nodes that created the cluster. */
     val firstMembers: GroupMembers? = null,
+    /** In the last part, where the last range of the view ends. It is `null` if that range has no end. */
+    val viewEnd: Bytes? = null,
 )

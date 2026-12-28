@@ -20,17 +20,17 @@ import kotlin.test.fail
 private const val FAULT_COUNT = 10
 
 /**
- * Runs three nodes in separate processes and stops, kills and freezes them while clients use them.
+ * Runs nodes in separate processes and stops, kills and freezes them while clients use them. Three of them keep each range.
  * A subclass decides what runs in the processes, so every way to run a node passes the same test.
  *
  * A killed process loses what it holds in memory, but the operating system still writes what the
  * process handed to it. Only `ClusterSimulationTest` covers a machine that loses power.
  */
-abstract class ProcessClusterTest {
+abstract class ProcessClusterTest(nodeCount: Int = 3) {
 
     /** A low snapshot count makes a restarted node fetch data instead of log entries now and then. */
     protected val snapshotEntryCount = 200
-    protected val ids = listOf("n1", "n2", "n3")
+    protected val ids = (1..nodeCount).map { "n$it" }
 
     /** Where the ranges start at first. A write of the clients can lie in one of them or cross both. */
     protected val splitKeys = listOf("b", "x").map(Bytes::ofUtf8)
@@ -84,8 +84,8 @@ abstract class ProcessClusterTest {
         repeat(FAULT_COUNT, ::causeFault)
         stopWrites()
 
-        // Any two nodes are a majority, so each pair must know every acknowledged write. A new write
-        // could cover up a lost one, so there are none by now.
+        // Any two of the nodes that keep a range are a majority, so each pair must know every acknowledged write.
+        // A new write could cover up a lost one, so there are none by now.
         for (id in ids) {
             end(id, NodeProcess::kill)
             awaitReadOfEverything()

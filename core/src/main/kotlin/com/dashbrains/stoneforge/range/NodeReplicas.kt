@@ -2,16 +2,26 @@ package com.dashbrains.stoneforge.range
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.KeyValueStore
+import com.dashbrains.stoneforge.Write
+import com.dashbrains.stoneforge.WriteResult
+import com.dashbrains.stoneforge.network.NodeMessage
 import com.dashbrains.stoneforge.raft.PeerStream
+import com.dashbrains.stoneforge.raft.RangeStore
+import com.dashbrains.stoneforge.raft.Replacement
+import com.dashbrains.stoneforge.raft.ReplacementStep
 import com.dashbrains.stoneforge.raft.Replica
 import com.dashbrains.stoneforge.raft.ReplicaMessage
+import com.dashbrains.stoneforge.raft.refusal
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.NodeIdentity
+import com.dashbrains.stoneforge.storage.NodeList
 import com.dashbrains.stoneforge.storage.RangeList
+import org.rocksdb.RocksDBException
 import org.slf4j.LoggerFactory
 import java.util.TreeMap
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.RejectedExecutionException
 
 private val logger = LoggerFactory.getLogger(NodeReplicas::class.java)
 
@@ -21,12 +31,19 @@ internal fun interface ReplicaOpener {
 }
 
 /**
- * The replicas of all ranges on one node. They take part in the cluster together. If one stops, for
- * example because its storage failed, the others stop as well. A split adds a replica.
+ * The replicas of one node, one for each range that it holds. They take part in the cluster together. If one
+ * stops, for example because its storage failed, the others stop as well. A split adds a replica, and so does
+ * a report that this node has become a member of another range.
  *
- * The [cluster] range stays apart, because it holds no keys of applications.
+ * The internal range has its replica in [cluster], apart from the others, because it holds no keys of applications.
  */
-internal class NodeReplicas private constructor(private val nodeId: String, ranges: List<KeyRange>, private val opener: ReplicaOpener) {
+internal class NodeReplicas private constructor(
+    private val nodeId: String,
+    private val database: NodeDatabase,
+    ranges: List<KeyRange>,
+    private val runtime: RangeRuntime,
+    private val opener: ReplicaOpener,
+) {
 
     /** Guards the change of [table] together with [isStopping]. */
     private val lock = Any()
@@ -38,11 +55,12 @@ internal class NodeReplicas private constructor(private val nodeId: String, rang
     @Volatile
     private var table = ReplicaTable(ranges.map { opener.open(it, ::add) })
 
-    /** The replica of [KeyRange.CLUSTER], which holds the list of the nodes. */
-    val cluster: Replica = opener.open(KeyRange.CLUSTER) { error("nothing can split the cluster range") }
+    private val routing = RangeRouting(nodeId, runtime, replicas = { if (isStopping) emptyList() else table.everything }, onTick = ::addMissing)
+    val locations: RangeLocations get() = routing.locations
+    private val missing = MissingReplicas(nodeId, locations)
 
-    /** Sends each call to its range. */
-    val store: KeyValueStore = RangedStore { key -> table.holderOf(key) }
+    /** Sends each call to its range, wherever that is. A node that has just started may have to wait until it hears of the ranges elsewhere. */
+    val store: KeyValueStore = RangedStore(runtime.clock, routing.pending, ::rangeOf)
 
     /** Completes when no replica takes part in the cluster anymore, whether [stop] or a failure caused it. */
     val stopped = CompletableFuture<Unit>()
@@ -50,54 +68,110 @@ internal class NodeReplicas private constructor(private val nodeId: String, rang
     /** In the order of their keys. */
     val ranges: List<KeyRange> get() = all.map(Replica::range)
 
-    /** In the order of their keys. */
+    /** In the order of their keys, without the internal range. */
     val all: List<Replica> get() = table.replicas
+
+    /** The replica of [KeyRange.CLUSTER], which holds the list of the nodes, if this node has one. */
+    val cluster: Replica? get() = table.cluster
 
     /** A snapshot for upkeep. It includes ranges added by splits. */
     fun activeReplicas(): List<Replica> = if (isStopping) emptyList() else all
 
     init {
-        (all + cluster).forEach(::stopAllAfter)
+        table.everything.forEach(::stopAllAfter)
     }
 
-    operator fun get(rangeId: Long): Replica = checkNotNull(find(rangeId)) { "node $nodeId has no range ${KeyRange.labelOf(rangeId)}" }
+    operator fun get(rangeId: Long): Replica = checkNotNull(table.find(rangeId)) { "node $nodeId has no range ${KeyRange.labelOf(rangeId)}" }
+
+    /** A call goes to another node if the replica here cannot serve. The other one answers by itself and never passes the call on. */
+    private fun rangeOf(key: Bytes): RangeStore? {
+        val local = table.holderOf(key)
+        if (local != null && local.canServe) return local
+
+        return locations.rangeOf(key)?.let { routing.rangeAt(it.range) }
+    }
+
+    /** A strong read of the list of nodes, whichever nodes hold it. */
+    fun readNodes(): CompletableFuture<NodeList> = servingCluster()?.readNodes() ?: routing.readNodes()
+
+    /** Changes the list of nodes, whichever nodes hold it. */
+    fun writeNodes(write: Write): CompletableFuture<WriteResult> = (servingCluster() ?: routing.rangeAt(KeyRange.CLUSTER)).write(write)
+
+    private fun servingCluster(): Replica? = cluster?.takeIf(Replica::canServe)
+
+    /** Asks the leader of a range, on whichever node, to take one step of [replacement]. */
+    fun advance(rangeId: Long, replacement: Replacement): CompletableFuture<ReplacementStep> =
+        table.find(rangeId)?.takeIf(Replica::canServe)?.advance(replacement) ?: routing.advance(rangeId, replacement)
 
     /** Completes when every replica has recovered from what is on the disk. */
-    fun start(): CompletableFuture<Unit> = allOf((all + cluster).map(Replica::start))
+    fun start(): CompletableFuture<Unit> = allOf(table.everything.map(Replica::start)).thenApply { routing.start() }
 
     /** Stops taking part in the cluster. The caller still owns the database and closes it afterwards. */
     fun stop(): CompletableFuture<Unit> {
         val current = synchronized(lock) {
             isStopping = true
-            table.replicas
+            table
         }
 
+        routing.close()
+
         // One of them can still have applied a split before it stopped.
-        return allOf((current + cluster).map(Replica::stop)).thenCompose { if (table.replicas.size > current.size) stop() else CompletableFuture.completedFuture(Unit) }
+        return allOf(current.everything.map(Replica::stop)).thenCompose {
+            if (table !== current) stop() else CompletableFuture.completedFuture(Unit)
+        }.thenApply {
+            stopped.complete(Unit)
+        }
     }
+
+    /** Takes a message for this node as a whole. */
+    fun receive(sender: String, message: NodeMessage) = routing.receive(sender, message)
 
     /**
      * Calls [onHandled] once the replica of the range has handled [message], or at once if there is
      * none. That is normal right after a split, until this node has applied it as well.
      */
     fun receive(sender: String, rangeId: Long, message: ReplicaMessage, onHandled: () -> Unit) {
-        val replica = find(rangeId)
+        if (message is ReplicaMessage.Call && routing.awaits(message)) return routing.receive(sender, rangeId, message, onHandled)
+
+        val replica = table.find(rangeId)
         if (replica == null) {
-            logger.debug("node {} dropped a message from {} for range {}, which it does not have", nodeId, sender, KeyRange.labelOf(rangeId))
+            message.refusal()?.let { runtime.send(sender, rangeId, it) }
             return onHandled()
         }
 
-        replica.receive(sender, message)
-        replica.afterEarlierTasks(onHandled)
+        try {
+            replica.receive(sender, message)
+        } catch (_: RejectedExecutionException) {
+            message.refusal()?.let { runtime.send(sender, rangeId, it) }
+            return onHandled()
+        }
+        try {
+            replica.afterEarlierTasks(onHandled)
+        } catch (_: RejectedExecutionException) {
+            // The request was already queued and may have taken effect.
+            onHandled()
+        }
     }
 
     fun connectionLost(stream: PeerStream) {
-        if (isStopping) return
-
-        for (replica in all + cluster) replica.connectionLost(stream)
+        routing.connectionLost(stream)
+        if (!isStopping) table.everything.forEach { it.connectionLost(stream) }
     }
 
-    private fun find(rangeId: Long): Replica? = if (rangeId == KeyRange.CLUSTER.id) cluster else table.find(rangeId)
+    /** Creates the replicas of the ranges that this node has become a member of. Their leaders then send the data. */
+    private fun addMissing() {
+        if (isStopping) return
+        val missing = missing.find { table.everything.map(Replica::range) }
+        if (missing.isEmpty()) return
+
+        try {
+            MissingReplicas.store(database, missing)
+            add(missing.map(RangeHolding::range))
+        } catch (failure: RocksDBException) {
+            logger.error("node {} could not store a new range and stops", nodeId, failure)
+            stop()
+        }
+    }
 
     /** Runs while the replica that was cut applies the split, so it must not wait for the new ones. */
     private fun add(ranges: List<KeyRange>) {
@@ -122,15 +196,16 @@ internal class NodeReplicas private constructor(private val nodeId: String, rang
     }
 
     private fun stopAllAfter(replica: Replica) {
-        replica.stopped.thenRun { stop().whenComplete { _, _ -> stopped.complete(Unit) } }
+        replica.stopped.thenRun { stop() }
     }
 
     companion object {
         /** Opens every range that [database] holds. Fails if it belongs to another identity. A new database gets the ranges of [identity]. */
-        fun open(identity: NodeIdentity, database: NodeDatabase, opener: ReplicaOpener): NodeReplicas {
+        fun open(identity: NodeIdentity, database: NodeDatabase, runtime: RangeRuntime, opener: ReplicaOpener): NodeReplicas {
             identity.claim(database)
+            val ranges = RangeList.read(database).map { it.range } + listOf(KeyRange.CLUSTER).filter { RangeList.holds(database, it) }
 
-            return NodeReplicas(identity.nodeId, RangeList.read(database).map { it.range }, opener)
+            return NodeReplicas(identity.nodeId, database, ranges, runtime, opener)
         }
 
         private fun allOf(futures: List<CompletableFuture<Unit>>): CompletableFuture<Unit> =
@@ -139,15 +214,17 @@ internal class NodeReplicas private constructor(private val nodeId: String, rang
 }
 
 /** Finds a replica by a key or by the ID of its range. It never changes, so that any thread can use it. */
-private class ReplicaTable(val replicas: List<Replica>) {
+private class ReplicaTable(val everything: List<Replica>) {
+
+    val cluster = everything.find { it.range.isCluster }
+    val replicas = everything.filterNot { it.range.isCluster }.sortedBy { it.range.start }
 
     private val byStart = replicas.associateByTo(TreeMap()) { it.range.start }
-    private val byId = replicas.associateBy { it.range.id }
+    private val byId = everything.associateBy { it.range.id }
 
     fun find(rangeId: Long): Replica? = byId[rangeId]
 
-    /** The replica can have lost the key to a split since this table was made. */
-    fun holderOf(key: Bytes): Replica = byStart.floorEntry(key).value
+    fun holderOf(key: Bytes): Replica? = byStart.floorEntry(key)?.value?.takeIf { key in it.range }
 
-    operator fun plus(added: List<Replica>) = ReplicaTable((replicas + added).sortedBy { it.range.start })
+    operator fun plus(added: List<Replica>) = ReplicaTable(everything + added)
 }

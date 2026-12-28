@@ -21,8 +21,10 @@ import com.dashbrains.stoneforge.raft.snapshotOffer
 import com.dashbrains.stoneforge.raft.testMembers
 import com.dashbrains.stoneforge.raft.toGroupMembers
 import com.dashbrains.stoneforge.raft.toView
+import com.dashbrains.stoneforge.range.RangeHolding
 import com.dashbrains.stoneforge.storage.ClusterNode
 import com.dashbrains.stoneforge.storage.GroupMembers
+import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeList
 import com.dashbrains.stoneforge.storage.StatePart
 import com.google.protobuf.ByteString
@@ -36,6 +38,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -132,10 +135,11 @@ class PeerMessageCodecTest {
         val entries = listOf(Entry(Bytes.EMPTY, key), Entry(key, Bytes.EMPTY))
         val messages = listOf(
             ReplicaMessage.DataRequest(-1, key, end = key),
-            ReplicaMessage.DataRequest(-1, Bytes.EMPTY, end = null, onlyFirstRange = true),
+            ReplicaMessage.DataRequest(-1, Bytes.EMPTY, end = null, onlyThisRange = true),
             ReplicaMessage.Data(-1, viewId = -2, key, StatePart(-1, 5, entries, nextKey = key)),
             ReplicaMessage.Data(1, viewId = 2, Bytes.EMPTY, StatePart(1, 5, emptyList(), nextKey = null)),
             ReplicaMessage.Data(1, viewId = 2, key, StatePart(1, 0, emptyList(), nextKey = null, firstMembers = members)),
+            ReplicaMessage.Data(1, viewId = 2, key, StatePart(1, 5, emptyList(), nextKey = null, viewEnd = key)),
             ReplicaMessage.DataExpired(Long.MIN_VALUE),
         )
 
@@ -192,8 +196,9 @@ class PeerMessageCodecTest {
             ReplacementStep.Remove("n3"),
             ReplacementStep.Wait("n4 does not have the data yet"),
             ReplacementStep.Refused("both n3 and n4 already vote in this range"),
-            ReplacementStep.Done,
-            ReplacementStep.NotReplaced(setOf("n1", "n2", "n9")),
+            ReplacementStep.Done(end = null),
+            ReplacementStep.Done(end = Bytes.EMPTY),
+            ReplacementStep.Done(end = key),
         )
 
         assertEquals(request, overTheNetwork(request))
@@ -242,6 +247,27 @@ class PeerMessageCodecTest {
         assertEquals(message, NodeMessageCodec.decode(encoded))
         assertEquals(null, NodeMessageCodec.decode(PeerMessageCodec.encode(0, ReplicaMessage.DataExpired(1))))
         assertFailsWith<IllegalArgumentException> { PeerMessageCodec.decode("n1", encoded) }
+    }
+
+    @Test
+    fun `keeps every field of a report and of its acknowledgment`() {
+        val learning = GroupMembers(setOf("n1", "n2", "n4"), voting = setOf("n1", "n2"))
+        val reports = listOf(
+            RangeHolding(KeyRange.CLUSTER, 7, members, learning, membersIndex = 5, leader = "n1", term = 3),
+            RangeHolding(KeyRange(Long.MIN_VALUE, key, end = null), 0, learning, members, membersIndex = 0, leader = null, term = 0),
+            RangeHolding(KeyRange(2, Bytes.EMPTY, key), Long.MAX_VALUE, members, members, membersIndex = 9, leader = "n2", term = 1),
+        )
+        val messages = listOf(
+            NodeMessage.Holdings(incarnation = -1, revision = 4, part = 1, parts = 3, full = true, reports),
+            NodeMessage.Holdings(incarnation = 1, revision = 5, part = 0, parts = 1, full = false, emptyList(), removed = setOf(-1, 0)),
+            NodeMessage.HoldingsAck(incarnation = -1, revision = 4),
+        )
+
+        for (message in messages) {
+            val encoded = PeerMessage.parseFrom(NodeMessageCodec.encode(message).toByteArray())
+            assertEquals(message, NodeMessageCodec.decode(encoded))
+            assertFalse(message.isForAnyone, "a stranger could say where the ranges are")
+        }
     }
 
     private fun overTheNetwork(message: ReplicaMessage): ReplicaMessage =

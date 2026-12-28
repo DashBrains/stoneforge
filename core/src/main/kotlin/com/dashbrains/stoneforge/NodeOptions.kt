@@ -3,15 +3,17 @@ package com.dashbrains.stoneforge
 import com.dashbrains.stoneforge.network.JoinAnswer
 import com.dashbrains.stoneforge.network.joinCluster
 import com.dashbrains.stoneforge.storage.ClusterNode
+import com.dashbrains.stoneforge.storage.DEFAULT_COPIES
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.NodeIdentity
+import com.dashbrains.stoneforge.storage.requireValidCopies
 import com.dashbrains.stoneforge.storage.unresolved
 import io.opentelemetry.api.OpenTelemetry
 import java.net.InetSocketAddress
 import java.nio.file.Path
 
-/** The settings of one node. The nodes that create a cluster need the same [members], [splitKeys] and [autoSplit]. */
+/** The settings of one node. The nodes that create a cluster need the same [members], [splitKeys], [copies] and [autoSplit]. */
 data class NodeOptions(
     val nodeId: String,
     /**
@@ -37,14 +39,21 @@ data class NodeOptions(
     /**
      * The address of any running member, for a new node. The member adds the node to the list of nodes when the
      * node starts with an empty [dataDirectory], and is not asked again later. That needs a majority of the
-     * cluster. The node holds no data until [StoneforgeNode.replaceNode] gives it the place of a dead one.
+     * cluster. The node holds no data until [StoneforgeNode.replaceNode] gives it the place of a dead one. It
+     * accepts every call meanwhile and passes it on. The node takes [splitKeys] and [copies] from the cluster.
      */
     val joinThrough: InetSocketAddress? = null,
+    /**
+     * How many nodes keep each range. The number must be odd, and it cannot change once the cluster has been created.
+     * A cluster with more [members] spreads the ranges over them. With fewer, each node keeps everything.
+     */
+    val copies: Int = DEFAULT_COPIES,
 ) {
     init {
         require(members.keys.none(String::isBlank)) { "a node ID cannot be blank" }
         require(nodeId in members) { "node $nodeId is not one of the members ${members.keys}" }
         require(snapshotEntryCount > 0) { "a snapshot needs at least one entry, got $snapshotEntryCount" }
+        requireValidCopies(copies)
         require(joinThrough == null || splitKeys.isEmpty()) { "a node that joins a cluster gets the first split keys from it" }
         KeyRange.requireValid(splitKeys)
     }
@@ -60,7 +69,7 @@ data class NodeOptions(
             check(!NodeIdentity.isJoining(database, nodeId)) {
                 "node $nodeId began to join a cluster with this data, so it needs the address of a running member to go on"
             }
-            return NodeIdentity(nodeId, members.keys, splitKeys.toList(), founderAddresses = members).claim(database)
+            return NodeIdentity(nodeId, members.keys, splitKeys.toList(), founderAddresses = members, copies = copies).claim(database)
         }
 
         // On the disk before the cluster hears of it, or a crash could leave a registered node that no disk has.

@@ -15,7 +15,7 @@ private val logger = LoggerFactory.getLogger(RangeExecutors::class.java)
 /**
  * Gives each range of a node a virtual thread, which runs the tasks of the range in order. While a
  * range waits for the disk, the others continue. All ranges share one timer for delayed tasks.
- * Upkeep of the whole node has a thread of its own.
+ * Upkeep of the whole node has a thread of its own, and so do the calls for ranges on other nodes.
  *
  * MicroRaft's own executor keeps running delayed tasks after its shutdown, when the database may be
  * closed. This one does not.
@@ -31,6 +31,9 @@ internal class RangeExecutors(private val nodeId: String) {
     /** A platform thread, because upkeep can read much data. A virtual thread does not make room for the ranges meanwhile. */
     private val upkeep by lazy { RangeExecutor("stoneforge-$nodeId-upkeep", Thread.ofPlatform().daemon()).also(executors::add) }
 
+    /** Apart from the upkeep, which can take long, because calls wait for it. */
+    private val routing by lazy { RangeExecutor("stoneforge-$nodeId-routing").also(executors::add) }
+
     /** Whether the caller is a task of this node, or a callback that one of its tasks completed. */
     val isCurrentThread: Boolean get() = executors.any { it.isCurrentThread }
 
@@ -39,6 +42,9 @@ internal class RangeExecutors(private val nodeId: String) {
 
     /** Returns the one executor for work that belongs to no single range. */
     fun forUpkeep(): RaftNodeExecutor = upkeep
+
+    /** Returns the one executor for the calls to ranges on other nodes and for the reports about ranges. */
+    fun forRouting(): RaftNodeExecutor = routing
 
     /** Runs the tasks already queued and returns whether they finished in time. */
     fun shutdown(timeoutSeconds: Long): Boolean {

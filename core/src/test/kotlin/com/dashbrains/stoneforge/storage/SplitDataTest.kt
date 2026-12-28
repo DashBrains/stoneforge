@@ -121,17 +121,6 @@ class SplitDataTest {
         checkNotNull(state.openView(bytes("m"))).close()
     }
 
-    /** Another node that missed the split would otherwise replace its own keys with nothing. */
-    @Test
-    fun `a node does not pass on a range whose data it has not received yet`() {
-        state.replaceWith(file = null, index = 20, listOf(ReceivedRange(upper.id, upper.start, NO_DATA_INDEX, fileName = null, members)))
-
-        assertEquals(listOf(upper), added)
-        assertEquals(null, state.openView(end = null))
-        checkNotNull(state.openView(upper.start)).close()
-        assertFailsWith<IllegalStateException>("a missing key is not an absent one") { AppliedState(database, upper).get(bytes("m")) }
-    }
-
     @Test
     fun `data from after two splits replaces everything and brings the new ranges`() {
         val received = receive()

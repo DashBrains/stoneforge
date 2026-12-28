@@ -44,16 +44,24 @@ class ServerConfigTest {
     }
 
     @Test
-    fun `a joining server must declare just its own member and take its split keys from the cluster`() {
+    fun `a joining server must declare just its own member and take its split keys and copies from the cluster`() {
         val settings = listOf(
             "member.n2=localhost:9001" to "'member.n1'",
             "node.id=n2" to "'member.n2'",
             "split.keys=k" to "'split.keys'",
+            "copies=3" to "'copies'",
         )
         for ((line, key) in settings) {
             val failure = assertFailsWith<IllegalArgumentException> { load("join.address=seed:9100\n$line") }
             assertContains(checkNotNull(failure.message), key)
         }
+    }
+
+    @Test
+    fun `keeps three copies unless the settings say otherwise`() {
+        assertEquals(3, load("").node.copies)
+        assertEquals(5, load("copies=5").node.copies)
+        for (invalid in listOf("0", "2", "-3", "three", "3.0")) assertFailsWith<IllegalArgumentException>(invalid) { load("copies=$invalid") }
     }
 
     @Test

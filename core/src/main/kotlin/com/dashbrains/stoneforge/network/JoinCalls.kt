@@ -25,19 +25,20 @@ private const val JOIN_TIMEOUT_SECONDS = 15L
 private const val JOIN_RETRY_MILLIS = 100L
 
 /** What a new node needs to know about the cluster before it can start. The [nodes] contain the new node. */
-internal class JoinAnswer(val founders: Map<String, InetSocketAddress?>, val splitKeys: List<Bytes>, val nodes: NodeList) {
+internal class JoinAnswer(val founders: Map<String, InetSocketAddress?>, val splitKeys: List<Bytes>, val copies: Int, val nodes: NodeList) {
 
     fun toResponse(): JoinResponse = JoinResponse.newBuilder()
         .addAllFounders(founders.toPeerRecords())
         .addAllSplitKeys(splitKeys.map { ByteString.copyFrom(it.toByteArray()) })
+        .setCopies(copies)
         .setNodeList(nodes.toRecord())
         .build()
 
-    fun identityOf(node: ClusterNode) = NodeIdentity(node.id, founders.keys, splitKeys, node.instanceId, founders)
+    fun identityOf(node: ClusterNode) = NodeIdentity(node.id, founders.keys, splitKeys, node.instanceId, founders, copies)
 
     companion object {
         fun of(response: JoinResponse) = JoinAnswer(
-            response.foundersList.toPeerAddresses(), response.splitKeysList.map { Bytes.of(it.toByteArray()) }, NodeList.of(response.nodeList),
+            response.foundersList.toPeerAddresses(), response.splitKeysList.map { Bytes.of(it.toByteArray()) }, response.copies, NodeList.of(response.nodeList),
         )
     }
 }

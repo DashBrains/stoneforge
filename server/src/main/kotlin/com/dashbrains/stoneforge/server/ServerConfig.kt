@@ -37,12 +37,14 @@ internal data class ServerConfig(
             val nodeId = required("node.id")
             val joinAddress = optional("join.address")?.let { address("join.address", it) }
             val splitKeys = optional("split.keys")
+            val copies = wholeNumber("copies", optional("copies"))
             val members = properties.stringPropertyNames()
                 .filter { it.startsWith(MEMBER_PREFIX) }
                 .associate { key -> key.removePrefix(MEMBER_PREFIX) to address(key, required(key)) }
             if (joinAddress != null) {
                 require(members.keys == setOf(nodeId)) { "config key 'join.address' requires exactly one member, 'member.$nodeId'" }
                 require(splitKeys == null) { "config key 'split.keys' must be omitted with 'join.address' because the cluster supplies the keys" }
+                require(copies == null) { "config key 'copies' must be omitted with 'join.address' because the cluster supplies the number" }
             }
 
             // Without its delimiter, an automatic split would separate keys that belong together.
@@ -57,15 +59,17 @@ internal data class ServerConfig(
                 autoSplit = autoSplit(properties.getProperty(MAX_RANGE_BYTES)?.trim(), properties.getProperty(PREFIX_BYTES)?.trim(), delimiter),
                 joinThrough = joinAddress,
             )
-            val snapshotEntryCount = optional("snapshot.entries")?.let { value ->
-                requireNotNull(value.toIntOrNull()) { "config key 'snapshot.entries' needs a whole number, got '$value'" }
-            }
+            val snapshotEntryCount = wholeNumber("snapshot.entries", optional("snapshot.entries")) ?: defaults.snapshotEntryCount
 
             return ServerConfig(
-                node = snapshotEntryCount?.let { defaults.copy(snapshotEntryCount = it) } ?: defaults,
+                node = defaults.copy(snapshotEntryCount = snapshotEntryCount, copies = copies ?: defaults.copies),
                 clientAddress = address("client.address", required("client.address")),
                 adminAddress = optional("admin.address")?.let { address("admin.address", it) },
             )
+        }
+
+        private fun wholeNumber(key: String, value: String?): Int? = value?.let {
+            requireNotNull(it.toIntOrNull()) { "config key '$key' needs a whole number, got '$it'" }
         }
 
         private fun autoSplit(maxBytes: String?, prefixBytes: String?, delimiter: String?): AutoSplit? {

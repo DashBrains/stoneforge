@@ -146,6 +146,6 @@ class RangeSimulationTest {
     private fun leaderIndex(range: KeyRange): Long = checkNotNull(cluster.lastLeaderOf(range)).replicas[range.id].appliedIndex
 
     /** Everything on the disk of the node, whichever range it belongs to. */
-    private fun contents(node: SimulatedCluster.Node): List<Entry> =
+    private fun contents(node: SimulatedNode): List<Entry> =
         AppliedState(node.database, KeyRange.ALL).scan(Scan(Bytes.EMPTY, end = null, limit = 1_000)).entries
 }

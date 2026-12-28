@@ -8,11 +8,6 @@ import com.dashbrains.stoneforge.storage.OutsideRangeException
 import io.microraft.executor.RaftNodeExecutor
 import java.util.Random
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.TimeUnit
-
-/** Answers can still arrive on the peer's own outgoing stream. Give them about half a second. */
-private const val DISCONNECT_GRACE_TICKS = 5
 
 /**
  * Answers the calls made on this node, whichever node leads. It passes changes to the leader. All
@@ -33,24 +28,18 @@ internal class CallRouter(
     private val advanceHere: (Replacement, Long) -> CompletableFuture<ReplacementStep>,
 ) : AutoCloseable {
 
-    private val calls = mutableSetOf<RoutedCall<*>>()
     private val checks = LeaderChecks(nodeId, raft, random, ownData::appliedIndex) { target, message -> send(target, message) != null }
+    private val pending = PendingCalls(executor, checks::onTick)
+    private val changes = LeaderCalls(nodeId, pending, random) { target, _, message -> send(target, message) }
 
-    /** The changes that the leader has not answered, by the ID of the request. */
-    private val sentChanges = mutableMapOf<Long, LeaderCall<*, *>>()
-    private var isTicking = false
-
-    @Volatile
-    private var isClosed = false
-
-    fun change(change: LogOperation.Change, time: CallTime): CompletableFuture<WriteResult> = start(ChangeCall(change, time))
+    fun change(change: LogOperation.Change, time: CallTime): CompletableFuture<WriteResult> = pending.start(ChangeCall(change, time))
 
     fun advance(replacement: Replacement, membersIndex: Long, time: CallTime): CompletableFuture<ReplacementStep> =
-        start(ReplacementCall(replacement, membersIndex, time))
+        pending.start(ReplacementCall(replacement, membersIndex, time))
 
     fun <T> read(consistency: Consistency, time: CallTime, operation: (AppliedState) -> T): CompletableFuture<T> = when (consistency) {
-        Consistency.STRONG -> start(StrongRead(operation, time))
-        Consistency.BEST_EFFORT -> start(BestEffortRead(operation, time))
+        Consistency.STRONG -> pending.start(StrongRead(operation, time))
+        Consistency.BEST_EFFORT -> pending.start(BestEffortRead(operation, CallTime(minOf(time.ticksLeft, CallTime.of(consistency).ticksLeft))))
         Consistency.EVENTUAL -> try {
             CompletableFuture.completedFuture(ownData.read(operation))
         } catch (failure: StoreException) {
@@ -76,203 +65,27 @@ internal class CallRouter(
                 }
                 send(sender, answer)
             }
-            // The network can repeat an answer. Only the first one counts, because the call may have moved on.
-            is ReplicaMessage.ChangeAnswer -> (sentChanges[message.callId] as? ChangeCall)?.onAnswer(message.result)
-            is ReplicaMessage.ReplacementAnswer -> (sentChanges[message.callId] as? ReplacementCall)?.onAnswer(message.step)
+            is ReplicaMessage.ChangeAnswer, is ReplicaMessage.ReplacementAnswer -> changes.receive(sender, 0, message)
             is ReplicaMessage.ReadIndex -> checks.onIndex(message.callId, message.index)
-            is ReplicaMessage.CallFailed -> {
-                val change = sentChanges[message.callId] ?: return checks.onFailure(message.callId)
-                change.onRefusal(message.hadNoEffect)
-            }
+            is ReplicaMessage.CallFailed -> if (!changes.receive(sender, 0, message)) checks.onFailure(message.callId)
+            is ReplicaMessage.ReadRequest, is ReplicaMessage.ReadAnswer, is ReplicaMessage.ReadMoved -> Unit
         }
     }
 
-    fun connectionLost(stream: PeerStream) {
-        for (call in sentChanges.values) call.onConnectionLost(stream)
-    }
+    fun connectionLost(stream: PeerStream) = changes.connectionLost(stream)
+
+    override fun close() = pending.close()
 
     private inline fun reply(sender: String, callId: Long, failure: Throwable?, answer: () -> ReplicaMessage.Call) {
         send(sender, if (failure == null) answer() else ReplicaMessage.CallFailed(callId, failure is StoreException.Unavailable))
     }
 
-    /** Fails the calls that still wait. Call this when the node no longer takes part in the cluster. */
-    override fun close() {
-        isClosed = true
-        calls.toList().forEach { it.giveUp() }
-    }
-
-    private fun <T> start(call: RoutedCall<T>): CompletableFuture<T> {
-        // The host may not run the executor anymore.
-        if (isClosed) return CompletableFuture.failedFuture(StoreException.Unavailable())
-
-        try {
-            executor.execute { if (isClosed) call.giveUp() else call.start() }
-        } catch (stopped: RejectedExecutionException) {
-            call.result.completeExceptionally(StoreException.Unavailable(stopped))
-        }
-
-        return call.result
-    }
-
-    /** One repeated task serves all calls. A timer for each would keep the data of a finished call in memory. */
-    private fun tick() {
-        isTicking = !isClosed && calls.isNotEmpty()
-        if (!isTicking) return
-
-        executor.schedule(::tick, TICK_MILLIS, TimeUnit.MILLISECONDS)
-        calls.toList().forEach { it.onTick() }
-        checks.onTick()
-    }
-
-    /** A call that this node has not answered yet. */
-    private abstract inner class RoutedCall<T>(private val time: CallTime) {
-        val result = CompletableFuture<T>()
-
-        fun start() {
-            calls += this
-            if (!isTicking) {
-                isTicking = true
-                executor.schedule(::tick, TICK_MILLIS, TimeUnit.MILLISECONDS)
-            }
-
-            // A call that comes from another range may have used up its time there.
-            if (time.ticksLeft > 0) begin() else onTimeout()
-        }
-
-        fun onTick() {
-            if (--time.ticksLeft <= 0) onTimeout() else onWait()
-        }
-
-        protected abstract fun begin()
-
-        /** Runs on each tick until the call ends. */
-        protected open fun onWait() = Unit
-
-        /** Ends the call with a failure that says whether it can have had an effect. */
-        abstract fun giveUp()
-
-        protected open fun onTimeout() = giveUp()
-
-        protected fun finish(value: T) {
-            forget()
-            result.complete(value)
-        }
-
-        protected fun fail(failure: RuntimeException) {
-            forget()
-            result.completeExceptionally(failure)
-        }
-
-        protected open fun forget() {
-            calls -= this
-        }
-    }
-
-    private abstract inner class LeaderCall<T, A>(time: CallTime) : RoutedCall<T>(time) {
-
-        /** The ID of the request that has no answer yet. */
-        private var requestId: Long? = null
-        private var sentOn: PeerStream? = null
-        private var disconnectTicksLeft: Int? = null
-
-        /** Whether the change can still take effect. A lost answer leaves it in doubt until the call ends. */
-        private var isInDoubt = false
-        private var isAttemptDue = false
-
-        private var lastFailure: Throwable? = null
-
-        override fun begin() = attempt()
-
-        override fun onWait() {
-            disconnectTicksLeft?.let { ticksLeft ->
-                if (ticksLeft <= 1) return giveUp()
-
-                disconnectTicksLeft = ticksLeft - 1
-            }
-            if (isAttemptDue) attempt()
-        }
-
-        protected abstract fun performHere(): CompletableFuture<A>
-
-        protected abstract fun request(id: Long): ReplicaMessage.Call
-
-        protected abstract fun accept(answer: A)
-
-        fun onConnectionLost(stream: PeerStream) {
-            if (sentOn === stream && disconnectTicksLeft == null) disconnectTicksLeft = DISCONNECT_GRACE_TICKS
-        }
-
-        fun onAnswer(answer: A) {
-            closeRequest()
-            isInDoubt = false
-            accept(answer)
-        }
-
-        fun onRefusal(hadNoEffect: Boolean) {
-            closeRequest()
-            onFailure(if (hadNoEffect) StoreException.Unavailable() else StoreException.OutcomeUnknown())
-        }
-
-        override fun giveUp() = fail(if (isInDoubt) StoreException.OutcomeUnknown() else StoreException.Unavailable(lastFailure))
-
-        override fun forget() {
-            super.forget()
-            closeRequest()
-        }
-
-        private fun attempt() {
-            isAttemptDue = false
-
-            when (val leader = raft.leaderId) {
-                null -> isAttemptDue = true
-                nodeId -> {
-                    isInDoubt = true
-                    performHere().whenComplete { answer, failure ->
-                        if (!result.isDone) {
-                            if (failure == null) onAnswer(answer) else onFailure(failure as StoreException)
-                        }
-                    }
-                }
-                else -> {
-                    sentOn = send(leader, request(openRequest()))
-                    isInDoubt = sentOn != null
-                    isAttemptDue = !isInDoubt
-                }
-            }
-        }
-
-        /** Returns the ID for the next request. It stays the same until an answer arrives. */
-        private fun openRequest(): Long = requestId ?: random.nextLong().also {
-            requestId = it
-            sentChanges[it] = this
-        }
-
-        private fun closeRequest() {
-            requestId?.let(sentChanges::remove)
-            requestId = null
-            sentOn = null
-            disconnectTicksLeft = null
-        }
-
-        private fun onFailure(failure: StoreException) {
-            if (failure !is StoreException.Unavailable) return fail(failure)
-
-            retryUnavailable(failure)
-        }
-
-        protected open fun retryUnavailable(failure: StoreException.Unavailable) = fail(failure)
-
-        protected fun tryAgain(failure: StoreException.Unavailable) {
-            isInDoubt = false
-            lastFailure = failure.cause
-            isAttemptDue = true
-        }
-    }
-
-    private inner class ChangeCall(private val change: LogOperation.Change, time: CallTime) : LeaderCall<WriteResult, ChangeResult>(time) {
+    private inner class ChangeCall(private val change: LogOperation.Change, time: CallTime) : LeaderCalls.LeaderCall<WriteResult, ChangeResult>(changes, time, 0, raft::leaderId) {
         private var isMoved = false
 
         override fun performHere() = raft.replicate(change)
+
+        override fun decode(answer: ReplicaMessage.Call) = (answer as? ReplicaMessage.ChangeAnswer)?.result
 
         override fun request(id: Long) = ReplicaMessage.ChangeRequest(id, change)
 
@@ -297,9 +110,11 @@ internal class CallRouter(
     }
 
     private inner class ReplacementCall(private val replacement: Replacement, private val membersIndex: Long, time: CallTime) :
-        LeaderCall<ReplacementStep, ReplacementStep>(time) {
+        LeaderCalls.LeaderCall<ReplacementStep, ReplacementStep>(changes, time, 0, raft::leaderId) {
 
         override fun performHere() = advanceHere(replacement, membersIndex)
+
+        override fun decode(answer: ReplicaMessage.Call) = (answer as? ReplicaMessage.ReplacementAnswer)?.step
 
         override fun request(id: Long) = ReplicaMessage.ReplacementRequest(id, replacement, membersIndex)
 
@@ -307,7 +122,7 @@ internal class CallRouter(
     }
 
     private open inner class StrongRead<T>(private val operation: (AppliedState) -> T, time: CallTime) :
-        RoutedCall<T>(time), WaitingRead {
+        PendingCalls.RoutedCall<T>(pending, time), WaitingRead {
 
         override fun begin() = checks.join(this)
 

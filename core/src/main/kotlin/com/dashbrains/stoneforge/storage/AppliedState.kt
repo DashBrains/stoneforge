@@ -60,7 +60,7 @@ internal class AppliedState(
     var appliedIndex: Long = ReadOptions().use { readAppliedIndex(database, range, it) }
         private set
 
-    /** Whether there is data that can be read. A node that joined later has none at first. */
+    /** Whether there is data that can be read. A node that became a member later has none at first. */
     val hasData: Boolean get() = appliedIndex != NO_DATA_INDEX && !isHalfReplaced
 
     /** Applies the entry at [index]. The caller must skip entries up to [appliedIndex]. */
@@ -88,7 +88,7 @@ internal class AppliedState(
         check(key in range && key != range.start) { "a split needs a key inside range ${range.label}" }
         val upper = KeyRange(newRangeId, key, range.end)
 
-        shrinkTo(index, mapOf(upper to FIRST_SPLIT_INDEX), addRaftState)
+        shrinkTo(index, range.copy(end = key), mapOf(upper to FIRST_SPLIT_INDEX), addRaftState)
     }
 
     fun get(key: Bytes): Bytes? = read { find(key) }
@@ -143,10 +143,10 @@ internal class AppliedState(
 
     /**
      * Pins the current data up to [end] so that it can be sent to another node while new writes are
-     * applied. If the range was cut before [end], the view goes on with the ranges after it. With
-     * [onlyFirstRange], these show without their data. See [StateView.open] for when it is `null`.
+     * applied. If the range was cut before [end], the view goes on with the ranges after it, unless the
+     * caller wants [onlyThisRange]. See [StateView.open] for when it is `null`.
      */
-    fun openView(end: Bytes?, onlyFirstRange: Boolean = false): StateView? = StateView.open(database, range, end, onlyFirstRange)
+    fun openView(end: Bytes?, onlyThisRange: Boolean = false): StateView? = StateView.open(database, range, end, onlyThisRange)
 
     /**
      * Replaces all data of the range with [file], or with nothing if that is `null`, and moves to
@@ -154,8 +154,7 @@ internal class AppliedState(
      *
      * If the range was cut on the other node, its data ends where the first of the [following] ranges
      * starts. This node then adds these ranges with their data, so that it never gives up a key
-     * without a replacement. Only a node that never held any data of the range may add one without its
-     * data. [addRaftState] adds what the Raft group of each starts with.
+     * without a replacement. [addRaftState] adds what the Raft group of each starts with.
      *
      * A crash part way leaves a mixture behind, with the old index and the old end. The caller must
      * have stored durably that this has to run, and must run it again before it uses the data. If this
@@ -171,6 +170,24 @@ internal class AppliedState(
         onDataChanged(this)
     }
 
+    /**
+     * Gives a range that has no data yet its first data, which is that of the range up to [end] on another node.
+     * If the other node has cut the range, this one gives up the keys behind. It never had anything there.
+     *
+     * After a crash part way, the range still has no data, and the caller fetches it again.
+     */
+    fun fillWith(file: Path?, index: Long, end: Bytes?) {
+        check(!hasData) { "range ${range.label} already has data" }
+
+        database.exclusively(range) {
+            replaceEntries(listOfNotNull(file))
+            shrinkTo(index, range.copy(end = end))
+            database.sync()
+            isHalfReplaced = false
+        }
+        onDataChanged(this)
+    }
+
     private fun replaceAndAdvance(file: Path?, index: Long, following: List<ReceivedRange>, addRaftState: (WriteBatch, KeyRange) -> Unit) {
         // This node may have applied some of the splits meanwhile. It then has these ranges already.
         val missed = following.filter { it.start in range }
@@ -178,7 +195,7 @@ internal class AppliedState(
         val added = missed.zip(ends) { received, end -> KeyRange(received.id, received.start, end) to received.appliedIndex }.toMap()
         replaceEntries(listOfNotNull(file) + missed.mapNotNull { it.fileName }.map(database.receivedDirectory::resolve))
 
-        shrinkTo(index, added, addRaftState)
+        shrinkTo(index, range.copy(end = missed.firstOrNull()?.start ?: range.end), added, addRaftState)
         database.sync()
         isHalfReplaced = false
     }
@@ -251,28 +268,30 @@ internal class AppliedState(
     }
 
     /**
-     * Gives the keys from the first of the [added] ranges on to these ranges, each with the index of
+     * Gives the keys after the [remaining] range on to the [added] ranges, each with the index of
      * its last applied entry. The batch that moves this range to [index] holds all of it.
      */
-    private fun shrinkTo(index: Long, added: Map<KeyRange, Long>, addRaftState: (WriteBatch, KeyRange) -> Unit) {
-        val remaining = if (added.isEmpty()) range else range.copy(end = added.keys.first().start)
-
-        advanceTo(index) { batch ->
+    private fun shrinkTo(
+        index: Long,
+        remaining: KeyRange,
+        added: Map<KeyRange, Long> = emptyMap(),
+        addRaftState: (WriteBatch, KeyRange) -> Unit = { _, _ -> },
+    ) {
+        advanceTo(index, afterWrite = {
+            if (added.isNotEmpty()) onRangesAdded(added.keys.toList())
+            range = remaining
+        }) { batch ->
             RangeList.put(batch, database, remaining)
 
             for ((range, appliedIndex) in added) {
-                // Nobody may read or send this range before its data has arrived.
-                RangeList.put(batch, database, range, isHalfReplaced = appliedIndex == NO_DATA_INDEX)
+                RangeList.put(batch, database, range)
                 batch.putAppliedIndex(range, appliedIndex)
                 addRaftState(batch, range)
             }
         }
-
-        if (added.isNotEmpty()) onRangesAdded(added.keys.toList())
-        range = remaining
     }
 
-    private fun advanceTo(index: Long, addChanges: (WriteBatch) -> Unit) {
+    private fun advanceTo(index: Long, afterWrite: () -> Unit = {}, addChanges: (WriteBatch) -> Unit) {
         check(index > appliedIndex) { "entry $index is already applied, the last applied entry is $appliedIndex" }
 
         WriteBatch().use { batch ->
@@ -281,6 +300,7 @@ internal class AppliedState(
             database.write(batch)
         }
 
+        afterWrite()
         appliedIndex = index
     }
 

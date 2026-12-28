@@ -2,6 +2,7 @@ package com.dashbrains.stoneforge.simulation
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.WriteResult
+import com.dashbrains.stoneforge.storage.KeyRange
 import java.util.concurrent.CompletableFuture
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -32,32 +33,34 @@ internal fun SimulatedCluster.replace(old: String, new: String) = SimulatedRepla
 
 internal fun SimulatedCluster.finish(replacement: SimulatedReplacement) = assertTrue(
     loop.runUntil(120_000) { replacement.isDone },
-    "the replacement is not done after ${replacement.steps}: ${runningNodes.map { node -> node.id to node.replicas.all.map { it.range.label to it.committedMembers } }}",
+    "the replacement is not done after ${replacement.steps}, ${replacement.progress.takeLast(5)}: ${runningNodes.map { node -> node.id to node.held.map { it.range.label to it.committedMembers } }}",
 )
 
-/** Checks that all nodes hold every range with the same data and agree on who keeps it. */
+/**
+ * Checks that every range has all its voters, that they hold the same data, and that no node keeps a range in
+ * which it has no vote. The ranges have to hold every key together, and the [keys] must not be lost.
+ */
 internal fun SimulatedCluster.requireFullCopies(keys: Collection<Bytes>) {
     val ids = nodeIds.toSet()
     // A change of the members does not count as an applied entry, so a node can still lack one with the same indexes.
     val hasSettled = {
-        runningNodes.map { it.appliedIndexes to it.replicas.cluster.appliedIndex }.toSet().size == 1 &&
-            runningNodes.all { node -> node.membership.nodes.activeIds == ids && (node.replicas.all + node.replicas.cluster).all { it.committedMembers.voting == ids } }
+        runningNodes.map { it.id }.toSet() == ids && runningNodes.all { it.membership.nodes.activeIds == ids } &&
+            finalReplicas().values.all { it.isComplete(voterCount = minOf(copies, founders.size)) }
     }
-    assertTrue(loop.runUntil(30_000, hasSettled), "the nodes differ: ${runningNodes.map { listOf(it.id, it.appliedIndexes, it.membership.nodes, (it.replicas.all + it.replicas.cluster).map { replica -> replica.committedMembers }) }}")
+    assertTrue(loop.runUntil(30_000, hasSettled), "the ranges are not complete: ${finalReplicas()}, ${runningNodes.map { it.id to it.membership.nodes }}")
 
-    assertEquals(founders.size, runningNodes.size)
+    val replicas = finalReplicas()
+    val ranges = (replicas.keys - KeyRange.CLUSTER).sortedBy { it.start }
+    assertEquals(listOf<Bytes?>(Bytes.EMPTY) + ranges.map { it.end }, ranges.map { it.start } + null, "the ranges have a gap")
+    for ((range, copies) in replicas) assertEquals(1, copies.map { it.entries }.toSet().size, "the nodes hold different data of ${range.label}")
     for (node in runningNodes) {
-        for (replica in node.replicas.all + node.replicas.cluster) {
-            assertEquals(nodeIds.toSet(), replica.committedMembers.voting, "voters of ${replica.range.label} on ${node.id}")
-            assertEquals(nodeIds.toSet(), replica.effectiveMembers.all, "members of ${replica.range.label} on ${node.id}")
-        }
+        assertEquals(node.replicas.ranges.flatMap { replicas.getValue(it).first().entries }, contentsOf(node), "${node.id} holds data outside its ranges")
     }
-    assertEquals(1, runningNodes.map(::contentsOf).toSet().size, "the nodes hold different data")
-    assertEquals(emptyList(), keys - contentsOf(runningNodes.first()).map { it.key }.toSet(), "acknowledged writes are lost")
+    assertEquals(emptyList(), keys - runningNodes.flatMap(::contentsOf).map { it.key }.toSet(), "acknowledged writes are lost")
 }
 
 /** Asks nodes one after the other until a call succeeds, like a client that knows all of them. */
-internal fun <T> SimulatedCluster.awaitCall(call: (SimulatedCluster.Node) -> CompletableFuture<T>): T {
+internal fun <T> SimulatedCluster.awaitCall(call: (SimulatedNode) -> CompletableFuture<T>): T {
     repeat(10) { attempt ->
         val node = runningNodes[attempt % runningNodes.size]
         val answer = call(node)

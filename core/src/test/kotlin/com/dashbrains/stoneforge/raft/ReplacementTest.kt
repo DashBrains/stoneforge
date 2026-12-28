@@ -1,10 +1,13 @@
 package com.dashbrains.stoneforge.raft
 
+import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.storage.GroupMembers
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+
+private val END = Bytes.ofUtf8("m")
 
 class ReplacementTest {
 
@@ -20,7 +23,7 @@ class ReplacementTest {
     ): ReplacementStep {
         val members = GroupMembers(ids(voting) + ids(learners), voting = ids(voting))
 
-        return replacement.nextStep(LeaderView(members, GroupMembers(ids(first), ids(first)), voterCount, ids(caughtUp), ids(answering)))
+        return replacement.nextStep(LeaderView(members, GroupMembers(ids(first), ids(first)), voterCount, ids(caughtUp), ids(answering), END))
     }
 
     private fun ids(text: String): Set<String> = text.split(" ").filter { it.isNotEmpty() }.toSet()
@@ -30,7 +33,7 @@ class ReplacementTest {
         assertEquals(ReplacementStep.AddLearner("n4"), nextStep("n1 n2 n3"))
         assertEquals(ReplacementStep.Remove("n3"), nextStep("n1 n2 n3", "n4"))
         assertEquals(ReplacementStep.Promote("n4"), nextStep("n1 n2", "n4"))
-        assertEquals(ReplacementStep.Done, nextStep("n1 n2 n4"))
+        assertEquals(ReplacementStep.Done(END), nextStep("n1 n2 n4"))
     }
 
     @Test
@@ -57,11 +60,22 @@ class ReplacementTest {
         assertEquals(ReplacementStep.AddLearner("n4"), nextStep("n1 n2", first = "n1 n2"))
     }
 
-    /** The other node can be dead as well, so the caller has to know that the new node did not come here. */
+    /** With more nodes than copies, most ranges never had the old node. */
     @Test
-    fun `a range that an earlier replacement gave to another node does not count as done`() {
-        assertEquals(ReplacementStep.NotReplaced(setOf("n1", "n2", "n9")), nextStep("n1 n2 n9"))
-        assertEquals(ReplacementStep.NotReplaced(setOf("n1", "n2", "n9")), nextStep("n1 n2 n9", "n4"))
+    fun `a complete range without the old node needs nothing`() {
+        assertEquals(ReplacementStep.Done(END), nextStep("n1 n2 n9"))
+        assertEquals(ReplacementStep.Done(END), nextStep("n1 n2 n9", "n5"), "another learner is not in the way")
+    }
+
+    @Test
+    fun `the old node also leaves a range in which it only learns`() {
+        assertEquals(ReplacementStep.Remove("n3"), nextStep("n1 n2 n9", "n3"))
+    }
+
+    /** The split came after the old node had left, so the first members of the new range are too few. */
+    @Test
+    fun `a range that began with too few voters is not complete`() {
+        assertEquals(ReplacementStep.Promote("n4"), nextStep("n1 n2", "n4", first = "n1 n2"))
     }
 
     @Test

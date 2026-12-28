@@ -7,16 +7,20 @@ import com.dashbrains.stoneforge.ScanPage
 import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
+import com.dashbrains.stoneforge.range.RangeHolding
 import com.dashbrains.stoneforge.storage.AppliedState
 import com.dashbrains.stoneforge.storage.GroupMembers
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
+import com.dashbrains.stoneforge.storage.NodeList
+import com.dashbrains.stoneforge.storage.NodeRecords
 import com.dashbrains.stoneforge.storage.OutsideRangeException
 import com.dashbrains.stoneforge.storage.ReceivedFile
 import io.microraft.RaftNode
 import io.microraft.RaftNodeStatus
 import io.microraft.RaftRole
 import io.microraft.model.log.SnapshotChunk
+import io.microraft.model.message.AppendEntriesRequest
 import io.microraft.model.message.InstallSnapshotRequest
 import io.microraft.model.message.RaftMessage
 import io.microraft.persistence.RestoredRaftState
@@ -25,6 +29,7 @@ import io.microraft.report.RaftNodeReport.RaftNodeReportReason
 import io.opentelemetry.api.trace.Span
 import io.opentelemetry.api.trace.StatusCode
 import org.slf4j.LoggerFactory
+import java.util.Random
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
 import java.util.concurrent.RejectedExecutionException
@@ -46,12 +51,14 @@ internal class Replica private constructor(
     store: RocksRaftStore,
     restored: RestoredRaftState,
     private val runtime: ReplicaRuntime,
-) : RangeStore, ReplacementRange {
+) : RangeStore {
 
     /** Completes when the replica no longer takes part in the cluster, whether [stop] or a failure caused it. */
     val stopped = CompletableFuture<Unit>()
 
     private val tracer = runtime.openTelemetry.getTracer("com.dashbrains.stoneforge")
+
+    private val stateMachine = ReplicatedStateMachine(state, database.receivedDirectory, store::putFirstState, ::stopAfterFailedApply) { committedMembers }
 
     private val node: RaftNode = RaftNode.newBuilder()
         .setGroupId(raftGroupId(config.range.id))
@@ -63,14 +70,14 @@ internal class Replica private constructor(
         .setStore(store)
         .setRaftNodeReportListener(::logLeadership)
         .setModelFactory(LogModelFactory())
-        .setStateMachine(ReplicatedStateMachine(state, database.receivedDirectory, store::putFirstState, ::stopAfterFailedApply) { committedMembers })
+        .setStateMachine(stateMachine)
         .setRestoredState(restored)
         .build()
 
     private val local = LocalRaft(node)
-    private val membersChanges = MembersChanges(node, local, config, runtime.clock)
+    private val membersChanges = MembersChanges(node, local, config, runtime.clock) { state.range.end }
     private val router = CallRouter(
-        config.nodeId, local, OwnData(state) { isServing && !isNew }, runtime.executor, runtime.random,
+        config.nodeId, local, OwnData(state) { canServe }, runtime.executor, runtime.random,
         runtime.transport::send, membersChanges::advance,
     )
 
@@ -85,8 +92,11 @@ internal class Replica private constructor(
         send = ::send,
         runAfterSeconds = ::runAfterSeconds,
         passOn = node::handle,
-        isNew = ::isNew,
+        install = ::installFirst,
     )
+
+    /** The last message of the leader that came before the first data. Only the executor uses it. */
+    private var heldMessage: RaftMessage? = null
 
     /** Set as soon as the replica starts to stop. Its data may be half replaced from then on. */
     @Volatile
@@ -103,14 +113,33 @@ internal class Replica private constructor(
     private val isServing: Boolean get() = !isStopping && isRunning
 
     /**
-     * Whether this node joined the range later and has none of its data yet. Its empty database does
-     * not mean that the keys are absent, so nobody may read it.
+     * Whether this node became a member of the range later and has none of its data yet. Its empty database does
+     * not mean that the keys are absent, so nobody may read it. A voter has either been there from the start or
+     * got the data before it could vote.
      */
     private val isNew: Boolean get() = state.appliedIndex == 0L && NodeId(config.nodeId) !in node.effectiveMembers.votingMembers
+
+    /** Whether this replica takes calls. Otherwise another node has to answer them. */
+    val canServe: Boolean get() = isServing && !isNew
 
     override val range: KeyRange get() = state.range
 
     val appliedIndex: Long get() = state.appliedIndex
+
+    /** What the other nodes hear of this replica, or `null` while it cannot answer their calls. */
+    fun holding(): RangeHolding? {
+        if (!hasStarted || !canServe) return null
+
+        val term = node.term
+        val members = node.committedMembers
+        // Read the applied index first. The end of the range can move before its index becomes visible.
+        val index = state.appliedIndex
+
+        return RangeHolding(range, index, firstMembers, members.toGroupMembers(), members.logIndex, term.leaderEndpoint?.nodeId, term.term)
+    }
+
+    /** The members before the first entry of the log. */
+    private val firstMembers = restored.initialGroupMembers.toGroupMembers()
 
     /** The members as of the last entry that this node has applied. */
     val committedMembers: GroupMembers get() = node.committedMembers.toGroupMembers()
@@ -164,7 +193,15 @@ internal class Replica private constructor(
         is ReplicaMessage.DataRequest -> runWhileActive { dataSender.onRequest(sender, message) }
         is ReplicaMessage.Data -> runWhileActive { dataReceiver.onData(sender, message) }
         is ReplicaMessage.DataExpired -> runWhileActive { dataReceiver.onExpired(sender, message) }
-        is ReplicaMessage.Call -> runWhileActive { router.receive(sender, message) }
+        is ReplicaMessage.Call -> runtime.executor.execute {
+            if (!hasStarted || !canServe) {
+                message.refusal()?.let { send(sender, it) }
+            } else if (message is ReplicaMessage.ReadRequest) {
+                serveRead(this, message) { send(sender, it) }
+            } else {
+                ifActive { router.receive(sender, message) }
+            }
+        }
     }
 
     fun connectionLost(stream: PeerStream) {
@@ -179,11 +216,27 @@ internal class Replica private constructor(
     fun afterEarlierTasks(task: () -> Unit) = runtime.executor.execute(task)
 
     private fun receive(message: RaftMessage) {
-        if (message is InstallSnapshotRequest && message.snapshotChunk != null) {
-            runWhileActive { dataReceiver.onOffer(message) }
-        } else {
-            node.handle(message)
+        val isFromLeader = message is AppendEntriesRequest || message is InstallSnapshotRequest
+
+        when {
+            // MicroRaft must not start with a log that this node cannot apply. See DataReceiver.fetchFirst.
+            isFromLeader && isNew -> runWhileActive {
+                if (!isNew) return@runWhileActive receive(message)
+
+                heldMessage = message
+                dataReceiver.fetchFirst(message.sender.nodeId)
+            }
+            message is InstallSnapshotRequest && message.snapshotChunk != null -> runWhileActive { dataReceiver.onOffer(message) }
+            else -> node.handle(message)
         }
+    }
+
+    /** The leader waits longer each time that nobody answers. The answer to its last message ends that wait. */
+    private fun installFirst(data: FirstData) {
+        stateMachine.installFirst(data)
+
+        heldMessage?.let(::receive)
+        heldMessage = null
     }
 
     private fun runWhileActive(task: () -> Unit) = runtime.executor.execute { ifActive(task) }
@@ -214,24 +267,26 @@ internal class Replica private constructor(
     override fun write(write: Write, time: CallTime): CompletableFuture<WriteResult> =
         traced("write") { router.change(LogOperation.ApplyWrite(write), time) }
 
-    /** The ID of the new range is random, so that no node has to hand them out. It must not be that of [KeyRange.CLUSTER]. */
     override fun split(key: Bytes, time: CallTime): CompletableFuture<Unit> {
-        val newRangeId = generateSequence(runtime.random::nextLong).first { it != KeyRange.CLUSTER.id }
-
-        return traced("split", finish = { }) { router.change(LogOperation.Split(key, newRangeId), time) }
+        return traced("split", finish = { }) { router.change(LogOperation.Split(key, newRangeId(runtime.random)), time) }
     }
 
     /**
      * Asks the leader to take one step of [replacement] and returns the step once it is committed.
      * The caller can repeat this after any [StoreException].
      */
-    override fun advance(replacement: Replacement): CompletableFuture<ReplacementStep> =
+    fun advance(replacement: Replacement): CompletableFuture<ReplacementStep> =
         router.advance(replacement, membersIndex = node.committedMembers.logIndex, CallTime())
-
-    override fun catchUp(): CompletableFuture<Unit> = readState { }
 
     /** A strong read of the range as a whole. No change of the data runs during the [operation]. */
     fun <T> readState(operation: (AppliedState) -> T): CompletableFuture<T> = router.read(Consistency.STRONG, CallTime(), operation)
+
+    /** A strong read of the list of nodes. Only [KeyRange.CLUSTER] has it. */
+    fun readNodes(time: CallTime = CallTime()): CompletableFuture<NodeList> =
+        if (config.range.isCluster) router.read(Consistency.STRONG, time, NodeRecords::read) else CompletableFuture.failedFuture(StoreException.Unavailable())
+
+    /** Makes a [change] if this node leads, and fails otherwise. The answer can come on another thread. */
+    fun changeHere(change: LogOperation.Change): CompletableFuture<ChangeResult> = local.replicate(change)
 
     /** The data transfer asks again for whatever gets no answer. */
     private fun send(target: String, message: ReplicaMessage) {
@@ -307,6 +362,9 @@ internal class Replica private constructor(
         }
     }
 }
+
+/** The ID of a range that a split creates is random, so that no node has to hand them out. It must not be that of [KeyRange.CLUSTER]. */
+internal fun newRangeId(random: Random): Long = generateSequence(random::nextLong).first { it != KeyRange.CLUSTER.id }
 
 /** The received data that a crash kept this node from installing. MicroRaft installs it during the start. */
 private fun RestoredRaftState.dataToInstall(state: AppliedState): SnapshotContent.ReceivedData? {

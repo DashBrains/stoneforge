@@ -17,7 +17,7 @@ private val logger = LoggerFactory.getLogger(ReplicatedStateMachine::class.java)
 
 /** Adds to a batch what the Raft group of a new range starts with. See [RocksRaftStore.putFirstState]. */
 internal fun interface FirstRaftState {
-    fun add(batch: WriteBatch, newRange: KeyRange, members: GroupMembers?, hasData: Boolean)
+    fun add(batch: WriteBatch, newRange: KeyRange, members: GroupMembers?)
 }
 
 /**
@@ -81,12 +81,27 @@ internal class ReplicatedStateMachine(
 
             val following = received.following.associateBy { it.id }
             state.replaceWith(received.fileName?.let(receivedDirectory::resolve), received.appliedIndex, received.following) { batch, range ->
-                val source = following.getValue(range.id)
-                addRaftState.add(batch, range, source.firstMembers, source.hasData)
+                addRaftState.add(batch, range, following.getValue(range.id).firstMembers)
             }
             received.fileNames.map(receivedDirectory::resolve)
         }
 
+        delete(files)
+    }
+
+    /**
+     * Installs the first data of a range that has none yet. MicroRaft knows nothing of it. It applies the log
+     * from wherever it gets it, and this class skips the entries that the data already holds.
+     */
+    fun installFirst(data: FirstData) {
+        requireNoFailure()
+        val file = data.fileName?.let(receivedDirectory::resolve)
+
+        stopOnFailure { state.fillWith(file, data.appliedIndex, data.end) }
+        delete(listOfNotNull(file))
+    }
+
+    private fun delete(files: List<Path>) {
         try {
             files.forEach(Files::deleteIfExists)
         } catch (cause: IOException) {
@@ -131,7 +146,7 @@ internal class ReplicatedStateMachine(
     private fun split(index: Long, split: LogOperation.Split) {
         val members = currentMembers()
 
-        state.split(index, split.key, split.newRangeId) { batch, range -> addRaftState.add(batch, range, members, hasData = true) }
+        state.split(index, split.key, split.newRangeId) { batch, range -> addRaftState.add(batch, range, members) }
     }
 
     private fun <T> stopOnFailure(change: () -> T): T = try {

@@ -1,5 +1,6 @@
 package com.dashbrains.stoneforge.raft
 
+import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.storage.ReceivedRange
 
 /**
@@ -19,3 +20,9 @@ internal sealed interface SnapshotContent {
         val fileNames: List<String> get() = listOfNotNull(fileName) + following.mapNotNull { it.fileName }
     }
 }
+
+/**
+ * The data that a node gets when it becomes a member of a range, as of [appliedIndex]. The range ends at [end] on
+ * the node that sent it. The data waits in [fileName], which is `null` if there are no entries.
+ */
+internal data class FirstData(val appliedIndex: Long, val fileName: String?, val end: Bytes?)

@@ -10,8 +10,10 @@ internal fun <T> SimulatedCluster.await(future: CompletableFuture<T>): T {
     return future.join()
 }
 
+internal fun SimulatedCluster.runningNode(id: String): SimulatedNode = checkNotNull(node(id)) { "$id is down" }
+
 /** Runs the cluster until the last node that became the leader of [range] can confirm a strong read. */
-internal fun SimulatedCluster.awaitLeader(range: KeyRange = ranges.single()): SimulatedCluster.Node {
+internal fun SimulatedCluster.awaitLeader(range: KeyRange = ranges.single()): SimulatedNode {
     repeat(300) {
         val leader = lastLeaderOf(range)
         if (leader != null) {

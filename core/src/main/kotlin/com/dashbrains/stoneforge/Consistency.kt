@@ -11,14 +11,15 @@ enum class Consistency {
 
     /**
      * Like [STRONG] if the leader confirms the read and this node catches up within about a second.
-     * Otherwise the node answers from its own data like [EVENTUAL], at once if it reaches no leader.
+     * Otherwise it answers like [EVENTUAL], at once if the node holds the range and reaches no leader.
      * The answer does not say which of the two happened.
      */
     BEST_EFFORT,
 
     /**
-     * The node answers from its own data and asks no other node. The data can be outdated without
-     * limit if the node lost its connection. It never holds a write that the cluster can still lose.
+     * The node answers from its own data. If it does not hold the range, it asks one that does. The data
+     * can be outdated without limit if the node that answers has lost its connection to the others. It
+     * never holds a write that the cluster can still lose.
      */
     EVENTUAL,
 }

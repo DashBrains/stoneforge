@@ -17,8 +17,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 private const val CLIENT_COUNT = 4
 
-/** Runs three servers. The clients live in the test process and connect over the network. */
-class ServerClusterTest : ProcessClusterTest() {
+/** Every server keeps every range. */
+class ServerClusterTest : ServerProcessesTest(nodeCount = 3)
+
+/** Three of five servers keep each range, so most servers pass on some of the calls. */
+class PartialServerClusterTest : ServerProcessesTest(nodeCount = 5)
+
+/** The clients live in the test process and connect to the servers over the network. */
+abstract class ServerProcessesTest(nodeCount: Int) : ProcessClusterTest(nodeCount) {
 
     override val stoppedLine = "server stopped"
 

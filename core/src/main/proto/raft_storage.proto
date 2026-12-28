@@ -79,6 +79,8 @@ message NodeIdentityRecord {
   reserved 6;
   // Where a node that joined later finds a founder that is not in the list of nodes yet.
   repeated PeerAddressRecord founder_addresses = 7;
+  // How many nodes keep each range. It decides who kept the first ranges.
+  uint32 copies = 8;
 }
 
 // One node of the cluster. The internal range holds one for each node that ever belonged to it.
@@ -118,13 +120,13 @@ message KnownPeerRecord {
   fixed64 instance_id = 1;
 }
 
-// One range of this node. The key holds its ID. Together the ranges hold every key.
+// One range of this node. The key holds its ID. This node may hold only some ranges.
 message RangeRecord {
   bytes start = 1;
   // The first key after the range. Absent for the last range.
   optional bytes end = 2;
   // Nobody may use the data. Either it is a mixture of old and received data, because a crash interrupted its
-  // replacement, which the next start repeats. Or this node joined later and has not received any yet.
+  // replacement, which the next start repeats. Or this node became a member of the range later and has not received any yet.
   bool half_replaced = 3;
 }
 
@@ -158,9 +160,8 @@ message ReceivedDataRecord {
 message ReceivedRangeRecord {
   fixed64 id = 1;
   bytes start = 2;
-  // 0 if the sender left the data out.
   uint64 applied_index = 3;
-  // Absent if the range was empty or came without its data.
+  // Absent if the range was empty.
   optional string file = 4;
   // Who kept the range when the split created it. Absent for the nodes that created the cluster.
   optional MembersRecord first_members = 5;

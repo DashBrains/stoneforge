@@ -1,0 +1,160 @@
+package com.dashbrains.stoneforge.range
+
+import com.dashbrains.stoneforge.Consistency
+import com.dashbrains.stoneforge.StoreException
+import com.dashbrains.stoneforge.WriteResult
+import com.dashbrains.stoneforge.network.NodeMessage
+import com.dashbrains.stoneforge.raft.CallTime
+import com.dashbrains.stoneforge.raft.ChangeResult
+import com.dashbrains.stoneforge.raft.LeaderCalls
+import com.dashbrains.stoneforge.raft.LogOperation
+import com.dashbrains.stoneforge.raft.PeerStream
+import com.dashbrains.stoneforge.raft.PendingCalls
+import com.dashbrains.stoneforge.raft.RangeRead
+import com.dashbrains.stoneforge.raft.RangeReadResult
+import com.dashbrains.stoneforge.raft.Replacement
+import com.dashbrains.stoneforge.raft.ReplacementStep
+import com.dashbrains.stoneforge.raft.Replica
+import com.dashbrains.stoneforge.raft.ReplicaMessage
+import com.dashbrains.stoneforge.raft.TICK_MILLIS
+import com.dashbrains.stoneforge.storage.KeyRange
+import com.dashbrains.stoneforge.storage.NodeList
+import io.microraft.executor.RaftNodeExecutor
+import java.time.Clock
+import java.util.Random
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
+
+/** What the host of a node supplies for everything that concerns more than one of its ranges. */
+internal class RangeRuntime(
+    /** Runs one task at a time. Nothing that takes long may run on it, because it serves the calls for ranges elsewhere. */
+    val executor: RaftNodeExecutor,
+    val clock: Clock,
+    val random: Random,
+    /** The streams that other nodes have accepted, by node. This is every node of the cluster that answers. */
+    val streams: () -> Map<String, PeerStream> = { emptyMap() },
+    /** Sends a message for the replica of a range on another node. */
+    val send: (target: String, rangeId: Long, message: ReplicaMessage) -> PeerStream? = { _, _, _ -> null },
+    /** Sends a message for another node as a whole. */
+    val sendToNode: (target: String, message: NodeMessage) -> PeerStream? = { _, _ -> null },
+)
+
+/** Knows where the ranges of the cluster are, and makes the calls for those that have no local replica. */
+internal class RangeRouting(
+    nodeId: String,
+    private val runtime: RangeRuntime,
+    /** The replicas of this node, with that of the internal range. */
+    private val replicas: () -> List<Replica>,
+    /** Runs after each report of the own ranges, on the routing executor. */
+    private val onTick: () -> Unit,
+) {
+    val locations = RangeLocations()
+
+    val pending = PendingCalls(runtime.executor)
+    private val changes = LeaderCalls(nodeId, pending, runtime.random, runtime.send)
+    private val reads = RemoteReads(nodeId, locations, pending, runtime.random, runtime.send)
+    private val advertisements = RangeAdvertisements(nodeId, runtime.random.nextLong(), locations, runtime.streams, runtime.sendToNode)
+
+    @Volatile
+    private var closed = false
+
+    fun start() {
+        execute(::tick)
+    }
+
+    fun close() {
+        closed = true
+        execute(pending::close)
+    }
+
+    private fun tick() {
+        if (closed) return
+
+        try {
+            advertisements.publish(replicas().mapNotNull(Replica::holding))
+            onTick()
+        } finally {
+            runtime.executor.schedule(::tick, TICK_MILLIS, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    fun rangeAt(range: KeyRange): RemoteRange = RemoteRange(range, changes, reads, pending, runtime.random, leaderOf = { locations[range.id]?.leader }, ::changeHere)
+
+    fun readNodes(): CompletableFuture<NodeList> =
+        reads.read(KeyRange.CLUSTER.id, RangeRead.Nodes, Consistency.STRONG, CallTime()).thenApply { (it as RangeReadResult.Nodes).list }
+
+    /** Asks the leader of a range to take one step of [replacement]. See [Replica.advance]. */
+    fun advance(rangeId: Long, replacement: Replacement): CompletableFuture<ReplacementStep> = pending.start(RemoteStep(rangeId, replacement))
+
+    fun receive(sender: String, message: NodeMessage) {
+        when (message) {
+            is NodeMessage.Holdings -> execute { advertisements.receive(sender, message) }
+            is NodeMessage.HoldingsAck -> execute { advertisements.acknowledge(sender, message) }
+            is NodeMessage.Nodes -> Unit
+        }
+    }
+
+    /**
+     * Whether an answer belongs to a call that this class made. The replica of the range would not know the call, and it
+     * can exist by now although it did not when the call began. Any thread may ask, so that the answers for
+     * the calls of replicas need no task here.
+     */
+    fun awaits(message: ReplicaMessage): Boolean = when (message) {
+        is ReplicaMessage.ReadAnswer, is ReplicaMessage.ReadMoved -> reads.awaits(message.callId)
+        is ReplicaMessage.ChangeAnswer, is ReplicaMessage.ReplacementAnswer -> changes.awaits(message.callId)
+        is ReplicaMessage.CallFailed -> changes.awaits(message.callId) || reads.awaits(message.callId)
+        else -> false
+    }
+
+    /** Takes an answer that this class [awaits]. */
+    fun receive(sender: String, rangeId: Long, message: ReplicaMessage.Call, onHandled: () -> Unit) {
+        val isAccepted = execute {
+            try {
+                if (!changes.receive(sender, rangeId, message)) reads.receive(sender, rangeId, message)
+            } finally {
+                onHandled()
+            }
+        }
+
+        if (!isAccepted) onHandled()
+    }
+
+    fun connectionLost(stream: PeerStream) {
+        execute {
+            changes.connectionLost(stream)
+            reads.connectionLost(stream)
+        }
+    }
+
+    /** This node can have become the leader since the call began. */
+    private fun changeHere(rangeId: Long, change: LogOperation.Change): CompletableFuture<ChangeResult> {
+        val replica = replicas().find { it.range.id == rangeId } ?: return CompletableFuture.failedFuture(StoreException.Unavailable())
+        val result = CompletableFuture<ChangeResult>()
+        replica.changeHere(change).whenComplete { answer, failure ->
+            execute { if (failure == null) result.complete(answer) else result.completeExceptionally(failure) }
+        }
+
+        return result
+    }
+
+    private fun execute(task: () -> Unit): Boolean = try {
+        runtime.executor.execute(task)
+        true
+    } catch (_: RejectedExecutionException) {
+        false
+    }
+
+    private inner class RemoteStep(rangeId: Long, private val replacement: Replacement) :
+        LeaderCalls.LeaderCall<ReplacementStep, ReplacementStep>(changes, CallTime(), rangeId, { locations[rangeId]?.leader }) {
+
+        /** Taken once, so that a request which waits for a leader cannot act on members that the caller has not seen. */
+        private val membersIndex = locations[rangeId]?.membersIndex ?: 0
+
+        override fun decode(answer: ReplicaMessage.Call) = (answer as? ReplicaMessage.ReplacementAnswer)?.step
+
+        override fun request(id: Long) = ReplicaMessage.ReplacementRequest(id, replacement, membersIndex)
+
+        override fun accept(answer: ReplacementStep) = finish(answer)
+    }
+}

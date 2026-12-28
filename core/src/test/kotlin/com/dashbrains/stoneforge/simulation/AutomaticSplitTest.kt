@@ -52,7 +52,7 @@ class AutomaticSplitTest {
                     assertEquals(WriteResult.Applied, cluster.await(node.store.write(write)))
                 }
             }
-            assertEquals(7, cluster.automaticSplits.count { it.end != null })
+            assertEquals(7, cluster.upkeep.automaticSplits.count { it.end != null })
         }
     }
 }

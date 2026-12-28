@@ -170,7 +170,7 @@ class ReplicatedStateMachineTest {
     }
 
     private fun stateMachine(database: NodeDatabase, onFailure: (Throwable) -> Unit = { throw it }) =
-        ReplicatedStateMachine(AppliedState(database, KeyRange.ALL), database.receivedDirectory, addRaftState = { _, _, _, _ -> }, onFailure) { members }
+        ReplicatedStateMachine(AppliedState(database, KeyRange.ALL), database.receivedDirectory, addRaftState = { _, _, _ -> }, onFailure) { members }
 
     private fun put(value: String) = LogOperation.ApplyWrite(Write(listOf(Mutation.Put(key, Bytes.ofUtf8(value)))))
 }

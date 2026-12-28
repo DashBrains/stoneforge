@@ -20,16 +20,18 @@ private const val FAILED_TARGET_DELAY_MILLIS = 5_000L
 private val logger = LoggerFactory.getLogger(LeaderBalancer::class.java)
 
 /**
- * Spreads the leaders of the ranges over the nodes. Every node has a replica of every range, so it
- * knows all leaders and decides alone which of its own ranges to hand over, one at a time.
+ * Spreads the leaders of the ranges over the nodes. Each node counts leaders from the range
+ * directory and decides which of its own ranges to hand over, one at a time.
  *
- * Only a voter can lead a range. While a node is being replaced, the ranges have different voters.
+ * Only a voter can lead a range, and the ranges have different voters. A node therefore compares itself only
+ * with the voters of the ranges that it leads. It can still pass its surplus on to others, one node at a time.
  *
  * Everything except [close] runs on [executor].
  */
 internal class LeaderBalancer(
     private val nodeId: String,
     private val replicas: () -> List<Replica>,
+    private val locations: RangeLocations,
     private val executor: RaftNodeExecutor,
     private val clock: Clock,
     private val random: Random,
@@ -79,11 +81,13 @@ internal class LeaderBalancer(
     }
 
     private fun balance() {
-        val byLeader = replicas().groupBy { it.leaderId }
-        val ownRanges = byLeader[nodeId] ?: return
+        val ownRanges = replicas().filter { it.isLeading }
+        if (ownRanges.isEmpty()) return
+
+        val counts = locations.leaderCounts()
         val ownRangesByVoter = ownRanges.flatMap { range -> (range.committedMembers.voting - nodeId).map { it to range } }.groupBy({ it.first }, { it.second })
-        val otherCounts = ownRangesByVoter.keys.shuffled(random).associateWith { byLeader[it]?.size ?: 0 }
-        val target = leadershipTargets(ownRanges.size, otherCounts, unknownCount = byLeader[null]?.size ?: 0)
+        val otherCounts = ownRangesByVoter.keys.shuffled(random).associateWith { counts[it] ?: 0 }
+        val target = leadershipTargets(ownRanges.size, otherCounts)
             .firstOrNull { clock.millis() >= (retryAfter[it] ?: Long.MIN_VALUE) } ?: return
 
         val candidates = ownRangesByVoter.getValue(target)
@@ -97,8 +101,7 @@ internal class LeaderBalancer(
 
 /**
  * The nodes that lead at least two ranges fewer than this one, starting with the fewest. Nodes with the
- * same count keep their order. Moving a range over a gap of one would only swap the counts. Any of the
- * others could lead the ranges whose leader is unknown, so they count for each of them.
+ * same count keep their order. Moving a range over a gap of one would only swap the counts.
  */
-internal fun leadershipTargets(ownCount: Int, otherCounts: Map<String, Int>, unknownCount: Int): List<String> =
-    otherCounts.entries.filter { ownCount - it.value - unknownCount >= 2 }.sortedBy { it.value }.map { it.key }
+internal fun leadershipTargets(ownCount: Int, otherCounts: Map<String, Int>): List<String> =
+    otherCounts.entries.filter { ownCount - it.value >= 2 }.sortedBy { it.value }.map { it.key }

@@ -19,6 +19,7 @@ internal class ServerSettings(
     private val splitKeys: List<Bytes> = emptyList(),
     private val joinAddress: InetSocketAddress? = null,
     private val adminAddress: InetSocketAddress? = null,
+    private val copies: Int? = null,
 ) {
     fun launch(): NodeProcess {
         val config = directory.resolve("$nodeId.properties")
@@ -27,6 +28,7 @@ internal class ServerSettings(
         if (splitKeys.isNotEmpty()) config.appendText("split.keys=${splitKeys.joinToString(",") { "0x" + HexFormat.of().formatHex(it.toByteArray()) }}\n")
         members.forEach { (id, address) -> config.appendText("member.$id=${address.text}\n") }
         if (joinAddress != null) config.appendText("join.address=${joinAddress.text}\n")
+        if (copies != null) config.appendText("copies=$copies\n")
         if (adminAddress != null) config.appendText("admin.address=${adminAddress.text}\n")
 
         return launchServerProgram(nodeId, directory, listOf(config.toString()))

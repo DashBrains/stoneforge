@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/DashBrains/stoneforge/actions/workflows/ci.yml/badge.svg)](https://github.com/DashBrains/stoneforge/actions/workflows/ci.yml)
 
-Stoneforge is a distributed RocksDB. It keeps an ordered key-value store on three nodes and replicates every write with Raft. It runs as a server or as a library inside a JVM application.
+Stoneforge is a distributed RocksDB. It keeps an ordered key-value store on three or more nodes and replicates every write with Raft. It runs as a server or as a library inside a JVM application.
 
 > [!WARNING]
 > Stoneforge is not ready for use. Three servers work together and survive killed processes. They have no authentication or encryption. Run them only on a network you trust. See [current limits](#current-limits).
@@ -10,15 +10,16 @@ Stoneforge is a distributed RocksDB. It keeps an ordered key-value store on thre
 ## What works today
 
 - The store supports `get`, `getMany`, `scan` and an atomic `write` that can require keys to hold expected values.
-- The cluster acknowledges a write after a majority of nodes has it on disk.
+- The cluster acknowledges a write after a majority of the nodes that keep its range has it on disk.
 - A cluster divides its keys into ranges, each with its own leader, and can split a range while it runs. See [ranges](#ranges).
-- Every node accepts every read, write and split, whichever node leads the range.
+- A cluster can have more nodes than copies. Three nodes keep each range by default, see [copies](#copies).
+- Every node accepts every read, write and split, also for ranges that it does not hold.
 - By default, a read sees every write acknowledged before the read started. A read can ask for less, see [read consistency](#read-consistency).
 - A node that crashes or loses power recovers from its own disk and catches up with the others.
 - Each range keeps its log short. A node that was offline too long to catch up from the log of a range fetches the data of that range from another node.
 - An empty node with a new ID can take the place of a dead one while reads and writes continue. See [replace a dead server](#replace-a-dead-server).
 
-The tests run three or five nodes in one process, cut their power, drop their messages and partition their network while clients read, write and split ranges. Another test runs three nodes in separate processes and stops, kills or freezes them while clients do the same. It runs once with servers and once with applications that have a node inside. All these tests check that the writes and strong reads of the clients fit one correct order of operations.
+The tests run three or five nodes in one process, cut their power, drop their messages and partition their network while clients read, write and split ranges. Another test runs the nodes in separate processes and stops, kills or freezes them while clients do the same. It runs with three servers, with five servers that keep three copies, and with three applications that have a node inside. All these tests check that the writes and strong reads of the clients fit one correct order of operations.
 
 ## The API
 
@@ -43,8 +44,10 @@ The interface also has `put` and `delete`, which call `write` with one item. SQL
 | Consistency | What the read sees | When no leader answers |
 | --- | --- | --- |
 | `STRONG` (default) | Every write acknowledged before the read started | Fails with `Unavailable` after about eight seconds, or after the timeout of a `RemoteStore` |
-| `BEST_EFFORT` | The same, if the leader confirms it and this node catches up within about a second | Answers from the node's own data, which can be outdated |
-| `EVENTUAL` | The node's own data, which can be outdated | Makes no difference, because the node asks no other node |
+| `BEST_EFFORT` | The same, if the leader confirms it and this node catches up within about a second | Answers from the data of one node, which can be outdated |
+| `EVENTUAL` | The data of one node, which can be outdated | Makes no difference |
+
+A node answers an `EVENTUAL` read from its own data without any message if it holds the range. Otherwise it needs one message to a node that does, and one back. With five nodes and three copies, two of five nodes lack each range. If all nodes that hold the range are down, every read fails with `Unavailable`.
 
 The answer to a `BEST_EFFORT` read does not say whether it can be outdated. No kind of read returns a write that the cluster can still lose.
 
@@ -62,6 +65,14 @@ A range can also split by itself once it grows too large. Set `split.auto.max.by
 
 A `scan` page ends with its range and can be empty. Continue from `nextKey` until it is `null`.
 
+### Copies
+
+The setting `copies` of a server, or `NodeOptions.copies` in an application, says how many nodes keep each range. The number must be odd, and three is the default. Three copies survive the loss of one of their nodes, five the loss of two. It applies when the cluster is created and never changes. If the cluster starts with fewer nodes than copies, every node keeps everything.
+
+The nodes that create the cluster share out the first ranges. With five nodes and three copies, each range lies on three of the five. Set `split.keys` so that there are at least as many first ranges as nodes. Without it, all data starts in one range on three nodes, and a later split leaves both halves there.
+
+A cluster of five nodes also keeps three copies unless you set another number. Set `copies` to 5 if the data must survive the loss of any two nodes.
+
 ## Current limits
 
 | Limit | Reason |
@@ -69,7 +80,7 @@ A `scan` page ends with its range and can be empty. Continue from `nextKey` unti
 | Anyone who can reach a node can read and change all data. | Authentication and encryption have no design yet. |
 | One write can hold up to 4 MiB. | Nodes send each other every write in one message. |
 | A node can stay behind if the store is large and writes never slow down. | A node has to fetch all data between two snapshots. See the [design](docs/design.md#limits). |
-| More nodes do not hold more data. A new node holds nothing until it takes the place of another one. | Ranges cannot move between nodes yet. See the [roadmap](docs/roadmap.md#more-nodes-than-copies). |
+| Only the nodes that create a cluster share its data. A new node holds nothing until it takes the place of another one. | Ranges cannot move between nodes yet. See the [roadmap](docs/roadmap.md#more-nodes-than-copies). |
 | A server that joined later can only move to a new address while a majority of the others answers. | The cluster has to store the new address, and it cannot reach the server before that. |
 | Start every node of a new cluster once before you store data. | A node refuses one that lost its data only if the cluster has registered it or the two have met. Otherwise a node that lost its data and one that never ran could accept writes without the stored data, while the third is down. |
 | Nodes and clients must all run the same version. | Rolling upgrades have no design yet. |
@@ -107,7 +118,8 @@ server/build/install/server/bin/server n1.properties
 | `data.dir` | Where this node keeps its data. |
 | `client.address` | Where this node serves clients. |
 | `member.<id>` | Where the node `<id>` listens for other nodes. Every server that creates the cluster lists all of them, and keeps that list after a replacement. A server that joins later lists only itself. |
-| `join.address` | Only for a server that joins an existing cluster. The member address of any running server, which adds the new one to the cluster at its first start. That needs a majority of the cluster. The new server gets the first split keys from there, so do not set `split.keys`. |
+| `copies` | How many servers keep each range. An odd number, 3 by default. Every server that creates the cluster needs the same number. Never change it. |
+| `join.address` | Only for a server that joins an existing cluster. The member address of any running server, which adds the new one to the cluster at its first start. That needs a majority of the servers that keep the list of the servers. The new server gets the first split keys and the number of copies from there, so set neither `split.keys` nor `copies`. |
 | `admin.address` | Where this server accepts `replace-node`. Without this setting, it does not. Everyone who can reach the address can replace servers, so use localhost or a private network. |
 | `split.keys` | The keys at which the first ranges are cut, in ascending order and separated by commas. Each is ASCII text, or hex after `0x`. Every node that creates the cluster needs the same keys. Never change them, also not after a later split. Without this setting, the cluster starts with one range. |
 | `split.auto.max.bytes` | Splits a range once its keys and values take more bytes than this. A node checks a range only when it takes more than that in memory and in files. The files are compressed, so a range with repetitive data can first hold several times as much. Without this setting, only callers split ranges. With it, set a smaller `snapshot.entries`, because every new range keeps its own log entries in memory. |
@@ -144,7 +156,7 @@ member.n4=127.0.0.1:7204
 join.address=127.0.0.1:7202
 ```
 
-Start the new server. It joins the cluster but holds no data yet. Then run `replace-node` with the admin address, the dead ID and the new ID:
+Start the new server. It joins the cluster but holds no data yet. It already serves clients, and passes their calls on to the others. Then run `replace-node` with the admin address, the dead ID and the new ID:
 
 ```sh
 server/build/install/server/bin/server n4.properties
@@ -159,23 +171,23 @@ range 0: added n4 as a learner
 range 0: n4 does not have the data yet
 range 0: removed n1
 range 0: promoted n4 to voter
-range 0: replacement is done
+range 0: complete
 range 1: added n4 as a learner
 range 1: n4 does not have the data yet
 range 1: removed n1
 range 1: promoted n4 to voter
-range 1: replacement is done
+range 1: complete
 removed n1 from the list of nodes
 Replacement complete.
 ```
 
 Range 0 is internal and holds the list of the servers.
 
-It exits with 0 after a success, with 1 after a failure and with 2 for wrong arguments. It waits as long as the new server or a majority does not answer, and says so. You can run it again at any time, also through another server.
+It exits with 0 after a success, with 1 after a failure and with 2 for wrong arguments. A range that the dead server did not keep shows only the last line. The command waits as long as the new server or a majority does not answer, and says so. You can run it again at any time, also through another server.
 
-- Reads and writes continue meanwhile. Until the command is done, a cluster of three does not survive the loss of another server.
+- Reads and writes continue meanwhile. With three copies, a range that the dead server kept does not survive the loss of another of its servers until the command is done.
 - Run only one replacement at a time in a cluster.
-- If the new server dies before the command is done, replace the first dead server by another new one, and then the second dead one by the same. The command names the servers that keep a range which it could not replace.
+- If the new server dies before the command is done, replace the first dead server by another new one, and then the second dead one by the same.
 - Leave the `member` lines of the other servers as they are. They name the servers that created the cluster.
 - Add the client address of the new server to your clients.
 
@@ -228,11 +240,11 @@ node.put(Bytes.ofUtf8("key"), Bytes.ofUtf8("value")).whenComplete { result, fail
 }
 ```
 
-Each range gets a leader within a few seconds after two nodes have started. A write, a split or a strong read waits up to eight seconds for a leader and then fails with `Unavailable`. Such a call had no effect, so the application can repeat it. A write whose answer got lost fails with `OutcomeUnknown`. It may or may not take effect. If the connection that carried the write breaks, the node typically reports the unknown outcome after about half a second. A split can fail the same way, and repeating it is harmless.
+Each range gets a leader within a few seconds after a majority of its nodes has started. A write, a split or a strong read waits up to eight seconds for a leader and then fails with `Unavailable`. Such a call had no effect, so the application can repeat it. A write whose answer got lost fails with `OutcomeUnknown`. It may or may not take effect. If the connection that carried the write breaks, the node typically reports the unknown outcome after about half a second. A split can fail the same way, and repeating it is harmless.
 
 Close the node before the application ends. A node that is killed instead recovers on its next start. If `node.stopped` completes and you did not close the node, its storage failed or it no longer belongs to the cluster. The log says which. After a storage failure, close the node and start it again. A node that no longer belongs to the cluster was replaced or lost its data, and stops again under the same ID. Do not call `close` in a callback of the node, because the node cannot wait for its own thread.
 
-To replace a dead node, start one with a new ID and the address of a running member. It joins the cluster but holds no data yet. Then call `replaceNode` on any other running node:
+To replace a dead node, start one with a new ID and the address of a running member. It joins the cluster but holds no data yet, so it passes every call on. Then call `replaceNode` on any other running node:
 
 ```kotlin
 val address = InetSocketAddress("127.0.0.1", 7204)
@@ -268,7 +280,7 @@ Check more simulated histories, or replay one that failed:
 | `client` | The client for remote servers and its network protocol |
 | `server` | The server process |
 | `benchmark` | The tool that measures a running cluster |
-| `microraft` | The source of MicroRaft 0.9 with a fix, under its own license |
+| `microraft` | The source of MicroRaft 0.9 with two fixes, under its own license |
 | `docs/design.md` | How it works |
 | `docs/decisions.md` | Choices that are expensive to reverse, and why |
 | `docs/benchmarks.md` | Speed measurements and a comparison with etcd, TiKV and FoundationDB |

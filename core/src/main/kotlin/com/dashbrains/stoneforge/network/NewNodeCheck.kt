@@ -21,7 +21,6 @@ private const val ANSWER_TIMEOUT_SECONDS = 5L
  */
 internal class NewNodeCheck(
     private val identity: NodeIdentity,
-    private val splitKeysHash: Long,
     private val nodes: () -> NodeList,
     private val addressOf: (String) -> InetSocketAddress?,
 ) {
@@ -53,7 +52,7 @@ internal class NewNodeCheck(
             },
         )
         requests.onNext(
-            PeerEnvelope.newBuilder().setFrom(identity.nodeId).setTo(newNodeId).setSplitKeysHash(splitKeysHash).setInstanceId(identity.instanceId)
+            PeerEnvelope.newBuilder().setFrom(identity.nodeId).setTo(newNodeId).setPlacementHash(identity.placementHash()).setInstanceId(identity.instanceId)
                 .addMessages(NodeMessageCodec.encode(NodeMessage.Nodes(list)))
                 .build(),
         )

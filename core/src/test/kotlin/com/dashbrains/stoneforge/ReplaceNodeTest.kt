@@ -44,7 +44,7 @@ class ReplaceNodeTest {
         val progress = ConcurrentLinkedQueue<String>()
         host.replaceNode("n3", "n4") { progress += it }.get(60, TimeUnit.SECONDS)
 
-        for (rangeId in 0..3) assertTrue("range $rangeId: replacement is done" in progress, "$progress")
+        for (rangeId in 0..3) assertTrue("range $rangeId: complete" in progress, "$progress")
         for (key in keys) assertEquals(value, answer(newNode.get(key)))
 
         val other = hosts.keys.single { it != hostId }

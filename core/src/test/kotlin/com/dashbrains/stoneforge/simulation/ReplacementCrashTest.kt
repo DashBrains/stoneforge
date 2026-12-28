@@ -15,7 +15,7 @@ private val CRASH_DELAYS_MILLIS = listOf(0L, 40, 150, 600)
 /** Each lies in another range. */
 private val RANGE_PREFIXES = listOf("a", "h", "p")
 
-/** Cuts the power of nodes at every step of a replacement while clients write. The three nodes start with one range. */
+/** Cuts the power of nodes at every step of a replacement while clients write. The nodes start with one range. */
 class ReplacementCrashTest {
 
     @TempDir
@@ -35,13 +35,20 @@ class ReplacementCrashTest {
     @Test
     fun `goes on after a crash of all nodes at every step`() = crashAtEveryStep(Victim.ALL)
 
+    /** Two of the nodes have none of the ranges, and one of these runs the replacement at times. */
+    @Test
+    fun `goes on after a crash of the new node at every step while three of five nodes keep each range`() = crashAtEveryStep(Victim.NEW_NODE, nodeCount = 5)
+
+    @Test
+    fun `goes on after a crash of all nodes at every step while three of five nodes keep each range`() = crashAtEveryStep(Victim.ALL, nodeCount = 5)
+
     /** The replacement has to finish, and every acknowledged write has to be on all nodes at the end. */
-    private fun crashAtEveryStep(victim: Victim) {
+    private fun crashAtEveryStep(victim: Victim, nodeCount: Int = 3) {
         val moments = (-1..2).flatMap { step -> CRASH_DELAYS_MILLIS.map { step to it } }
 
         moments.parallelStream().forEach { (stepNumber, delay) ->
             try {
-                SimulatedCluster(seed = 1, Files.createTempDirectory(directory, "cluster")).use { crashDuringReplacement(it, victim, stepNumber, delay) }
+                SimulatedCluster(seed = 1, Files.createTempDirectory(directory, "cluster"), nodeCount, copies = 3).use { crashDuringReplacement(it, victim, stepNumber, delay) }
             } catch (failure: Throwable) {
                 throw AssertionError("$victim crashes $delay ms after step $stepNumber: ${failure.message}", failure)
             }
@@ -52,7 +59,7 @@ class ReplacementCrashTest {
     private fun crashDuringReplacement(cluster: SimulatedCluster, victim: Victim, stepNumber: Int, delay: Long) {
         val keys = cluster.splitAndFill()
         val dead = cluster.loseLeader()
-        cluster.join("n4")
+        cluster.join(NEW_NODE)
         val writer = Writer(cluster)
         var crashCount = 0
         val crash = { rangeId: Long ->
@@ -63,7 +70,7 @@ class ReplacementCrashTest {
                 cluster.loop.after(700) { ids.forEach(cluster::start) }
             }
         }
-        val replacement = SimulatedReplacement(cluster, dead, "n4")
+        val replacement = SimulatedReplacement(cluster, dead, NEW_NODE)
         replacement.afterStep = { rangeId, _ -> if (replacement.stepsIn(rangeId).size == stepNumber + 1) crash(rangeId) }
         if (stepNumber < 0) crash(cluster.ranges.single().id)
         replacement.start()
@@ -79,11 +86,11 @@ class ReplacementCrashTest {
 
     private fun victimsOf(cluster: SimulatedCluster, victim: Victim, rangeId: Long): List<String> {
         // During an election nobody leads, and the crash hits one that may win it.
-        val leader = cluster.lastLeadOf(rangeId)?.first?.takeIf { cluster.node(it) != null } ?: cluster.nodeIds.first { it != "n4" }
+        val leader = cluster.lastLeadOf(rangeId)?.first?.takeIf { cluster.node(it) != null } ?: cluster.nodeIds.first { it != NEW_NODE }
         val ids = when (victim) {
             Victim.LEADER -> listOf(leader)
-            Victim.FOLLOWER -> cluster.nodeIds.filter { it != leader && it != "n4" }
-            Victim.NEW_NODE -> listOf("n4")
+            Victim.FOLLOWER -> cluster.nodeIds.filter { it != leader && it != NEW_NODE }
+            Victim.NEW_NODE -> listOf(NEW_NODE)
             Victim.ALL -> cluster.nodeIds
         }
 

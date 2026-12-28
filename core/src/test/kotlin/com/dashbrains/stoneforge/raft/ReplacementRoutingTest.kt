@@ -50,7 +50,7 @@ internal class ReplacementRoutingTest : FollowerTest() {
 
         val second = replica.advance(replacement)
         val current = awaitRequest<ReplicaMessage.ReplacementRequest>()
-        answer(ReplicaMessage.ReplacementAnswer(lost.callId, ReplacementStep.Done))
+        answer(ReplicaMessage.ReplacementAnswer(lost.callId, ReplacementStep.Done(end = null)))
         assertFalse(second.isDone)
 
         val wait = ReplacementStep.Wait("n4 does not have the data yet")

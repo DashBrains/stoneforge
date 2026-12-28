@@ -2,8 +2,6 @@ package com.dashbrains.stoneforge.range
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.StoreException
-import com.dashbrains.stoneforge.raft.Replacement
-import com.dashbrains.stoneforge.raft.ReplacementRange
 import com.dashbrains.stoneforge.raft.ReplacementStep
 import com.dashbrains.stoneforge.simulation.EventLoop
 import com.dashbrains.stoneforge.storage.ClusterNode
@@ -22,8 +20,9 @@ import kotlin.test.assertTrue
 class NodeReplacementTest {
     private val loop = EventLoop()
     private val calls = mutableListOf<Long>()
+    private val cluster = FakeRange(KeyRange.CLUSTER)
     private val first = FakeRange(KeyRange.ALL)
-    private var ranges = listOf(first)
+    private var ranges = listOf(cluster, first)
     private var nodes = nodeList(active = setOf("self", "dead", "current"), removed = setOf("former"))
 
     /** The nodes that left the list, and the answers to the next attempts if they fail. */
@@ -35,10 +34,11 @@ class NodeReplacementTest {
         nodeId = "self",
         founders = setOf("self", "dead", "founder"),
         nodes = { nodes },
-        ranges = { ranges },
+        ranges = { ranges.map { it.range } },
+        advance = { id, _ -> ranges.single { it.range.id == id }.advance() },
         problemWith = { CompletableFuture.completedFuture(problems.removeFirstOrNull()) },
         remove = { id ->
-            assertTrue(calls.size >= ranges.size, "the node leaves the list before the ranges")
+            assertTrue(calls.toSet() == ranges.filterNot { it == cluster }.map { it.range.id }.toSet(), "the node leaves the list before the ranges")
             removalFailures.removeFirstOrNull()?.let { CompletableFuture.failedFuture<Unit>(it) } ?: CompletableFuture.completedFuture(Unit).also { removed += id }
         },
         isStopping = { isStopping },
@@ -78,6 +78,7 @@ class NodeReplacementTest {
 
         assertEquals(
             listOf(
+                "range 0: complete",
                 "range 1: new does not have the data yet",
                 "range 1: waiting for the range to be available",
                 "range 1: waiting to confirm the last step",
@@ -85,7 +86,7 @@ class NodeReplacementTest {
                 "range 1: added new as a learner",
                 "range 1: removed dead",
                 "range 1: promoted new to voter",
-                "range 1: replacement is done",
+                "range 1: complete",
                 "removed dead from the list of nodes",
             ),
             updates,
@@ -103,25 +104,59 @@ class NodeReplacementTest {
         assertEquals(listOf(1L), calls)
     }
 
+    /** The reports still show the bounds from before the split, but the leader knows better. */
     @Test
-    fun `waits for a committed split before choosing the next range in key order`() {
+    fun `waits to hear of a range that a split has cut off`() {
         val later = FakeRange(KeyRange(2, Bytes.ofUtf8("z"), null))
         val split = FakeRange(KeyRange(90, Bytes.ofUtf8("m"), later.range.start))
-        val catchingUp = CompletableFuture<Unit>()
-        first.catchUps += CompletableFuture.failedFuture<Unit>(StoreException.Unavailable())
-        first.catchUps += catchingUp
-        ranges = listOf(first, later)
+        val updates = mutableListOf<String>()
+        first.answer(ReplacementStep.Done(end = split.range.start))
+        ranges = listOf(cluster, first, later)
 
+        val result = start { updates += it }
+        loop.runFor(10_000)
+        assertFalse(result.isDone)
+        assertEquals("waiting to hear of every range of the cluster", updates.last())
+        assertEquals(emptyList(), removed)
+
+        ranges = listOf(cluster, first, split, later)
+        loop.runFor(1_000)
+
+        assertEquals(listOf(1L, 2L, 90L), calls)
+        result.join()
+    }
+
+    @Test
+    fun `waits to hear of the range with the list of nodes and of the last keys`() {
+        val upper = FakeRange(KeyRange(2, Bytes.ofUtf8("m"), null))
+        val lower = FakeRange(KeyRange(1, Bytes.EMPTY, upper.range.start))
+        ranges = listOf(lower, upper)
+        val result = start()
+        loop.runFor(5_000)
+        assertFalse(result.isDone, "nobody looked at the list of nodes")
+
+        ranges = listOf(cluster, lower, upper)
+        loop.runFor(1_000)
+        result.join()
+
+        ranges = listOf(cluster, lower)
+        val second = start()
+        loop.runFor(5_000)
+        assertFalse(second.isDone, "nobody looked at the last keys")
+    }
+
+    /** The end that its leader gave then lies behind the start of the next range. */
+    @Test
+    fun `a range that is split after it was finished leaves no gap`() {
+        val middle = FakeRange(KeyRange(2, Bytes.ofUtf8("g"), Bytes.ofUtf8("m")))
+        val inFlight = CompletableFuture<ReplacementStep>()
+        middle.steps += inFlight
+        ranges = listOf(cluster, first, middle)
         val result = start()
         loop.runFor(1_000)
-        assertFalse(result.isDone)
-        assertEquals(listOf(1L), calls)
-
-        ranges = listOf(first, split, later)
-        catchingUp.complete(Unit)
+        inFlight.complete(ReplacementStep.Done(middle.range.end))
         loop.runFor(0)
 
-        assertEquals(listOf(1L, 90L, 2L), calls)
         result.join()
     }
 
@@ -220,8 +255,8 @@ class NodeReplacementTest {
 
         result.join()
         other.join()
-        assertEquals(firstUpdates, otherUpdates, "the second caller does not know what the replacement waits for")
-        assertEquals(3, firstUpdates.size)
+        assertEquals(firstUpdates.drop(1), otherUpdates, "the second caller does not know what the replacement waits for")
+        assertEquals(4, firstUpdates.size)
         assertEquals(listOf(1L, 1L), calls)
     }
 
@@ -250,24 +285,7 @@ class NodeReplacementTest {
         loop.runFor(1_000)
 
         result.join()
-        assertEquals(listOf("new does not answer at new.example:7000", "range 1: replacement is done", "removed dead from the list of nodes"), updates)
-    }
-
-    /** An earlier new node can have died after it had taken over some of the ranges. */
-    @Test
-    fun `fails after the last range if another node has taken the place in one of them`() {
-        val later = FakeRange(KeyRange(2, Bytes.ofUtf8("z"), null))
-        first.answer(ReplacementStep.NotReplaced(setOf("self", "current", "earlier")))
-        ranges = listOf(first, later)
-
-        val result = start()
-        loop.runFor(1_000)
-
-        assertEquals(listOf(1L, 2L), calls)
-        val message = checkNotNull(assertIs<IllegalStateException>(failureOf(result)).message)
-        assertContains(message, "new did not take over 1 of 2 ranges")
-        assertContains(message, "range 1 by [self, current, earlier]")
-        assertEquals(listOf("dead"), removed, "no range has the dead node anymore")
+        assertEquals(listOf("new does not answer at new.example:7000", "range 0: complete", "range 1: complete", "removed dead from the list of nodes"), updates)
     }
 
     @Test
@@ -283,7 +301,7 @@ class NodeReplacementTest {
         result.join()
         assertEquals(listOf("dead"), removed)
         val waits = listOf("list of nodes: waiting for the range to be available", "list of nodes: waiting to confirm the last step")
-        assertEquals(waits + "removed dead from the list of nodes", updates.drop(1))
+        assertEquals(waits + "removed dead from the list of nodes", updates.drop(2))
     }
 
     private fun start(onProgress: (String) -> Unit = {}) = replacement.start("dead", "new", onProgress)
@@ -301,9 +319,8 @@ class NodeReplacementTest {
 
     private fun failureOf(result: CompletableFuture<Unit>): Throwable? = result.handle { _, failure -> failure }.getNow(null)
 
-    private inner class FakeRange(override val range: KeyRange) : ReplacementRange {
+    private inner class FakeRange(val range: KeyRange) {
         val steps = ArrayDeque<CompletableFuture<ReplacementStep>>()
-        val catchUps = ArrayDeque<CompletableFuture<Unit>>()
 
         fun answer(step: ReplacementStep) {
             steps += CompletableFuture.completedFuture(step)
@@ -313,11 +330,9 @@ class NodeReplacementTest {
             steps += CompletableFuture.failedFuture<ReplacementStep>(failure)
         }
 
-        override fun advance(replacement: Replacement): CompletableFuture<ReplacementStep> {
-            calls += range.id
-            return steps.removeFirstOrNull() ?: CompletableFuture.completedFuture(ReplacementStep.Done)
+        fun advance(): CompletableFuture<ReplacementStep> {
+            if (!range.isCluster) calls += range.id
+            return steps.removeFirstOrNull() ?: CompletableFuture.completedFuture(ReplacementStep.Done(range.end))
         }
-
-        override fun catchUp(): CompletableFuture<Unit> = catchUps.removeFirstOrNull() ?: CompletableFuture.completedFuture(Unit)
     }
 }
