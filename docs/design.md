@@ -232,7 +232,7 @@ The node installs all files in one step. The batch that moves the applied index 
 
 A new range on this node starts from the same marker as after a normal split, but its data can hold later entries. That is safe. The data holds only committed entries, and the node has told nobody that it holds later ones in its log. Its replay skips what the data already has.
 
-A leader cannot send the data if it has not applied a split that the node already knows if it is replacing the data itself, or if it does not hold all of the ranges. It then refuses. The node asks another voter with the next offer, and does the same if a node stops answering or sends data that is older than the offer. Every voter holds only committed entries, so any of them can help.
+A leader cannot send the data if it has not applied a split that the node already knows, if it is replacing the data itself, or if it does not hold all of the ranges. It then refuses. The node asks another voter with the next offer, and does the same if a node stops answering or sends data that is older than the offer. Every voter holds only committed entries, so any of them can help.
 
 ## Replacing a node
 

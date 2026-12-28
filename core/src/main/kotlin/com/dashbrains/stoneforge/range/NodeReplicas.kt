@@ -113,10 +113,8 @@ internal class NodeReplicas private constructor(
             table
         }
 
-        routing.close()
-
-        // One of them can still have applied a split before it stopped.
-        return allOf(current.everything.map(Replica::stop)).thenCompose {
+        // A split or the routing executor can still have added a replica meanwhile.
+        return allOf(current.everything.map(Replica::stop) + routing.close()).thenCompose {
             if (table !== current) stop() else CompletableFuture.completedFuture(Unit)
         }.thenApply {
             stopped.complete(Unit)

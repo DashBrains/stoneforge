@@ -63,9 +63,20 @@ internal class RangeRouting(
         execute(::tick)
     }
 
-    fun close() {
+    /** Completes once nothing that began before, such as [onTick], runs anymore. */
+    fun close(): CompletableFuture<Unit> {
         closed = true
-        execute(pending::close)
+        val finished = CompletableFuture<Unit>()
+        val isAccepted = execute {
+            try {
+                pending.close()
+            } finally {
+                finished.complete(Unit)
+            }
+        }
+
+        if (!isAccepted) finished.complete(Unit)
+        return finished
     }
 
     private fun tick() {

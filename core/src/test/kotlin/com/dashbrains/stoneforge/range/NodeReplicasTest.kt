@@ -2,14 +2,23 @@ package com.dashbrains.stoneforge.range
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Scan
+import com.dashbrains.stoneforge.network.NodeMessage
+import com.dashbrains.stoneforge.raft.Replica
+import com.dashbrains.stoneforge.raft.ReplicaConfig
 import com.dashbrains.stoneforge.raft.ReplicaMessage
+import com.dashbrains.stoneforge.raft.ReplicaRuntime
+import com.dashbrains.stoneforge.raft.ReplicaTransport
 import com.dashbrains.stoneforge.storage.AppliedState
+import com.dashbrains.stoneforge.storage.GroupMembers
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.NodeIdentity
 import com.dashbrains.stoneforge.storage.copyAfterPowerLoss
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
+import java.time.Clock
+import java.util.Random
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -20,6 +29,7 @@ import kotlin.io.path.name
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /** One node without others, with real threads, so that its ranges share the syncs of the log. */
@@ -97,7 +107,7 @@ class NodeReplicasTest {
 
         NodeDatabase.open(directory.resolve("data")).use { database ->
             val other = identity.copy(splitKeys = identity.splitKeys.drop(1))
-            assertFailsWith<IllegalStateException> { NodeReplicas.open(other, database, RangeRuntime(RangeExecutors("test").forUpkeep(), java.time.Clock.systemUTC(), java.util.Random())) { range, _ -> error("it opened range ${range.id}") } }
+            assertFailsWith<IllegalStateException> { NodeReplicas.open(other, database, RangeRuntime(RangeExecutors("test").forUpkeep(), Clock.systemUTC(), Random())) { range, _ -> error("it opened range ${range.id}") } }
         }
     }
 
@@ -137,6 +147,39 @@ class NodeReplicasTest {
         assertEquals(1, handled.get(), "the message waits for the range")
         unblock.countDown()
         stopped.get(10, TimeUnit.SECONDS)
+    }
+
+    /** The caller closes the database after the stop, and a replica that still runs would crash the process. */
+    @Test
+    fun `the stop waits for a replica that is just being added`() {
+        val executors = RangeExecutors("n1")
+        val isOpening = CountDownLatch(1)
+        val goOn = CountDownLatch(1)
+        val added = CompletableFuture<Replica>()
+
+        NodeDatabase.open(directory.resolve("data")).use { database ->
+            val runtime = RangeRuntime(executors.forRouting(), Clock.systemUTC(), Random())
+            val replicas = NodeReplicas.open(NodeIdentity("n1", setOf("n2"), emptyList()), database, runtime) { range, onRangesAdded ->
+                isOpening.countDown()
+                goOn.await(20, TimeUnit.SECONDS)
+                val own = ReplicaRuntime(executors.forRange(range), ReplicaTransport { _, _ -> null }, Clock.systemUTC(), Random())
+                Replica.open(ReplicaConfig("n1", emptySet(), range), database, own, onRangesAdded).also(added::complete)
+            }
+            replicas.start().get(10, TimeUnit.SECONDS)
+            val founder = GroupMembers(setOf("n2"), voting = setOf("n2"))
+            val withNew = GroupMembers(setOf("n1", "n2"), voting = setOf("n2"))
+            val report = RangeHolding(KeyRange.ALL, 1, founder, withNew, 1, "n2", 1)
+            replicas.receive("n2", NodeMessage.Holdings(incarnation = 1, revision = 1, part = 0, parts = 1, full = true, listOf(report)))
+            assertTrue(isOpening.await(10, TimeUnit.SECONDS), "the node did not add the range")
+
+            val stopped = replicas.stop()
+            assertFalse(stopped.isDone, "the stop does not wait for the new replica")
+            goOn.countDown()
+            stopped.get(10, TimeUnit.SECONDS)
+
+            assertTrue(added.get(10, TimeUnit.SECONDS).stopped.isDone, "the new replica still runs")
+            assertTrue(executors.shutdown(timeoutSeconds = 10))
+        }
     }
 
     /** A recovered replica applies the entries of its log only once it leads, so the test waits for a write of each range. */
