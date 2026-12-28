@@ -114,6 +114,8 @@ The alternative was to install the lower half first, delete the rest and fetch e
 
 The cost is one larger transfer, which starts over as a whole if it fails.
 
+This changed when ranges began to move. A node can now ask when no voter of the old range holds the new ones anymore. It then takes what the sender has and deletes the rest. The case above cannot occur, because a node only gives up a new range after the others have its data.
+
 ## 15. The source of MicroRaft is part of this repository
 
 The `microraft` module holds the source of MicroRaft 0.9 with its tests. Release 0.9 has an election bug. If one of three nodes is down, the other two can refuse to elect each other forever. A node in an earlier term never learns the later one, although the refusal names it.
@@ -200,3 +202,22 @@ It has these costs.
 - Every node needs a connection to every other one, also without a common range.
 - After a split or a change of leader, a node can ask the wrong one for a moment. The call then takes longer.
 - A node that has just started does not know the ranges elsewhere until the first reports arrive.
+
+## 21. Every copy of a range has a number of its own
+
+A range can move away from a node and come back later. A member of a range is therefore a replica, which is a node ID and a number. The nodes that keep a range from its start have replicas with the number 0. One that is added later gets a higher number, which follows from the log index of the last change of the members. A node drops a Raft message that is meant for another number than its own.
+
+Without the number, the node that comes back would be taken for the member that it was before. It has deleted its votes and its log since. Another node that is behind could still count on them and lead without acknowledged writes. The alternative was to never let a node have the same range twice. That needs no number, but in a small cluster the moves would soon run out of nodes. CockroachDB also gives [each replica of a range the next number](https://github.com/cockroachdb/cockroach/blob/master/pkg/roachpb/metadata.proto).
+
+A node deletes its copy once a member of the range shows it committed members without that copy. One member is enough, because a number is never used again, so a copy that was removed can never become a member once more. In TiKV, [a message from another node tells the replica to remove itself](https://github.com/tikv/tikv/blob/master/components/raftstore/src/store/fsm/peer.rs). In CockroachDB, a node [looks its range up in the meta ranges](https://github.com/cockroachdb/cockroach/blob/master/pkg/kv/kvserver/replica_gc_queue.go) before it deletes the replica. Here the nodes already send each other reports with the committed members, so there is no extra message.
+
+A node that hears of no member keeps its copy, however long that takes. Time alone never deletes data.
+
+A move adds the new copy before it removes the old one. A replacement does it the other way round, because the node that it removes is dead. While a move has both, a range with three copies has four voters, and three of them must answer. The range still survives the loss of any one node, as before.
+
+It has these costs.
+
+- A node keeps a small note about each range that it once held, for good.
+- Every Raft message carries two more numbers.
+- The disk space of a deleted copy comes back only when RocksDB compacts the files.
+- The stored data has a new format, and older data directories cannot be opened.
