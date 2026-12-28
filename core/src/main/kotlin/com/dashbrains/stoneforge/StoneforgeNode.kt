@@ -140,7 +140,9 @@ class StoneforgeNode private constructor(
                 )
                 val transportConnections = PeerConnections(
                     options.nodeId, identity.instanceId, directory, splitKeysHash, System::nanoTime, peers::get,
-                ) { peerId, response -> refusals.record(peerId, response.refusal, response.votersList.toPeerAddresses()) }
+                    onResponse = { peerId, response -> refusals.record(peerId, response.refusal, response.votersList.toPeerAddresses()) },
+                    onDisconnect = { stream -> replicas?.connectionLost(stream) },
+                )
                 connections = transportConnections
                 val raft = raftConfig(options)
                 val random = SecureRandom()

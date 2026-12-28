@@ -10,6 +10,7 @@ import com.dashbrains.stoneforge.history.Call
 import com.dashbrains.stoneforge.history.Request
 import com.dashbrains.stoneforge.network.PeerMessageCodec
 import com.dashbrains.stoneforge.raft.CallTime
+import com.dashbrains.stoneforge.raft.PeerStream
 import com.dashbrains.stoneforge.raft.Replica
 import com.dashbrains.stoneforge.raft.ReplicaConfig
 import com.dashbrains.stoneforge.raft.ReplicaMessage
@@ -84,6 +85,11 @@ internal class SimulatedCluster(
     /** The chance of losing a message, and separately of delivering it twice or late. */
     var messageFaultRate = 0.0
 
+    /** The chance that the stream of a message breaks soon after it, while both nodes keep running. */
+    var streamFaultRate = 0.0
+    var streamBreakCount = 0
+        private set
+
     /** How much later than usual a message from one node to another arrives, or `null` if it gets lost. */
     var extraDelayMillis: (from: String, to: String) -> Long? = { _, _ -> 0 }
 
@@ -116,6 +122,7 @@ internal class SimulatedCluster(
 
     inner class Node(val id: String, val database: NodeDatabase, val databaseDirectory: Path) {
         var alive = true
+        val outgoing = mutableMapOf<String, PeerStream>()
         val lastCheckedIndexes = mutableMapOf<Long, Long>()
         lateinit var replicas: NodeReplicas
         var balancer: LeaderBalancer? = null
@@ -225,9 +232,7 @@ internal class SimulatedCluster(
     }
 
     fun crash(id: String) {
-        val node = running.remove(id) ?: return
-        node.balancer?.close()
-        node.alive = false
+        val node = disconnect(id) ?: return
 
         val restart = (restarts[id] ?: 0) + 1
         restarts[id] = restart
@@ -243,11 +248,19 @@ internal class SimulatedCluster(
         // The next start looks for the disk under the next number, and finds none.
         restarts[id] = (restarts[id] ?: 0) + 1
 
-        val node = running.remove(id) ?: return
-        node.balancer?.close()
-        node.alive = false
+        val node = disconnect(id) ?: return
         node.database.close()
         node.databaseDirectory.toFile().deleteRecursively()
+    }
+
+    private fun disconnect(id: String): Node? {
+        val node = running.remove(id) ?: return null
+        node.balancer?.close()
+        node.alive = false
+
+        for (peer in running.values) peer.outgoing.remove(id)?.let(peer.replicas::connectionLost)
+
+        return node
     }
 
     /** Starts a node with an empty disk. It belongs to no range until the leaders add it. */
@@ -282,7 +295,7 @@ internal class SimulatedCluster(
      * Like a real connection, it notices at once that a node is down, but not that a message was lost on the way.
      * It also encodes the messages, because a node stores log entries as the bytes that it received.
      */
-    private fun deliver(from: String, to: String, rangeId: Long, message: ReplicaMessage): Boolean {
+    private fun deliver(from: String, to: String, rangeId: Long, message: ReplicaMessage): PeerStream? {
         val raftMessage = (message as? ReplicaMessage.Raft)?.message
         if (raftMessage is TriggerLeaderElectionRequest) {
             val isVoter = to in running.getValue(from).replicas[rangeId].committedMembers.voting
@@ -296,17 +309,20 @@ internal class SimulatedCluster(
             if (election?.nodeId == from && election.term == raftMessage.term) leadershipTransferCount++
         }
 
-        if (to !in running) return false
+        val receiver = running[to] ?: return null
+        val sender = running.getValue(from)
+        val stream = sender.outgoing.getOrPut(to, ::PeerStream)
+        if (random.nextDouble() < streamFaultRate) loop.after(random.nextLong(30)) { breakStream(sender, to, stream) }
         val extraDelay = extraDelayMillis(from, to)
-        if (extraDelay == null || isUnlucky()) return true
+        if (extraDelay == null || isUnlucky()) return stream
 
         val encoded = PeerMessageCodec.encode(rangeId, message)
         val isRepeated = message !is ReplicaMessage.ChangeRequest && isUnlucky()
         repeat(if (isRepeated) 2 else 1) {
             loop.after(extraDelay + messageDelayMillis()) {
                 val connected = (from in isolated) == (to in isolated)
-                if (connected && to in running) {
-                    running.getValue(to).replicas.receive(from, rangeId, PeerMessageCodec.decode(from, encoded), onHandled = {})
+                if (connected && receiver.alive) {
+                    receiver.replicas.receive(from, rangeId, PeerMessageCodec.decode(from, encoded), onHandled = {})
                     if (message is ReplicaMessage.Data && message.part.nextKey == null) {
                         dataTransfers.merge(rangeId, 1, Int::plus)
                         if (message.part.rangeId != rangeId) missedSplitTransferCount++
@@ -315,7 +331,15 @@ internal class SimulatedCluster(
             }
         }
 
-        return true
+        return stream
+    }
+
+    /** The messages on their way can still arrive, so the receiver may have a change whose sender saw the break. */
+    private fun breakStream(sender: Node, to: String, stream: PeerStream) {
+        if (!sender.alive || !sender.outgoing.remove(to, stream)) return
+
+        streamBreakCount++
+        sender.replicas.connectionLost(stream)
     }
 
     /** An unlucky message arrives after the election timeout, when the cluster may have a new leader. */

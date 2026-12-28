@@ -122,6 +122,9 @@ class SplitSimulationTest {
             repeat(writeCount) { cluster.put(keys[it % keys.size], bytes("new$it")) }
         }
         cluster.await(cluster.runningNodes.first { it.id != behind }.store.delete(bytes("x")))
+        // A follower can apply an entry after the leader has acknowledged it.
+        val haveSameEntries = { cluster.runningNodes.filter { it.id != behind }.map { it.appliedIndexes }.toSet().size == 1 }
+        assertTrue(cluster.loop.runUntil(5_000, haveSameEntries), "the follower did not apply the last entries")
 
         cluster.heal()
         cluster.loop.runFor(crashMillis)

@@ -113,7 +113,9 @@ A write is atomic. A node applies all mutations or none.
 
 The leader encodes an entry once. It stores these bytes and sends the same ones to every follower, and a follower stores what it received. A node keeps the bytes in memory only until it has applied the entry. A follower that asks for an older entry makes the leader encode it again.
 
-A node sends a write again only if the last attempt certainly had no effect. That is so if it knows no leader, if the message never left, or if the receiver answered that it did not log the write. It tries for eight seconds, which is long enough for a new leader to take over. If a write was sent and no answer came by then, its outcome is unknown.
+A node sends a write again only if the last attempt certainly had no effect. That is so if it knows no leader, if the message never left, or if the receiver answered that it did not log the write. It gives up after about eight seconds, which is long enough for a new leader to take over. If a write was sent and no answer came by then, its outcome is unknown.
+
+If the outgoing stream that carried a write or split closes, the node waits for about half a second within the original time limit. The leader sends its answer on a separate stream, so a reply can still arrive in that time. Without a reply the node returns `OutcomeUnknown`. A refusal that confirms the change had no effect still permits a retry. The notice only applies to calls sent on the stream that closed. A frozen leader or packet loss that leaves the stream open keeps the original time limit. See [CallRouter](../core/src/main/kotlin/com/dashbrains/stoneforge/raft/CallRouter.kt) and [PeerConnections](../core/src/main/kotlin/com/dashbrains/stoneforge/network/PeerConnections.kt).
 
 Every request has a random ID, and only the first answer to it counts. The network can repeat an answer. By then the node may have sent the write again, or lead and have it in its own log, and a repeated refusal must not make it try once more.
 
@@ -271,7 +273,7 @@ Servers and clients must run the same version.
 
 ## Failures
 
-- Another node takes over a range three to six seconds after its leader disappears. Calls for that range on the other nodes wait for it. A write already sent to the old leader fails with `OutcomeUnknown` after eight seconds.
+- Another node takes over a range three to six seconds after its leader disappears. Calls for that range on the other nodes wait for it. A write already sent to the old leader fails with `OutcomeUnknown` about half a second after the connection breaks, or after eight seconds if it stays open.
 - Before a real election, a node asks the others whether it could win. MicroRaft calls this a pre-vote. If another node refuses because it is in a later term, the node takes over that term. MicroRaft 0.9 ignores the later term, so a node with the longer log and one in the later term would refuse each other until a third node comes back. The copy of MicroRaft in this repository fixes that, see [decision 15](decisions.md#15-the-source-of-microraft-is-part-of-this-repository).
 - If a node's storage fails, its server process exits with code 1. A supervisor can start it again.
 - A node that loses power keeps everything it synced. It asks the others for the rest.
@@ -293,7 +295,7 @@ Servers and clients must run the same version.
 
 ## How it is tested
 
-`ClusterSimulationTest` runs three or five nodes with one, two or five ranges on real RocksDB files with simulated time and network. Each seed produces one repeatable run. Clients read and write a few keys on random nodes while nodes lose power and the network splits, and drops, repeats or delays messages. To simulate power loss, the test copies the database files without unsynced bytes.
+`ClusterSimulationTest` runs three or five nodes with one, two or five ranges on real RocksDB files with simulated time and network. Each seed produces one repeatable run. Clients read and write a few keys on random nodes while nodes lose power and the network splits, breaks single connections, and drops, repeats or delays messages. To simulate power loss, the test copies the database files without unsynced bytes.
 
 The test checks that the recorded writes and strong reads are linearizable. One order of operations must explain every answer. A read of several keys counts as one read for each key, because its values can come from different moments. Clients also split ranges, some of them twice at the same key. A split is a call in the recorded history like any other. A page must end where its range ends at that moment, and a write over a boundary must be refused and have no effect. The checker therefore accepts an old boundary only until the split has been answered, and a new one only after it has started. Some runs have no splits. In one of seven, ranges also split by themselves, and the test records each of these splits as a call. Best-effort reads must pass the same check once the faults are over. Before that, they and eventual reads must be answered in time and show data that some node held. The test also checks that the replicas of a range hold the same data whenever they reach the same log entry.
 

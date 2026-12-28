@@ -36,6 +36,7 @@ internal abstract class FollowerTest {
     protected val key = Bytes.ofUtf8("key")
     protected val value = Bytes.ofUtf8("value")
     protected var isLeaderConnected = true
+    protected var leaderStream = PeerStream()
 
     protected val replica by lazy {
         val executor = object : RaftNodeExecutor {
@@ -52,7 +53,7 @@ internal abstract class FollowerTest {
                 is ReplicaMessage.Raft -> raftMessages += message.message
                 else -> Unit
             }
-            isLeaderConnected
+            leaderStream.takeIf { isLeaderConnected }
         }
 
         // As in a real node, an election starts while a call still waits.

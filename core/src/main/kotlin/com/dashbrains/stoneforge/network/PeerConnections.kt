@@ -7,6 +7,7 @@ import com.dashbrains.stoneforge.network.proto.PeerGrpc
 import com.dashbrains.stoneforge.network.proto.PeerMessage
 import com.dashbrains.stoneforge.network.proto.SendResponse
 import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
+import com.dashbrains.stoneforge.raft.PeerStream
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.storage.toPeerAddresses
 import io.grpc.ConnectivityState
@@ -57,6 +58,7 @@ internal class PeerConnections(
     private val nanoTime: () -> Long,
     private val knownInstance: (String) -> Long?,
     private val onResponse: (String, SendResponse) -> Unit,
+    private val onDisconnect: (PeerStream) -> Unit,
 ) : AutoCloseable {
 
     /** Guards the changes of [connections]. Sending over one that exists does not need it. */
@@ -114,9 +116,9 @@ internal class PeerConnections(
         }
     }
 
-    /** Returns false if the message will certainly not arrive. */
-    fun send(target: String, rangeId: Long, message: ReplicaMessage): Boolean {
-        val connection = connections[target] ?: connect(target) ?: return false
+    /** Returns the stream that accepted the message, or null if it cannot arrive. */
+    fun send(target: String, rangeId: Long, message: ReplicaMessage): PeerStream? {
+        val connection = connections[target] ?: connect(target) ?: return null
 
         return connection.send(rangeId, message)
     }
@@ -202,17 +204,17 @@ internal class PeerConnections(
             )
         }
 
-        fun send(rangeId: Long, message: ReplicaMessage): Boolean = synchronized(sendLock) {
+        fun send(rangeId: Long, message: ReplicaMessage): PeerStream? = synchronized(sendLock) {
             val current = stream.get()
             if (current == null && nextProbe) {
                 probe()
-                return false
+                return null
             }
 
             val open = if (current == null) openStream(probe = false) else current.takeIf { !it.probe && it.requests?.isReady == true }
-            if (open?.requests == null || open.isFinished) return false
+            if (open?.requests == null || open.isFinished) return null
 
-            return open.outgoing.add(PeerMessageCodec.encode(rangeId, message))
+            return open.identity.takeIf { open.outgoing.add(PeerMessageCodec.encode(rangeId, message)) }
         }
 
         private fun probe() {
@@ -258,6 +260,7 @@ internal class PeerConnections(
         }
 
         private inner class OpenStream(val probe: Boolean) : StreamObserver<SendResponse> {
+            val identity = PeerStream()
             var requests: ClientCallStreamObserver<PeerEnvelope>? = null
             val outgoing = OutgoingMessages(MAX_WAITING_BYTES, ::write)
             private var response: SendResponse? = null
@@ -309,6 +312,7 @@ internal class PeerConnections(
                     }
                 } finally {
                     stream.compareAndSet(this, null)
+                    if (!probe) onDisconnect(identity)
                 }
             }
         }

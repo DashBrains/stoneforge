@@ -1,17 +1,27 @@
 package com.dashbrains.stoneforge.network
 
+import com.dashbrains.stoneforge.Bytes
+import com.dashbrains.stoneforge.NodeOptions
+import com.dashbrains.stoneforge.StoneforgeNode
+import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.network.proto.PeerEnvelope
 import com.dashbrains.stoneforge.network.proto.PeerMessage
 import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
+import com.dashbrains.stoneforge.raft.NodeId
+import com.dashbrains.stoneforge.raft.PeerStream
 import com.dashbrains.stoneforge.raft.ReplicaMessage
+import com.dashbrains.stoneforge.raft.raftGroupId
 import com.dashbrains.stoneforge.range.JoinedMembers
 import com.dashbrains.stoneforge.storage.GroupMembers
+import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.KnownPeers
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import io.grpc.Attributes
 import io.grpc.Server
 import io.grpc.ServerTransportFilter
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder
+import io.microraft.model.impl.DefaultRaftModelFactory
+import io.microraft.model.message.AppendEntriesSuccessResponse
 import org.junit.jupiter.api.io.TempDir
 import java.net.InetSocketAddress
 import java.nio.file.Path
@@ -27,6 +37,8 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -40,6 +52,7 @@ class PeerConnectionsTest {
     private val receivingMembers = AtomicReference(setOf("n1", "n2"))
     private val received = LinkedBlockingQueue<Received>()
     private val results = LinkedBlockingQueue<Refusal>()
+    private val broken = LinkedBlockingQueue<PeerStream>()
     private val skippedNanos = AtomicLong()
     private val connections = newConnections()
     private val waiting = LinkedBlockingQueue<() -> Unit>()
@@ -78,7 +91,7 @@ class PeerConnectionsTest {
     fun `says whether a message is on its way`() {
         val message = ReplicaMessage.DataExpired(1)
         repeat(20) {
-            assertEquals(false, connections.send("n2", rangeId = 1, message))
+            assertEquals(null, connections.send("n2", rangeId = 1, message))
             Thread.sleep(10)
         }
 
@@ -87,7 +100,7 @@ class PeerConnectionsTest {
         val sent = mutableListOf<Long>()
         var id = 1L
         while (sent.size < 10 && id++ < 1_000) {
-            if (connections.send("n2", rangeId = 1, ReplicaMessage.DataExpired(id))) sent += id
+            if (connections.send("n2", rangeId = 1, ReplicaMessage.DataExpired(id)) != null) sent += id
             Thread.sleep(10)
         }
 
@@ -134,6 +147,41 @@ class PeerConnectionsTest {
         assertFailsWith<ExecutionException> { deliverToPeer(addresses.getValue("n2"), envelope) }
 
         assertEquals(listOf(0L, 1L), received.map { (it.message as ReplicaMessage.DataExpired).transferId })
+    }
+
+    @Test
+    fun `a follower stops waiting for a sent write when the leader goes down`() {
+        val splitKeysHash = KeyRange.fingerprint(emptyList())
+        startServer("n2", splitKeysHash = splitKeysHash)
+        val heartbeat = DefaultRaftModelFactory().createAppendEntriesRequestBuilder()
+            .setGroupId(raftGroupId(1)).setSender(NodeId("n2")).setTerm(1)
+            .setPreviousLogTerm(0).setPreviousLogIndex(0).setCommitIndex(0).setLogEntries(emptyList())
+            .setQuerySequenceNumber(0).setFlowControlSequenceNumber(0).build()
+
+        StoneforgeNode.start(NodeOptions("n1", addresses, path.resolve("follower"))).use { follower ->
+            PeerConnections(
+                "n2", instanceId = 21, directory = directory("n2") { addresses }, splitKeysHash, System::nanoTime,
+                knownInstance = { null }, onResponse = { _, _ -> }, onDisconnect = {},
+            ).use { leader ->
+                val readyBy = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+                while (true) {
+                    leader.send("n1", rangeId = 1, ReplicaMessage.Raft(heartbeat))
+                    val reply = received.poll(50, TimeUnit.MILLISECONDS)?.message as? ReplicaMessage.Raft
+                    if (reply?.message is AppendEntriesSuccessResponse) break
+                    assertTrue(System.nanoTime() < readyBy, "the follower never acknowledged the leader")
+                }
+
+                val write = follower.put(Bytes.ofUtf8("key"), Bytes.ofUtf8("value"))
+                val receivedBy = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+                while (received.poll(50, TimeUnit.MILLISECONDS)?.message !is ReplicaMessage.ChangeRequest) {
+                    assertTrue(System.nanoTime() < receivedBy, "the leader never received the forwarded write")
+                }
+                assertFalse(write.isDone, "the write already ended before the disconnect")
+                checkNotNull(server).shutdownNow()
+
+                assertIs<StoreException.OutcomeUnknown>(write.handle { _, failure -> failure }.get(3, TimeUnit.SECONDS))
+            }
+        }
     }
 
     @Test
@@ -213,9 +261,9 @@ class PeerConnectionsTest {
         remoteMembers.set(emptyMap())
         startServer("n2", onDisconnect = { oldClosed.complete(Unit) })
         val oldServer = checkNotNull(server)
-        assertEquals(false, connections.send("n2", rangeId = 1, message))
+        assertEquals(null, connections.send("n2", rangeId = 1, message))
         remoteMembers.set(mapOf("n2" to null))
-        assertEquals(false, connections.send("n2", rangeId = 1, message))
+        assertEquals(null, connections.send("n2", rangeId = 1, message))
 
         remoteMembers.set(mapOf("n2" to old))
         assertEquals(old, awaitMessage().address)
@@ -232,7 +280,7 @@ class PeerConnectionsTest {
             remoteMembers.set(emptyMap())
             connections.refresh()
             movedClosed.get(10, TimeUnit.SECONDS)
-            assertEquals(false, connections.send("n2", rangeId = 1, message))
+            assertEquals(null, connections.send("n2", rangeId = 1, message))
         } finally {
             oldServer.shutdownNow().awaitTermination(5, TimeUnit.SECONDS)
         }
@@ -248,6 +296,20 @@ class PeerConnectionsTest {
         receivingMembers.set(setOf("n1", "n2"))
         assertEquals(Refusal.NONE, awaitResponse())
         assertEquals("n1", awaitMessage().sender)
+    }
+
+    /** The other node ends the stream with an answer here, not with an error. */
+    @Test
+    fun `reports the stream of a message as broken when the other node refuses it`() {
+        startServer("n2")
+        awaitMessage()
+        assertTrue(broken.isEmpty())
+
+        receivingMembers.set(setOf("n2"))
+        val stream = assertNotNull(connections.send("n2", rangeId = 1, ReplicaMessage.DataExpired(1)))
+
+        assertEquals(stream, broken.poll(10, TimeUnit.SECONDS))
+        assertTrue(Refusal.REMOVED in results)
     }
 
     /** A learner sends nothing by itself, so it would never hear that it was removed. */
@@ -277,6 +339,7 @@ class PeerConnectionsTest {
     private fun newConnections() = PeerConnections(
         "n1", instanceId = 20, directory = directory("n1", remoteMembers::get),
         splitKeysHash = 1, nanoTime = { System.nanoTime() + skippedNanos.get() }, knownInstance = { null }, onResponse = { _, response -> results.add(response.refusal) },
+        onDisconnect = broken::add,
     )
 
     private fun directory(nodeId: String, members: () -> Map<String, InetSocketAddress?>) =
@@ -302,7 +365,7 @@ class PeerConnectionsTest {
     private fun sendAccepted(rangeId: Long, message: ReplicaMessage) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
 
-        while (!connections.send("n2", rangeId, message)) {
+        while (connections.send("n2", rangeId, message) == null) {
             check(System.nanoTime() < deadline) { "the connection accepted no message within 10 seconds" }
             Thread.sleep(1)
         }

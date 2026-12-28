@@ -220,7 +220,7 @@ node.put(Bytes.ofUtf8("key"), Bytes.ofUtf8("value")).whenComplete { result, fail
 }
 ```
 
-Each range gets a leader within a few seconds after two nodes have started. A write, a split or a strong read waits up to eight seconds for a leader and then fails with `Unavailable`. Such a call had no effect, so the application can repeat it. A write whose answer got lost fails with `OutcomeUnknown`. It may or may not take effect. A split can fail the same way, and repeating it is harmless.
+Each range gets a leader within a few seconds after two nodes have started. A write, a split or a strong read waits up to eight seconds for a leader and then fails with `Unavailable`. Such a call had no effect, so the application can repeat it. A write whose answer got lost fails with `OutcomeUnknown`. It may or may not take effect. If the connection that carried the write breaks, the node typically reports the unknown outcome after about half a second. A split can fail the same way, and repeating it is harmless.
 
 Close the node before the application ends. A node that is killed instead recovers on its next start. If `node.stopped` completes and you did not close the node, its storage failed or the other nodes refused it. The log says which. After a storage failure, close the node and start it again. A node that was refused was replaced or lost its data, and stops again under the same ID. Do not call `close` in a callback of the node, because the node cannot wait for its own thread.
 
@@ -263,4 +263,5 @@ Check more simulated histories, or replay one that failed:
 | `microraft` | The source of MicroRaft 0.9 with a fix, under its own license |
 | `docs/design.md` | How it works |
 | `docs/decisions.md` | Choices that are expensive to reverse, and why |
+| `docs/benchmarks.md` | Speed measurements and a comparison with etcd, TiKV and FoundationDB |
 | `docs/roadmap.md` | What gets built next |
