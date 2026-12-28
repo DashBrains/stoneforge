@@ -22,7 +22,7 @@ class PeerDirectoryTest {
 
     private val founderAddresses = mapOf("n1" to address(7100), "n2" to address(7200), "n3" to address(7300))
     private val identity = NodeIdentity("n1", founderAddresses.keys, emptyList(), instanceId = 1, founderAddresses)
-    private val database by lazy { NodeDatabase.open(path) }
+    private val database by lazy { NodeDatabase.open(path.resolve("member")) }
     private val nodes by lazy { StoredNodeList(database, identity) }
     private val knownPeers by lazy { KnownPeers(database) }
 
@@ -57,6 +57,28 @@ class PeerDirectoryTest {
         for (directory in listOf(directory(), PeerDirectory(identity, emptyMap(), nodes, KnownPeers(database)))) {
             assertEquals(Refusal.OTHER_INSTANCE, directory.admit("n2", 20))
             assertEquals(Refusal.NONE, directory.admit("n2", 2))
+        }
+    }
+
+    /** The new node has never met them, and the list does not name them. */
+    @Test
+    fun `a node that joins learns the instances of founders without a record`() {
+        val directory = directory()
+        directory.admit("n2", 2)
+        assertEquals(mapOf("n1" to 1L, "n2" to 2L), directory.metFounders(nodes.current))
+
+        nodes.offer(NodeList(5, mapOf("n1" to node("n1", 1))))
+        assertEquals(mapOf("n2" to 2L), directory.metFounders(nodes.current))
+
+        NodeDatabase.open(path.resolve("joined")).use { joined ->
+            val new = identity.copy(nodeId = "later", instanceId = 4)
+            val sent = JoinAnswer(directory.founderAddresses(), emptyList(), nodes.current, directory.metFounders(nodes.current))
+            val answer = JoinAnswer.of(sent.toResponse())
+            new.claim(joined, answer.nodes, answer.metFounders)
+            val directoryOfNew = PeerDirectory(new, emptyMap(), StoredNodeList(joined, new), KnownPeers(joined))
+
+            assertEquals(Refusal.OTHER_INSTANCE, directoryOfNew.admit("n2", 20))
+            assertEquals(Refusal.NONE, directoryOfNew.admit("n2", 2))
         }
     }
 

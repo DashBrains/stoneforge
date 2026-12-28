@@ -65,7 +65,7 @@ internal class PeerService(
         onJoin(ClusterNode(request.nodeId, address, request.instanceId)).whenComplete { answer, failure ->
             when (failure) {
                 null -> {
-                    responses.onNext(JoinAnswer(directory.founderAddresses(), splitKeys, answer).toResponse())
+                    responses.onNext(JoinAnswer(directory.founderAddresses(), splitKeys, answer, directory.metFounders(answer)).toResponse())
                     responses.onCompleted()
                 }
                 is JoinRefused -> responses.onError(Status.FAILED_PRECONDITION.withDescription(failure.message).asException())
@@ -116,7 +116,7 @@ internal class PeerService(
 
                 isClosed = true
                 onStorageFailure(failure)
-                return stream.onError(Status.INTERNAL.withDescription("node $nodeId could not record a peer").asException())
+                return stream.onError(Status.INTERNAL.withDescription("node $nodeId could not store the list of nodes or a peer").asException())
             }
             if (standing != Refusal.NONE) return finish(standing)
             if (envelope.messagesCount == 0) return stream.request(1)

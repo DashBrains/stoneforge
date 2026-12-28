@@ -70,8 +70,8 @@ A `scan` page ends with its range and can be empty. Continue from `nextKey` unti
 | One write can hold up to 4 MiB. | Nodes send each other every write in one message. |
 | A node can stay behind if the store is large and writes never slow down. | A node has to fetch all data between two snapshots. See the [design](docs/design.md#limits). |
 | More nodes do not hold more data. A new node holds nothing until it takes the place of another one. | Ranges cannot move between nodes yet. See the [roadmap](docs/roadmap.md#more-nodes-than-copies). |
-| A server that joined later can only move to a new address while a majority of the others answers. | The cluster has to store the new address, and it cannot reach the server before that. |
-| Start every node of a new cluster once before you store data. | A node refuses one that lost its data only if the cluster has registered it or the two have met. Otherwise a node that lost its data and one that never ran could accept writes without the stored data, while the third is down. |
+| A server that joined later can only move to a new address while a majority of the others answers. To move one that created the cluster, change its `member` line on every server that did. | The cluster has to store the new address, and it cannot reach the server before that. |
+| Before you store data, start all nodes of a new cluster together until they have reached each other. | A node refuses one that lost its data only if the cluster has registered it or the two have met. Otherwise a node that lost its data and one that never ran could accept writes without the stored data, while the third is down. |
 | Nodes and clients must all run the same version. | Rolling upgrades have no design yet. |
 | Ranges cannot be merged. If old keys are deleted and new ones always sort after them, automatic splits leave more and more empty ranges behind. | Merging has no design yet. |
 | A node refuses a data directory from an earlier version. Start with an empty one. | There is no migration between storage formats. |
@@ -134,7 +134,7 @@ Replace a server when it is gone for good or has lost its data. The new server n
 
 One of the running servers must have an `admin.address`. A server reads its settings only when it starts, so set the address before you need it. In this example `n1` is dead and `n2` has `admin.address=127.0.0.1:7302`.
 
-Write a file for the new server, for example `n4.properties`. The `join.address` is the member address of any running server. Copy the other settings, such as `split.auto.max.bytes`, from a running server.
+Write a file for the new server, for example `n4.properties`. The `join.address` is the member address of a running server that holds data. A server that joined and has not replaced another one yet cannot help. Copy the other settings, such as `split.auto.max.bytes`, from a running server.
 
 ```properties
 node.id=n4
@@ -176,7 +176,7 @@ It exits with 0 after a success, with 1 after a failure and with 2 for wrong arg
 - Reads and writes continue meanwhile. Until the command is done, a cluster of three does not survive the loss of another server.
 - Run only one replacement at a time in a cluster.
 - If the new server dies before the command is done, replace the first dead server by another new one, and then the second dead one by the same. The command names the servers that keep a range which it could not replace.
-- Leave the `member` lines of the other servers as they are. They name the servers that created the cluster.
+- Leave the `member` lines of the other servers as they are. They name the servers that created the cluster. Change a line only if that server gets a new address.
 - Add the client address of the new server to your clients.
 
 If `n1` comes back with its old data, the others tell it that it was removed. It logs the reason and exits with code 1. The same happens to a server that starts with an empty directory under its old ID. Give it a new ID and use it as a replacement.
@@ -232,7 +232,7 @@ Each range gets a leader within a few seconds after two nodes have started. A wr
 
 Close the node before the application ends. A node that is killed instead recovers on its next start. If `node.stopped` completes and you did not close the node, its storage failed or it no longer belongs to the cluster. The log says which. After a storage failure, close the node and start it again. A node that no longer belongs to the cluster was replaced or lost its data, and stops again under the same ID. Do not call `close` in a callback of the node, because the node cannot wait for its own thread.
 
-To replace a dead node, start one with a new ID and the address of a running member. It joins the cluster but holds no data yet. Then call `replaceNode` on any other running node:
+To replace a dead node, start one with a new ID and the address of a running member that holds data. It joins the cluster but holds no data yet. Then call `replaceNode` on any other running node that holds data:
 
 ```kotlin
 val address = InetSocketAddress("127.0.0.1", 7204)

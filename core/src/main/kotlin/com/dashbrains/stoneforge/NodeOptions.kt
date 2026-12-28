@@ -35,7 +35,7 @@ data class NodeOptions(
     /** Splits ranges that grow too large. Without it, only a caller splits a range. */
     val autoSplit: AutoSplit? = null,
     /**
-     * The address of any running member, for a new node. The member adds the node to the list of nodes when the
+     * The address of a running member that holds data, for a new node. The member adds the node to the list of nodes when the
      * node starts with an empty [dataDirectory], and is not asked again later. That needs a majority of the
      * cluster. The node holds no data until [StoneforgeNode.replaceNode] gives it the place of a dead one.
      */
@@ -68,6 +68,6 @@ data class NodeOptions(
         val own = ClusterNode(nodeId, members.getValue(nodeId).unresolved(), instanceId)
         val cluster = join(own, joinThrough)
 
-        return cluster.identityOf(own).claim(database, cluster.nodes)
+        return cluster.identityOf(own).claim(database, cluster.nodes, cluster.metFounders)
     }
 }

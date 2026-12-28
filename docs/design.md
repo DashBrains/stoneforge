@@ -199,7 +199,7 @@ A leader cannot send the data if it has not applied a split that the node alread
 
 ## Replacing a node
 
-A cluster replaces a node that is lost by an empty one with another ID. An operator starts the new node with the address of a running member, and the node [joins the cluster](#joining). The operator then calls `replaceNode` on any member. The call first waits until the new node is in the list of the nodes and answers. It then goes through the ranges, the cluster range first and the others in the order of their keys. In each of them it asks the leader for one step at a time.
+A cluster replaces a node that is lost by an empty one with another ID. An operator starts the new node with the address of a running member that holds data, and the node [joins the cluster](#joining). The operator then calls `replaceNode` on any member that holds data. The call first waits until the new node is in the list of the nodes and answers. It then goes through the ranges, the cluster range first and the others in the order of their keys. In each of them it asks the leader for one step at a time.
 
 1. The leader adds the new node as a learner. A learner receives the log and does not vote.
 2. The new node fetches the data of the range, as in [snapshots](#snapshots).
@@ -224,7 +224,7 @@ A new node that has not received a range yet takes over only that range, not tho
 
 ### Which nodes belong to the cluster
 
-The cluster range holds a list with one record for each node. The record has the ID, the address, the instance ID and the state, which is active or removed. The record of a removed node stays for ever, so its ID never comes back. Every data directory gets a random instance ID when a node first uses it, and every message between nodes carries it.
+The cluster range holds a list with one record for each node. The record has the ID, the address, the instance ID and the state, which is active or removed. The record of a removed node stays forever, so its ID never comes back. Every data directory gets a random instance ID when a node first uses it, and every message between nodes carries it.
 
 A change of the list is a write in the cluster range. It has the condition that nobody has changed the record since the writer read it. If two empty nodes join with the same ID at once, only one of them gets it. `NodeRegistry` makes these writes.
 
@@ -252,7 +252,7 @@ A node that finds itself removed or with another instance ID in a list stops at 
 
 A node reads the list in a message before it decides about the sender. After a long absence, a node may know none of the nodes that call it. The list that they bring says who they are, also if all other nodes were replaced meanwhile.
 
-A node looks for the address of another node in its own settings first and then in the list. The settings name only founders.
+A node looks for the address of another node in its own settings first, then in the list, and then in the founder addresses that it stored when it joined. The settings name only founders.
 
 ### Founders
 
@@ -264,11 +264,11 @@ Once the cluster range has a leader, each founder writes its own record. `OwnReg
 
 ### Joining
 
-A new node starts with `joinThrough`, the address of a running member.
+A new node starts with `joinThrough`, the address of a running member. That member needs a replica of the cluster range to write the record, so a node that has joined and holds no range cannot help.
 
 1. It stores its ID and a new instance ID and syncs them.
 2. It sends its ID, address and instance ID to the member with the call `Join`. The member writes the record.
-3. The answer contains the founders, the first split keys and the list of the nodes. The node stores them in one batch.
+3. The answer contains the founders, the first split keys, the list of the nodes and the instance IDs of founders that have no record yet. The node stores them in one batch.
 
 If the node crashes before the last step is on the disk, it asks again as the same instance at the next start. Repeating the call changes nothing. No crash can leave a record of an instance that no disk has. The member refuses the ID of a founder, a removed ID and an ID that belongs to another instance.
 
@@ -276,7 +276,7 @@ A node that has joined belongs to the cluster, but no range has it as a member. 
 
 ### New addresses
 
-A founder gets a new address in the settings of every node, and a node that joined later only in its own. When a node starts and its record has another address, `OwnRegistration` corrects the record. The node cannot always do that through its own replica, because the leader answers to the old address. It therefore asks the other nodes in turn with the same call as for joining, and its own replica as well.
+A founder gets a new address in the settings of every founder. Nodes that joined later learn it from the list. A node that joined later gets a new address only in its own settings. When a node starts and its record has another address, `OwnRegistration` corrects the record. The node cannot always do that through its own replica, because the leader answers to the old address. It therefore asks the other nodes in turn with the same call as for joining, and its own replica as well.
 
 A write that was delayed on the way can bring back an old address. The node sees that in the list and corrects it again.
 
@@ -331,10 +331,10 @@ Servers and clients must run the same version.
 
 - A node must finish fetching the data of a range before its leader takes the next snapshot. Otherwise it starts over. A large range under constant heavy writes can therefore keep a node behind. If the range was split meanwhile, the node fetches the data of the new ranges in the same transfer.
 - Each node also holds the log entries since the last snapshot of each range in memory, up to 50,000 for every range by default. With many ranges, set a smaller number.
-- A cluster cannot grow or shrink. A replacement keeps the number of nodes.
+- More nodes do not hold more data. A new node holds no range until it takes the place of another node.
 - A node that joined later can store a new address only while a majority of the cluster range answers without it. If one of three nodes is down and such a node moves, the others cannot find it until the third one is back. A node that created the cluster does not have this limit, because the settings of the others name its address.
 - A node that was removed and reaches none of the nodes that it knows never learns that it was removed. It cannot do harm, because everyone else refuses it.
-- A node refuses a founder that lost its data only if the founder was registered or the two have met before. Start every node of a new cluster once before you store data. Otherwise a node that lost its data and one that never ran can form a majority without the data, if the third is down at that moment.
+- A node refuses a founder that lost its data only if the founder was registered or the two have met before. Before you store data, start all nodes of a new cluster together until they have reached each other. Otherwise a node that lost its data and one that never ran can form a majority without the data, if the third is down at that moment.
 - Ranges can be split but not merged. If old keys are deleted and new ones always sort after them, automatic splits leave more and more empty ranges behind. Each still costs memory, a log and heartbeats.
 - The nodes share out the leaders by number. They do not look at how much load a range has.
 

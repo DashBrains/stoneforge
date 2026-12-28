@@ -24,13 +24,22 @@ import java.util.concurrent.TimeUnit
 private const val JOIN_TIMEOUT_SECONDS = 15L
 private const val JOIN_RETRY_MILLIS = 100L
 
-/** What a new node needs to know about the cluster before it can start. The [nodes] contain the new node. */
-internal class JoinAnswer(val founders: Map<String, InetSocketAddress?>, val splitKeys: List<Bytes>, val nodes: NodeList) {
+/**
+ * What a new node needs to know about the cluster before it can start. The [nodes] contain the new node. The
+ * [metFounders] are the instances of founders without a record.
+ */
+internal class JoinAnswer(
+    val founders: Map<String, InetSocketAddress?>,
+    val splitKeys: List<Bytes>,
+    val nodes: NodeList,
+    val metFounders: Map<String, Long> = emptyMap(),
+) {
 
     fun toResponse(): JoinResponse = JoinResponse.newBuilder()
         .addAllFounders(founders.toPeerRecords())
         .addAllSplitKeys(splitKeys.map { ByteString.copyFrom(it.toByteArray()) })
         .setNodeList(nodes.toRecord())
+        .putAllMetFounders(metFounders)
         .build()
 
     fun identityOf(node: ClusterNode) = NodeIdentity(node.id, founders.keys, splitKeys, node.instanceId, founders)
@@ -38,6 +47,7 @@ internal class JoinAnswer(val founders: Map<String, InetSocketAddress?>, val spl
     companion object {
         fun of(response: JoinResponse) = JoinAnswer(
             response.foundersList.toPeerAddresses(), response.splitKeysList.map { Bytes.of(it.toByteArray()) }, NodeList.of(response.nodeList),
+            response.metFoundersMap,
         )
     }
 }
@@ -87,7 +97,12 @@ internal fun updateAddress(node: ClusterNode, seed: InetSocketAddress): Completa
         requestOf(node),
         object : StreamObserver<JoinResponse> {
             override fun onNext(response: JoinResponse) {
-                result.complete(NodeList.of(response.nodeList))
+                // gRPC would drop a failure in here, and the caller would wait forever.
+                try {
+                    result.complete(NodeList.of(response.nodeList))
+                } catch (invalid: IllegalArgumentException) {
+                    result.completeExceptionally(invalid)
+                }
             }
 
             override fun onError(cause: Throwable) {
@@ -114,5 +129,5 @@ private fun describe(status: Status, node: ClusterNode, seed: InetSocketAddress)
     Status.Code.FAILED_PRECONDITION -> "node ${node.id} could not join through $seed: ${status.description}"
     Status.Code.UNAVAILABLE, Status.Code.DEADLINE_EXCEEDED ->
         "node ${node.id} could not join through $seed within $JOIN_TIMEOUT_SECONDS seconds, because the member did not answer or the cluster has no majority"
-    else -> "node ${node.id} could not join through $seed (${status.code}), so use the address of a running member"
+    else -> "node ${node.id} could not join through $seed (${status.code}), so use the address of a running member that holds data"
 }

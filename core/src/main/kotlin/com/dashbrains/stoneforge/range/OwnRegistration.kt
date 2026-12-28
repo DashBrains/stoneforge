@@ -18,7 +18,7 @@ private val logger = LoggerFactory.getLogger(OwnRegistration::class.java)
  * A node with a new address asks the others to store it. It cannot do so alone, because the leader answers to the
  * old address. The own replica takes its turn as well, for a cluster in which no other node answers.
  *
- * The checks go on for ever and run on [executor]. A write that got lost on the way can still arrive and bring
+ * The checks go on forever and run on [executor]. A write that got lost on the way can still arrive and bring
  * back an old address.
  */
 internal class OwnRegistration(
@@ -64,8 +64,11 @@ internal class OwnRegistration(
         val answer = if (target == own.id) register(own) else askNode(target, own)
 
         answer.whenComplete { newList, failure ->
-            if (failure != null) logger.debug("node {} could not store its address yet", own.id, failure) else onNodeList(newList)
-            isWaiting = false
+            try {
+                if (failure != null) logger.debug("node {} could not store its address yet", own.id, failure) else onNodeList(newList)
+            } finally {
+                isWaiting = false
+            }
         }
     }
 }

@@ -160,7 +160,7 @@ A server has no users or passwords, so the call has an address of its own that i
 
 At first, a node belonged to the cluster if any range had it as a member. That cannot work once a node can hold only some ranges, because a node without a range would count as removed. The cluster now has an explicit list of its nodes. It lies in an internal range with the ID 0, which the same nodes hold as every other range.
 
-The internal range uses the same Raft, storage and data transfer as the ranges of users. The list therefore survives the same failures as user data, and no other process has to run. Each node also keeps the newest list that it has seen, and nodes send it to each other. A node can then judge a sender while the internal range has no leader, or without a replica of it.
+The internal range uses the same Raft, storage and data transfer as the ranges of users. The list therefore survives the same failures as user data, and no other process has to run. Each node also keeps the newest list that it has seen, and nodes send it to each other. A node can then judge a sender while the internal range has no leader, or without being a member of it.
 
 TiKV keeps the list of its stores in the Placement Driver, which [consists of at least three more servers](https://docs.pingcap.com/tidb/stable/tidb-architecture/). An operator would have to run and watch them, and library mode has no place for them.
 

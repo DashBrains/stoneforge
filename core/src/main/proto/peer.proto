@@ -46,6 +46,9 @@ message JoinResponse {
   repeated bytes split_keys = 2;
   // Contains the node that asked.
   com.dashbrains.stoneforge.raft.NodeListRecord node_list = 3;
+  // The instances of the founders that have no record in the list yet, as far as the member has met them. The
+  // new node would otherwise accept such a founder after it lost its data.
+  map<string, fixed64> met_founders = 4;
 }
 
 // Everything that waited for the connection at the same moment. The messages have nothing else in common.

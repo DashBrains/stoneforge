@@ -126,7 +126,7 @@ internal class NodeReplacement(
         }
 
         /** No range has the old node anymore, also if the new one did not take over all of them. */
-        private fun removeOld(): Unit = await("list of nodes", operation = { remove(replacement.old) }, repeat = ::removeOld) {
+        private fun removeOld(): Unit = await("cluster range", operation = { remove(replacement.old) }, repeat = ::removeOld) {
             progress("removed ${replacement.old} from the list of nodes")
             finish(if (keptByOthers.isEmpty()) null else IllegalStateException(describeKept()))
         }

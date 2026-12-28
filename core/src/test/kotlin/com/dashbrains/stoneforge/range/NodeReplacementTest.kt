@@ -282,7 +282,7 @@ class NodeReplacementTest {
 
         result.join()
         assertEquals(listOf("dead"), removed)
-        val waits = listOf("list of nodes: waiting for the range to be available", "list of nodes: waiting to confirm the last step")
+        val waits = listOf("cluster range: waiting for the range to be available", "cluster range: waiting to confirm the last step")
         assertEquals(waits + "removed dead from the list of nodes", updates.drop(1))
     }
 

@@ -42,6 +42,10 @@ internal class PeerDirectory(
     /** Where the founders are, for a node that joins. */
     fun founderAddresses(): Map<String, InetSocketAddress?> = identity.members.associateWith(::addressOf)
 
+    /** The instances of the founders without a record in [list], as far as this node knows them, for a node that joins. */
+    fun metFounders(list: NodeList): Map<String, Long> = unregisteredFounders(list)
+        .mapNotNull { id -> (if (id == identity.nodeId) identity.instanceId else knownPeers[id])?.let { id to it } }.toMap()
+
     /**
      * Decides whether this node takes messages from [instanceId] of [sender]. It remembers the first instance
      * of a founder that has no record yet before it answers.
