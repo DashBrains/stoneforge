@@ -36,7 +36,7 @@ class RangedStoreTest {
 
     private val ranges = KeyRange.cutAt(listOf("b", "m").map(::bytes))
     private val stores = ranges.associateWith(::FakeRange)
-    private val store = RangedStore(loop.clock, waiting) { key -> stores.values.last { it.range.start <= key } }
+    private val store = RangedStore(loop.nanoTime, waiting) { key -> stores.values.last { it.range.start <= key } }
 
     @Test
     fun `each call goes to the range of its key`() {
@@ -139,7 +139,7 @@ class RangedStoreTest {
                 current = listOf(old, new)
             }
 
-            val answer = call(RangedStore(loop.clock, waiting) { key -> current.last { it.range.start <= key } })
+            val answer = call(RangedStore(loop.nanoTime, waiting) { key -> current.last { it.range.start <= key } })
             if (new.hasWaiting) new.answerAll()
 
             assertEquals(true, answer.isDone && !answer.isCompletedExceptionally, "call $number")
@@ -160,7 +160,7 @@ class RangedStoreTest {
             current = listOf(old, new)
         }
 
-        val call = RangedStore(loop.clock, waiting) { key -> current.last { it.range.start <= key } }.write(Write(listOf(put("z"), put("a"))))
+        val call = RangedStore(loop.nanoTime, waiting) { key -> current.last { it.range.start <= key } }.write(Write(listOf(put("z"), put("a"))))
 
         assertEquals(bytes("m"), assertIs<StoreException.CrossesRanges>(call.exceptionNow()).splitKey)
         assertEquals(emptyList(), new.asked)

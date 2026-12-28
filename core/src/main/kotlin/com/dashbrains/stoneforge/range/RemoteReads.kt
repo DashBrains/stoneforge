@@ -29,8 +29,9 @@ internal class RemoteReads(
     /** Like [com.dashbrains.stoneforge.raft.LeaderCalls.awaits]. */
     fun awaits(callId: Long): Boolean = unanswered.containsKey(callId)
 
-    fun read(rangeId: Long, read: RangeRead, consistency: Consistency, time: CallTime): CompletableFuture<RangeReadResult> =
-        pending.start(Read(rangeId, read, consistency, time))
+    /** Fails with the plain [StoreException], without the one that a dependent stage would put around it. */
+    fun <T> read(rangeId: Long, read: RangeRead, consistency: Consistency, time: CallTime, decode: (RangeReadResult) -> T): CompletableFuture<T> =
+        pending.start(Read(rangeId, read, consistency, time, decode))
 
     fun receive(sender: String, rangeId: Long, message: ReplicaMessage.Call) {
         val attempt = unanswered[message.callId]?.takeIf { it.target == sender && it.read.rangeId == rangeId } ?: return
@@ -41,15 +42,20 @@ internal class RemoteReads(
         unanswered.values.filter { it.stream === stream }.forEach { it.read.refused(it.id) }
     }
 
-    private inner class Read(
+    private inner class Read<T>(
         val rangeId: Long,
         private val operation: RangeRead,
         private val consistency: Consistency,
         time: CallTime,
-    ) : PendingCalls.RoutedCall<RangeReadResult>(pending, time) {
+        private val decode: (RangeReadResult) -> T,
+    ) : PendingCalls.RoutedCall<T>(pending, time) {
         private val attempted = mutableSetOf<String>()
+
+        /** Every request without an answer. Any of them can still serve the call, because all began after it. */
+        private val sent = mutableSetOf<Long>()
+
+        /** The requests that the next attempt still waits for. */
         private val open = mutableSetOf<Long>()
-        private var firstBestEffort: Long? = null
         private var expiresAt = 0
         private var fallback = false
 
@@ -58,14 +64,13 @@ internal class RemoteReads(
         override fun onWait() {
             if (open.isNotEmpty() && time.ticksLeft > expiresAt) return
 
-            // A best-effort answer can arrive while fallback reads run. It can still serve the call.
-            clearAttempts(keepBestEffort = true)
+            open.clear()
             tryNext()
         }
 
         fun receive(message: ReplicaMessage.Call) {
             when (message) {
-                is ReplicaMessage.ReadAnswer -> finish(message.result)
+                is ReplicaMessage.ReadAnswer -> finish(decode(message.result))
                 is ReplicaMessage.ReadMoved -> fail(OutsideRangeException())
                 is ReplicaMessage.CallFailed -> refused(message.callId)
                 else -> Unit
@@ -74,7 +79,7 @@ internal class RemoteReads(
 
         fun refused(id: Long) {
             unanswered.remove(id)
-            if (firstBestEffort == id) firstBestEffort = null
+            sent.remove(id)
             if (open.remove(id) && open.isEmpty()) tryNext()
         }
 
@@ -92,7 +97,11 @@ internal class RemoteReads(
                 if (target == nodeId || !attempted.add(target)) continue
 
                 val requestConsistency = if (fallback) Consistency.EVENTUAL else consistency
-                val ticks = minOf(time.ticksLeft, if (requestConsistency == Consistency.BEST_EFFORT) READ_ATTEMPT_TICKS - 2 else READ_ATTEMPT_TICKS)
+                val ticks = when (requestConsistency) {
+                    Consistency.STRONG -> time.ticksLeft
+                    Consistency.EVENTUAL -> minOf(time.ticksLeft, READ_ATTEMPT_TICKS)
+                    Consistency.BEST_EFFORT -> minOf(time.ticksLeft, READ_ATTEMPT_TICKS - 2)
+                }
                 val id = generateSequence(random::nextLong).first { !awaits(it) }
                 // Before the request leaves, because the answer finds the attempt by its ID on another thread.
                 val attempt = Attempt(id, target, this).also { unanswered[id] = it }
@@ -101,11 +110,11 @@ internal class RemoteReads(
                     unanswered.remove(id)
                     continue
                 }
+                sent += id
                 open += id
                 expiresAt = time.ticksLeft - READ_ATTEMPT_TICKS
                 if (!fallback) {
                     if (consistency == Consistency.BEST_EFFORT) {
-                        firstBestEffort = id
                         fallback = true
                         attempted.clear()
                         attempted += target
@@ -120,21 +129,11 @@ internal class RemoteReads(
 
         override fun forget() {
             super.forget()
-            clearAttempts()
-        }
-
-        private fun clearAttempts(keepBestEffort: Boolean = false) {
-            val preferred = firstBestEffort
-            for (id in open) if (id != preferred) unanswered.remove(id)
-            open.clear()
-            if (!keepBestEffort) {
-                preferred?.let(unanswered::remove)
-                firstBestEffort = null
-            }
+            sent.forEach(unanswered::remove)
         }
     }
 
-    private class Attempt(val id: Long, val target: String, val read: Read) {
+    private class Attempt(val id: Long, val target: String, val read: Read<*>) {
         var stream: PeerStream? = null
     }
 }

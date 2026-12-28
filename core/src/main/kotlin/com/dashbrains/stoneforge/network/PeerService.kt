@@ -46,7 +46,8 @@ internal class PeerService(
     private val identity: NodeIdentity,
     private val onStorageFailure: (Exception) -> Unit,
     private val maxUnhandledBytes: Int = MAX_UNHANDLED_BYTES,
-    private val onNodeMessage: (String, NodeMessage) -> Unit,
+    /** Has to call the function that it gets once the message is handled. */
+    private val onNodeMessage: (String, NodeMessage, onHandled: () -> Unit) -> Unit,
     private val receiver: PeerMessageReceiver,
 ) : PeerGrpc.PeerImplBase() {
 
@@ -110,7 +111,7 @@ internal class PeerService(
             }
 
             val standing = try {
-                nodeMessages.filterNotNull().filter(NodeMessage::isForAnyone).forEach { onNodeMessage(envelope.from, it) }
+                nodeMessages.filterNotNull().filter(NodeMessage::isForAnyone).forEach { onNodeMessage(envelope.from, it) {} }
                 directory.admit(envelope.from, envelope.instanceId)
             } catch (failure: Exception) {
                 if (failure !is RocksDBException && failure !is IOException) throw failure
@@ -134,8 +135,7 @@ internal class PeerService(
                 val size = sizes[index]
                 val nodeMessage = nodeMessages[index]
                 if (nodeMessage != null) {
-                    if (!nodeMessage.isForAnyone) onNodeMessage(envelope.from, nodeMessage)
-                    window.onHandled(size)
+                    if (nodeMessage.isForAnyone) window.onHandled(size) else onNodeMessage(envelope.from, nodeMessage) { window.onHandled(size) }
                     continue
                 }
 

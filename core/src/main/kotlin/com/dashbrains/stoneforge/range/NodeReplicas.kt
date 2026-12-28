@@ -60,7 +60,7 @@ internal class NodeReplicas private constructor(
     private val missing = MissingReplicas(nodeId, locations)
 
     /** Sends each call to its range, wherever that is. A node that has just started may have to wait until it hears of the ranges elsewhere. */
-    val store: KeyValueStore = RangedStore(runtime.clock, routing.pending, ::rangeOf)
+    val store: KeyValueStore = RangedStore(runtime.nanoTime, routing.pending, ::rangeOf)
 
     /** Completes when no replica takes part in the cluster anymore, whether [stop] or a failure caused it. */
     val stopped = CompletableFuture<Unit>()
@@ -121,8 +121,8 @@ internal class NodeReplicas private constructor(
         }
     }
 
-    /** Takes a message for this node as a whole. */
-    fun receive(sender: String, message: NodeMessage) = routing.receive(sender, message)
+    /** Takes a message for this node as a whole, and calls [onHandled] once it is handled. */
+    fun receive(sender: String, message: NodeMessage, onHandled: () -> Unit) = routing.receive(sender, message, onHandled)
 
     /**
      * Calls [onHandled] once the replica of the range has handled [message], or at once if there is

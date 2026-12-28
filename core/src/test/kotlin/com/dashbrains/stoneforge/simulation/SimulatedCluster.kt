@@ -154,7 +154,7 @@ internal class SimulatedCluster(
 
     private fun openReplicas(node: SimulatedNode, identity: NodeIdentity): NodeReplicas {
         val routing = RangeRuntime(
-            node.executor, loop.clock, Random(random.nextLong()),
+            node.executor, loop.nanoTime, Random(random.nextLong()),
             streams = { network.streamsOf(node) },
             send = { target, rangeId, message -> network.send(node, target, rangeId, message) },
             sendToNode = { target, message -> network.send(node, target, message) },

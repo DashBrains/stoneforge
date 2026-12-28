@@ -6,6 +6,7 @@ import com.dashbrains.stoneforge.raft.PeerStream
 
 private const val REPORT_PART_BYTES = 1024 * 1024
 private const val REPLY_WAIT_TICKS = 5L
+private const val MAX_UNCONFIRMED_REPORTS = 16
 
 /** Publishes holdings and assembles peer reports on the routing executor. */
 internal class RangeAdvertisements(
@@ -16,7 +17,7 @@ internal class RangeAdvertisements(
     private val send: (String, NodeMessage) -> PeerStream?,
 ) {
     private val outgoing = mutableMapOf<String, Outgoing>()
-    private val incoming = mutableMapOf<String, MutableMap<Long, Received>>()
+    private val incoming = mutableMapOf<String, Received>()
     private var own = emptyMap<Long, RangeHolding>()
     private var tick = 0L
     private var nextRevision = 0L
@@ -61,34 +62,41 @@ internal class RangeAdvertisements(
         val content = sent.parts[part]
         val update = NodeMessage.Holdings(incarnation, sent.revision, part, sent.parts.size, sent.full, content.reports, content.removed)
         if (send(peer, update) !== status.stream) {
-            status.confirmed = null
-            status.pending = null
+            status.startAgain()
             return
         }
 
         sent.nextPart++
-        if (sent.nextPart == sent.parts.size) sent.expiresAt = tick + REPLY_WAIT_TICKS
+        if (sent.nextPart < sent.parts.size) return
+        sent.expiresAt = tick + REPLY_WAIT_TICKS
+        status.unconfirmed += sent
+        if (status.unconfirmed.size > MAX_UNCONFIRMED_REPORTS) status.unconfirmed.removeFirst()
     }
 
+    /**
+     * The next report contains only what changed since the confirmed one. A confirmation can take so long that a full
+     * report has followed meanwhile, and it counts nevertheless.
+     */
     fun acknowledge(sender: String, ack: NodeMessage.HoldingsAck) {
-        if (ack.incarnation != incarnation) return
-
         val status = outgoing[sender] ?: return
-        val pending = status.pending?.takeIf { it.revision == ack.revision && it.nextPart == it.parts.size } ?: return
-        status.pending = null
-        status.confirmed = pending.holdings
+        // A late report of the process before this one has replaced what the other node knew.
+        if (ack.incarnation != incarnation) return status.startAgain()
+
+        val sent = status.unconfirmed.find { it.revision == ack.revision } ?: return
+        status.unconfirmed.removeIf { it.revision <= ack.revision }
+        status.confirmed = sent.holdings
+        if (status.pending?.isSent == true) status.pending = null
     }
 
     fun receive(sender: String, update: NodeMessage.Holdings) {
         if (update.parts <= 0 || update.part !in 0 until update.parts) return
-        val reports = incoming.getOrPut(sender, ::mutableMapOf)
-        val previous = reports[update.incarnation]
+        val previous = incoming[sender]?.takeIf { it.incarnation == update.incarnation }
         if (previous == null && !update.full) return
 
-        // An earlier process can still have packets in flight. Its report must not prevent the
-        // current process from sending changes. The range revisions still reject old facts.
+        // Nothing tells whether another incarnation is older or newer. If it is older, the confirmation makes
+        // the current process send all its ranges again.
         val current = if (previous == null || update.revision > previous.revision) {
-            Received(update.revision, update.parts, update.full).also { reports[update.incarnation] = it }
+            Received(update.incarnation, update.revision, update.parts, update.full).also { incoming[sender] = it }
         } else {
             previous
         }
@@ -138,14 +146,25 @@ internal class RangeAdvertisements(
     private class Outgoing(val stream: PeerStream) {
         var pending: Sent? = null
         var confirmed: Map<Long, RangeHolding>? = null
+
+        /** The latest reports whose parts have all left, the oldest first. */
+        val unconfirmed = ArrayDeque<Sent>()
+
+        /** The next report contains everything. */
+        fun startAgain() {
+            pending = null
+            confirmed = null
+            unconfirmed.clear()
+        }
     }
 
     private class Sent(val revision: Long, val full: Boolean, val parts: List<Part>, val holdings: Map<Long, RangeHolding>) {
         var nextPart = 0
         var expiresAt = 0L
+        val isSent: Boolean get() = nextPart == parts.size
     }
 
-    private class Received(val revision: Long, val parts: Int, val full: Boolean) {
+    private class Received(val incarnation: Long, val revision: Long, val parts: Int, val full: Boolean) {
         val received = mutableMapOf<Int, NodeMessage.Holdings>()
         var complete = false
     }

@@ -95,7 +95,7 @@ class PartialPlacementTest {
 
         val real = checkNotNull(new.replicas.locations[range.id])
         val outdated = real.copy(members = real.members.copy(all = real.members.all + "n6"), membersIndex = real.membersIndex + 1)
-        new.replicas.receive("n1", NodeMessage.Holdings(incarnation = 1, revision = 1, part = 0, parts = 1, full = true, listOf(outdated), emptySet()))
+        new.replicas.receive("n1", NodeMessage.Holdings(incarnation = 1, revision = 1, part = 0, parts = 1, full = true, listOf(outdated), emptySet())) {}
         assertTrue(cluster.loop.runUntil(2_000) { new.held.any { it.range.id == range.id } }, "the report created no replica")
 
         repeat(2) {

@@ -112,7 +112,7 @@ internal class SimulatedNetwork(private val cluster: SimulatedCluster) {
                 val received = checkNotNull(NodeMessageCodec.decode(encoded)) { "$message became a message for a replica" }
                 if (received is NodeMessage.Nodes) receiver.membership.learn(received.list)
                 if (!receiver.membership.admits(sender.membership.identity)) return@after refuse(receiver, sender)
-                if (received !is NodeMessage.Nodes) receiver.replicas.receive(sender.id, received)
+                if (received !is NodeMessage.Nodes) receiver.replicas.receive(sender.id, received, onHandled = {})
             }
         }
 

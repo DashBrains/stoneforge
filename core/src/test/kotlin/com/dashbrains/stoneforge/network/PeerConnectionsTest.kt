@@ -28,6 +28,7 @@ import java.net.InetSocketAddress
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -57,6 +58,7 @@ class PeerConnectionsTest {
     private val skippedNanos = AtomicLong()
     private val connections by lazy(::newConnections)
     private val waiting = LinkedBlockingQueue<() -> Unit>()
+    private val reports = ConcurrentLinkedQueue<NodeMessage>()
     private var server: Server? = null
     private val databases = mutableListOf<NodeDatabase>()
 
@@ -211,6 +213,24 @@ class PeerConnectionsTest {
 
         val arrived = List(10) { sendAndWait(50) }
         assertEquals(emptyList(), arrived.filterNotNull())
+
+        isBusy = false
+        checkNotNull(waiting.poll())()
+        awaitMessage(seconds = 3)
+    }
+
+    /** A node that cannot keep up with the reports would otherwise collect them without a limit. */
+    @Test
+    fun `a node takes no more reports while the unhandled ones are too large`() {
+        startServer("n2", maxUnhandledBytes = 1)
+        awaitMessage()
+        isBusy = true
+
+        repeat(10) {
+            connections.send("n2", NodeMessage.HoldingsAck(incarnation = 1, revision = it.toLong()))
+            Thread.sleep(50)
+        }
+        assertEquals(1, reports.size)
 
         isBusy = false
         checkNotNull(waiting.poll())()
@@ -459,7 +479,10 @@ class PeerConnectionsTest {
                 PeerService(
                     identity = identityOf(nodeId, splitKeys), directory = receiving.directory(founders = founders), nodes = { receiving.nodes.current },
                     onJoin = { error("nobody joins here") }, onStorageFailure = { throw it }, maxUnhandledBytes = maxUnhandledBytes,
-                    onNodeMessage = { _, message -> receiving.nodes.offer((message as NodeMessage.Nodes).list) },
+                    onNodeMessage = { _, message, onHandled ->
+                        if (message is NodeMessage.Nodes) receiving.nodes.offer(message.list) else reports += message
+                        if (isBusy) waiting += onHandled else onHandled()
+                    },
                 ) { sender, rangeId, message, onHandled ->
                     // First, so that a message which the test has seen already counts as unhandled.
                     if (isBusy) waiting += onHandled else onHandled()

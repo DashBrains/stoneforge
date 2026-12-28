@@ -12,10 +12,11 @@ import java.util.concurrent.CompletableFuture
  * The keys are divided into ranges. By default, one range holds all keys. [split] cuts a range in two
  * while the cluster runs. Calls that run meanwhile go on in the range that then holds their keys.
  *
- * On a node inside this process, an [Consistency.EVENTUAL] read runs on the calling thread and can
- * block it for a disk read. Its future is complete when the call returns. All other futures complete
- * on the thread of a range. A callback that blocks holds up everything in that range, so hand off
- * long or blocking work.
+ * On a node inside this process that holds the range, an [Consistency.EVENTUAL] read runs on the calling
+ * thread and can block it for a disk read. Its future is complete when the call returns. All other futures
+ * complete on a thread of the node. A callback that blocks holds up everything in one range, or all calls to
+ * ranges on other nodes. If it waits for another call, it can wait until that call gives up. So hand off long or
+ * blocking work.
  */
 interface KeyValueStore {
 

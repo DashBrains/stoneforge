@@ -17,9 +17,10 @@ import com.dashbrains.stoneforge.raft.TICK_MILLIS
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.MAX_ANSWER_BYTES
 import com.dashbrains.stoneforge.storage.OutsideRangeException
-import java.time.Clock
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.CompletionException
+import java.util.concurrent.TimeUnit
+
+private val TICK_NANOS = TimeUnit.MILLISECONDS.toNanos(TICK_MILLIS)
 
 /**
  * Sends each call to the range that holds its keys. If a split moves a key while the call runs, the
@@ -30,7 +31,7 @@ import java.util.concurrent.CompletionException
  * until [rangeOf] says something else.
  */
 internal class RangedStore(
-    private val clock: Clock,
+    private val nanoTime: () -> Long,
     private val waiting: PendingCalls,
     private val rangeOf: (Bytes) -> RangeStore?,
 ) : KeyValueStore {
@@ -113,7 +114,7 @@ internal class RangedStore(
     private fun deadline(consistency: Consistency): Long {
         val ticks = if (consistency == Consistency.BEST_EFFORT) 2 * READ_ATTEMPT_TICKS + 1 else CALL_TICKS
 
-        return clock.millis() + ticks * TICK_MILLIS
+        return nanoTime() + ticks * TICK_NANOS
     }
 
     private fun <T> inRangeOf(key: Bytes, deadline: Long, call: (RangeStore, CallTime) -> CompletableFuture<T>): CompletableFuture<T> =
@@ -138,8 +139,8 @@ internal class RangedStore(
             // The range can move its end while it handles the call.
             val asked = range.range
 
-            call(range, time).whenComplete { value, exception ->
-                when (val failure = (exception as? CompletionException)?.cause ?: exception) {
+            call(range, time).whenComplete { value, failure ->
+                when (failure) {
                     null -> result.complete(value)
                     is OutsideRangeException -> waitForChange(refused = asked)
                     else -> result.completeExceptionally(failure)
@@ -148,9 +149,9 @@ internal class RangedStore(
         }
 
         private fun remainingTime(): CallTime {
-            val millis = (deadline - clock.millis()).coerceAtLeast(0)
+            val nanos = (deadline - nanoTime()).coerceAtLeast(0)
 
-            return CallTime(((millis + TICK_MILLIS - 1) / TICK_MILLIS).toInt())
+            return CallTime(((nanos + TICK_NANOS - 1) / TICK_NANOS).toInt())
         }
 
         /** Asking a range again with the same bounds would only get the same answer. */

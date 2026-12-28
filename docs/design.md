@@ -49,7 +49,7 @@ A split does not move data, so the new range has the same nodes as the one it wa
 
 Every node knows where every range is. Each node reports the ranges that it holds to all other nodes. For each range, the report has the ends, the applied index, the nodes that held it first, the members with the log index of their last change, and the leader with its term. `RangeAdvertisements` sends the reports and `RangeLocations` keeps what they say.
 
-A node sends all its ranges over each new connection. After that it looks for changes ten times a second and sends only these. A large report leaves in parts of up to 1 MiB. The receiver confirms each report. If no confirmation comes within about half a second, the node sends all its ranges again. A node takes reports only from senders that [belong to the cluster](#which-nodes-belong-to-the-cluster).
+A node sends all its ranges over each new connection. After that it looks for changes ten times a second and sends only these. A large report leaves in parts of up to 1 MiB. The receiver confirms each report. If no confirmation comes within about half a second, the node sends all its ranges again. A later confirmation still counts. A late report of a process that has since restarted can replace what the receiver knew. Its confirmation then tells the new process to send all its ranges again. A node takes reports only from senders that [belong to the cluster](#which-nodes-belong-to-the-cluster).
 
 Reports arrive late and out of order, so the receiver merges them by age. The ends with the highest applied index count, and so do the members with the highest log index and the leader with the highest term. What a node has heard can be out of date, but it only decides whom to ask. The node that holds the range checks every call itself.
 
@@ -66,7 +66,7 @@ A node without the range of a key sends the call to a node that has it. The rece
 | `BEST_EFFORT` read | The leader. If it does not answer in about a second, all holders, which then answer from the data that they have. |
 | `EVENTUAL` read | A random node that reported the range, then the others. |
 
-A read moves on to the next node after about a second, or at once if the connection breaks or the node refuses. If a key has moved to another range by a split, the call waits until the reports say where.
+A read asks the next node after about a second, or at once if the connection breaks or the node refuses. The first answer counts, also if it comes from a node that was asked earlier. If a key has moved to another range by a split, the call waits until the reports say where.
 
 These calls and the reports run on a virtual thread of their own. A range without a majority leaves its calls waiting there, but they block nothing, and the calls to other ranges go on.
 

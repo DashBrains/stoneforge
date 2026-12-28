@@ -61,6 +61,59 @@ class RangeAdvertisementsTest {
         assertEquals(0, sent.last().part)
     }
 
+    /** The new process believes that the other node knows everything, so nothing else would correct it. */
+    @Test
+    fun `a late report of an earlier process is corrected`() {
+        val ranges = KeyRange.cutAt(listOf(Bytes.ofUtf8("m"))).map(::holding)
+        val received = RangeLocations()
+        val late = NodeMessage.Holdings(incarnation = 100, revision = 9, part = 0, parts = 1, full = true, ranges.take(1))
+        val (source, target) = connected(received)
+        source.publish(ranges)
+        assertEquals(setOf("n1"), received.holdersOf(2))
+
+        target.receive("n1", late)
+        assertEquals(emptySet(), received.holdersOf(2))
+
+        source.publish(ranges)
+        assertEquals(setOf("n1"), received.holdersOf(2))
+    }
+
+    @Test
+    fun `a confirmation counts although a full report has followed it`() {
+        val ranges = listOf(holding(KeyRange.ALL))
+        val stream = PeerStream()
+        val sent = mutableListOf<NodeMessage.Holdings>()
+        val source = RangeAdvertisements("n1", 1, RangeLocations(), { mapOf("n2" to stream) }) { _, message ->
+            sent += message as NodeMessage.Holdings
+            stream
+        }
+        repeat(7) { source.publish(ranges) }
+        assertEquals(listOf(true, true), sent.map { it.full }, "the node did not repeat a report without a confirmation")
+
+        source.acknowledge("n2", NodeMessage.HoldingsAck(1, sent.first().revision))
+        repeat(20) { source.publish(ranges) }
+        assertEquals(2, sent.size)
+
+        source.publish(listOf(ranges.single().copy(leader = "n2", term = 2)))
+        assertFalse(sent.last().full)
+    }
+
+    /** Returns a sender and a receiver whose messages arrive at once. */
+    private fun connected(received: RangeLocations): Pair<RangeAdvertisements, RangeAdvertisements> {
+        val stream = PeerStream()
+        lateinit var source: RangeAdvertisements
+        val target = RangeAdvertisements("n2", 2, received, { emptyMap() }) { _, message ->
+            source.acknowledge("n2", message as NodeMessage.HoldingsAck)
+            stream
+        }
+        source = RangeAdvertisements("n1", 1, RangeLocations(), { mapOf("n2" to stream) }) { _, message ->
+            target.receive("n1", message as NodeMessage.Holdings)
+            stream
+        }
+
+        return source to target
+    }
+
     private fun holding(range: KeyRange): RangeHolding {
         val members = GroupMembers(setOf("n1", "n2", "n3"), voting = setOf("n1", "n2", "n3"))
 

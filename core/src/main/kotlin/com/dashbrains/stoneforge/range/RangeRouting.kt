@@ -20,7 +20,6 @@ import com.dashbrains.stoneforge.raft.TICK_MILLIS
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeList
 import io.microraft.executor.RaftNodeExecutor
-import java.time.Clock
 import java.util.Random
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.RejectedExecutionException
@@ -30,7 +29,8 @@ import java.util.concurrent.TimeUnit
 internal class RangeRuntime(
     /** Runs one task at a time. Nothing that takes long may run on it, because it serves the calls for ranges elsewhere. */
     val executor: RaftNodeExecutor,
-    val clock: Clock,
+    /** A clock that never steps back, for the time that a call has left. */
+    val nanoTime: () -> Long,
     val random: Random,
     /** The streams that other nodes have accepted, by node. This is every node of the cluster that answers. */
     val streams: () -> Map<String, PeerStream> = { emptyMap() },
@@ -67,15 +67,8 @@ internal class RangeRouting(
     fun close(): CompletableFuture<Unit> {
         closed = true
         val finished = CompletableFuture<Unit>()
-        val isAccepted = execute {
-            try {
-                pending.close()
-            } finally {
-                finished.complete(Unit)
-            }
-        }
+        executeAnd({ finished.complete(Unit) }, pending::close)
 
-        if (!isAccepted) finished.complete(Unit)
         return finished
     }
 
@@ -99,15 +92,16 @@ internal class RangeRouting(
     private fun leaderOf(rangeId: Long): String? = locations[rangeId]?.leader?.takeIf { it in locations.holdersOf(rangeId) }
 
     fun readNodes(): CompletableFuture<NodeList> =
-        reads.read(KeyRange.CLUSTER.id, RangeRead.Nodes, Consistency.STRONG, CallTime()).thenApply { (it as RangeReadResult.Nodes).list }
+        reads.read(KeyRange.CLUSTER.id, RangeRead.Nodes, Consistency.STRONG, CallTime()) { (it as RangeReadResult.Nodes).list }
 
     /** Asks the leader of a range to take one step of [replacement]. See [Replica.advance]. */
     fun advance(rangeId: Long, replacement: Replacement): CompletableFuture<ReplacementStep> = pending.start(RemoteStep(rangeId, replacement))
 
-    fun receive(sender: String, message: NodeMessage) {
+    /** Calls [onHandled] once the [message] is handled, so that the sender waits while this node is behind. */
+    fun receive(sender: String, message: NodeMessage, onHandled: () -> Unit) = executeAnd(onHandled) {
         when (message) {
-            is NodeMessage.Holdings -> execute { advertisements.receive(sender, message) }
-            is NodeMessage.HoldingsAck -> execute { advertisements.acknowledge(sender, message) }
+            is NodeMessage.Holdings -> advertisements.receive(sender, message)
+            is NodeMessage.HoldingsAck -> advertisements.acknowledge(sender, message)
             is NodeMessage.Nodes -> Unit
         }
     }
@@ -125,16 +119,8 @@ internal class RangeRouting(
     }
 
     /** Takes an answer that this class [awaits]. */
-    fun receive(sender: String, rangeId: Long, message: ReplicaMessage.Call, onHandled: () -> Unit) {
-        val isAccepted = execute {
-            try {
-                if (!changes.receive(sender, rangeId, message)) reads.receive(sender, rangeId, message)
-            } finally {
-                onHandled()
-            }
-        }
-
-        if (!isAccepted) onHandled()
+    fun receive(sender: String, rangeId: Long, message: ReplicaMessage.Call, onHandled: () -> Unit) = executeAnd(onHandled) {
+        if (!changes.receive(sender, rangeId, message)) reads.receive(sender, rangeId, message)
     }
 
     fun connectionLost(stream: PeerStream) {
@@ -153,6 +139,19 @@ internal class RangeRouting(
         }
 
         return result
+    }
+
+    /** Calls [onEnd] after the [task], or at once if the executor takes no more tasks. */
+    private fun executeAnd(onEnd: () -> Unit, task: () -> Unit) {
+        val isAccepted = execute {
+            try {
+                task()
+            } finally {
+                onEnd()
+            }
+        }
+
+        if (!isAccepted) onEnd()
     }
 
     private fun execute(task: () -> Unit): Boolean = try {

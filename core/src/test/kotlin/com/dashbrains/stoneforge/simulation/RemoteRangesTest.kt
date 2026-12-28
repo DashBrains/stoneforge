@@ -10,6 +10,7 @@ import com.dashbrains.stoneforge.network.NodeMessage
 import com.dashbrains.stoneforge.raft.LogOperation
 import com.dashbrains.stoneforge.raft.RangeRead
 import com.dashbrains.stoneforge.raft.ReplicaMessage
+import com.dashbrains.stoneforge.storage.KeyRange
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
@@ -196,6 +197,36 @@ class RemoteRangesTest {
 
         assertTrue(cluster.loop.runUntil(1_900, call::isDone), "the first holder's answer was lost")
         assertEquals(key, call.join())
+    }
+
+    /** Each attempt lasts about a second. An overloaded cluster would otherwise answer reads only where the data is. */
+    @Test
+    fun `a strong read takes an answer that comes after it asked the next node`() = cluster().use { cluster ->
+        val leader = cluster.awaitLeader(cluster.ranges.first())
+        val asking = cluster.askingNode()
+        val key = bytes("b")
+        cluster.await(leader.store.put(key, key))
+        cluster.waitForLocation(asking, key)
+        cluster.extraDelayMillis = { from, to -> if (asking.id in listOf(from, to)) 650 else 0 }
+
+        val read = asking.store.get(key)
+
+        assertTrue(cluster.loop.runUntil(8_100, read::isDone))
+        assertEquals(key, read.join())
+    }
+
+    /** The replacement of a node waits only if it can tell this failure from others. */
+    @Test
+    fun `a remote read of the list of nodes fails as unavailable`() = cluster().use { cluster ->
+        cluster.awaitRegistration()
+        cluster.network.silentRanges = setOf(KeyRange.CLUSTER.id)
+        var failure: Throwable? = null
+
+        cluster.askingNode().replicas.readNodes().whenComplete { _, cause -> failure = cause }
+
+        assertTrue(cluster.loop.runUntil(8_200) { failure != null })
+        assertIs<StoreException.Unavailable>(failure)
+        Unit
     }
 
     @Test

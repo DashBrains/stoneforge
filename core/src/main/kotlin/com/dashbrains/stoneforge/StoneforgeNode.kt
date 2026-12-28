@@ -162,7 +162,7 @@ class StoneforgeNode private constructor(
                 val random = SecureRandom()
                 val clock = Clock.systemUTC()
                 val routing = RangeRuntime(
-                    executors.forRouting(), clock, random,
+                    executors.forRouting(), System::nanoTime, random,
                     streams = transportConnections::streams, send = transportConnections::send, sendToNode = transportConnections::send,
                 )
                 val running = NodeReplicas.open(identity, database, routing) { range, onRangesAdded ->
@@ -197,8 +197,9 @@ class StoneforgeNode private constructor(
                     nodes = nodes::current,
                     onJoin = registry::join,
                     onStorageFailure = { failure -> stopBecause("it could not store the list of nodes or a peer", failure) },
-                    onNodeMessage = { sender, message ->
-                        if (message is NodeMessage.Nodes) nodes.offer(message.list) else running.receive(sender, message)
+                    onNodeMessage = { sender, message, onHandled ->
+                        if (message is NodeMessage.Nodes) nodes.offer(message.list)
+                        running.receive(sender, message, onHandled)
                     },
                     receiver = running::receive,
                 )

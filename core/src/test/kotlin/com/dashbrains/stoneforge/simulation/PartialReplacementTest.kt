@@ -41,6 +41,28 @@ class PartialReplacementTest {
         assertEquals(changed, cluster.runningNode(NEW_NODE).held.map { it.range.id }.toSet())
     }
 
+    /** The node that runs the call has no replica of the list, so it learns from a remote read that the range has no leader. */
+    @Test
+    fun `a replacement waits while the list of nodes is unavailable`() = withCluster { cluster ->
+        cluster.store(bytes("a"))
+        cluster.awaitRegistration()
+        cluster.lose("n1")
+        cluster.join(NEW_NODE)
+        val replacement = SimulatedReplacement(cluster, "n1", NEW_NODE)
+        replacement.hostIds = { listOf("n4") }
+        val last = cluster.ranges.single().id
+        replacement.afterStep = { rangeId, step ->
+            if (rangeId == last && step is ReplacementStep.Promote) cluster.network.silentRanges = setOf(KeyRange.CLUSTER.id)
+        }
+        replacement.start()
+        cluster.loop.runFor(25_000)
+        assertTrue(replacement.progress.any { (_, text) -> "waiting for the range to be available" in text }, "${replacement.progress}")
+
+        cluster.network.silentRanges = emptySet()
+        cluster.finish(replacement)
+        cluster.requireFullCopies(listOf(bytes("a")))
+    }
+
     @Test
     fun `a split at any moment of the replacement leaves no range with the dead node`() = (-1..2).toList().parallelStream().forEach { stepNumber ->
         withCluster { cluster ->

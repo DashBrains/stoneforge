@@ -37,25 +37,25 @@ internal class RemoteRange(
 ) : RangeStore {
 
     override fun get(key: Bytes, consistency: Consistency, time: CallTime): CompletableFuture<Bytes?> =
-        getMany(listOf(key), consistency, time).thenApply { it.first() }
+        reads.read(range.id, RangeRead.Keys(listOf(key).readPrefix()), consistency, time) { (it as RangeReadResult.Values).values.first() }
 
     override fun getMany(keys: List<Bytes>, consistency: Consistency, time: CallTime): CompletableFuture<List<Bytes?>> =
-        reads.read(range.id, RangeRead.Keys(keys.readPrefix()), consistency, time).thenApply { (it as RangeReadResult.Values).values }
+        reads.read(range.id, RangeRead.Keys(keys.readPrefix()), consistency, time) { (it as RangeReadResult.Values).values }
 
     override fun scan(scan: Scan, consistency: Consistency, time: CallTime): CompletableFuture<ScanPage> {
         val short = Scan(scan.start.wireBound(), scan.end?.wireBound(), scan.limit)
 
-        return reads.read(range.id, RangeRead.Page(short), consistency, time).thenApply { (it as RangeReadResult.Page).page }
+        return reads.read(range.id, RangeRead.Page(short), consistency, time) { (it as RangeReadResult.Page).page }
     }
 
     override fun write(write: Write, time: CallTime): CompletableFuture<WriteResult> =
-        pending.start(RemoteChange(LogOperation.ApplyWrite(write), time))
+        pending.start(RemoteChange(LogOperation.ApplyWrite(write), time) { it })
 
     override fun split(key: Bytes, time: CallTime): CompletableFuture<Unit> =
-        pending.start(RemoteChange(LogOperation.Split(key, newRangeId(random)), time)).thenApply { }
+        pending.start(RemoteChange(LogOperation.Split(key, newRangeId(random)), time) { })
 
-    private inner class RemoteChange(private val change: LogOperation.Change, time: CallTime) :
-        LeaderCalls.LeaderCall<WriteResult, ChangeResult>(changes, time, range.id, leaderOf) {
+    private inner class RemoteChange<T>(private val change: LogOperation.Change, time: CallTime, private val decode: (WriteResult) -> T) :
+        LeaderCalls.LeaderCall<T, ChangeResult>(changes, time, range.id, leaderOf) {
 
         override fun performHere() = changeHere(range.id, change)
 
@@ -66,7 +66,7 @@ internal class RemoteRange(
         override fun retryUnavailable(failure: StoreException.Unavailable) = tryAgain(failure)
 
         override fun accept(answer: ChangeResult) = when (answer) {
-            is ChangeResult.Done -> finish(answer.result)
+            is ChangeResult.Done -> finish(decode(answer.result))
             ChangeResult.KeysMoved -> fail(OutsideRangeException())
         }
     }
