@@ -28,6 +28,9 @@ internal fun LeaderView.removeVoter(node: String, isLost: Boolean): MembersStep 
     if (!isLost && voters.size == 2 && node !in answering) return MembersStep.Wait("$node does not answer")
 
     val remaining = voters - node
+    // The range has as many usable copies as it needs only with this one, until the other voter is back or lost.
+    if (!isLost && remaining.count { it in answering } < voterCount) return MembersStep.Wait("a voter among $remaining does not answer")
+
     val ready = remaining.count { it in answering && it in caughtUp }
 
     return if (ready > remaining.size / 2) MembersStep.Remove(node)

@@ -40,6 +40,14 @@ internal class LeavingNodes(
     private fun tick() {
         if (closed) return
 
+        try {
+            check()
+        } finally {
+            schedule()
+        }
+    }
+
+    private fun check() {
         val term = leadingTerm()
         val list = nodes()
         proofs.entries.removeIf { (id, proof) -> proof.term != term || list[id]?.state != NodeState.LEAVING }
@@ -55,8 +63,6 @@ internal class LeavingNodes(
                 proofs.getOrPut(id) { Proof(id, term) }.check(known)
             }
         }
-
-        schedule()
     }
 
     private inner class Proof(val id: String, val term: Int) {

@@ -3,6 +3,7 @@ package com.dashbrains.stoneforge.range
 import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.simulation.EventLoop
 import com.dashbrains.stoneforge.storage.ClusterNode
+import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeList
 import com.dashbrains.stoneforge.storage.NodeState
 import java.util.concurrent.CompletableFuture
@@ -18,15 +19,19 @@ class NodeRemovalTest {
     private val old = ClusterNode("old", null, 1)
     private var list = NodeList(1, mapOf(old.id to old))
     private val requests = mutableListOf<String>()
+    private var ranges = emptyList<RangeHolding>()
+    private var reachable = setOf("b", "c")
+    private var leaveFailure: Exception? = null
     private val removal = NodeRemoval(
         ownId = "local",
         copies = 3,
         nodes = { list },
-        ranges = { emptyList() },
+        reachable = { reachable },
+        ranges = { ranges },
         leave = { id ->
             requests += id
-            setState(NodeState.LEAVING)
-            CompletableFuture.completedFuture(list)
+            if (leaveFailure == null) setState(NodeState.LEAVING)
+            leaveFailure?.let { CompletableFuture.failedFuture(it) } ?: CompletableFuture.completedFuture(list)
         },
         isStopping = { false },
         executor = loop.executor(),
@@ -62,7 +67,7 @@ class NodeRemovalTest {
         loop.runFor(2_000)
         assertFalse(repeated.isDone)
         assertEquals(1, messages.size)
-        assertContains(messages.single(), "waiting for range leaders")
+        assertEquals("waiting for reports about all ranges", messages.single())
 
         setState(NodeState.REMOVED)
         loop.runFor(250)
@@ -70,6 +75,35 @@ class NodeRemovalTest {
         assertEquals("removed old from the list of nodes", messages.last())
         assertEquals(2, messages.size)
         assertEquals(listOf(old.id), requests)
+    }
+
+    @Test
+    fun `the progress counts the ranges that are not done and says if a node is missing`() {
+        val messages = mutableListOf<String>()
+        ranges = listOf(holding(KeyRange.CLUSTER, "local", "b", "old"), holding(KeyRange.ALL, "local", "b", "old"))
+        removal.start(old.id, messages::add)
+        loop.runFor(1_000)
+        assertEquals("ranges that still have to give up old or complete their copies: 2", messages.last())
+
+        reachable = setOf("b")
+        loop.runFor(1_000)
+        assertEquals("each range needs 3 running nodes, but only 2 remain. Start another node to go on", messages.last())
+
+        reachable = setOf("b", "c")
+        ranges = listOf(holding(KeyRange.CLUSTER, "local", "b", "c"), holding(KeyRange.ALL, "local", "b"))
+        loop.runFor(1_000)
+        assertEquals("ranges that still have to give up old or complete their copies: 1", messages.last())
+
+        ranges = listOf(holding(KeyRange.CLUSTER, "local", "b", "c"), holding(KeyRange.ALL, "local", "b", "c"))
+        loop.runFor(1_000)
+        assertEquals("waiting for the leaders of the ranges to confirm that old has none", messages.last())
+    }
+
+    @Test
+    fun `a request with an unknown outcome ends the wait`() {
+        leaveFailure = StoreException.OutcomeUnknown()
+
+        assertIs<StoreException.OutcomeUnknown>(removal.start(old.id) {}.handle { _, failure -> failure }.join())
     }
 
     @Test
@@ -82,6 +116,7 @@ class NodeRemovalTest {
     }
 
     private fun setState(state: NodeState) {
-        list = NodeList(list.version + 1, mapOf(old.id to old.copy(state = state)))
+        val others = listOf("local", "b", "c").map { ClusterNode(it, null, 2) }
+        list = NodeList(list.version + 1, (others + old.copy(state = state)).associateBy(ClusterNode::id))
     }
 }

@@ -52,6 +52,7 @@ internal class SimulatedMembership(
         ownId = node.id,
         copies = identity.votersPerRange,
         nodes = stored::current,
+        reachable = { cluster.network.reachableFrom(node) },
         ranges = { node.replicas.locations.all },
         leave = registry::leave,
         isStopping = { !node.alive || node.replicas.isStopping },

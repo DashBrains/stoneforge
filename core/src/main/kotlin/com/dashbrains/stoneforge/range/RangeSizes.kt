@@ -6,6 +6,7 @@ import org.rocksdb.RocksDBException
 import org.slf4j.LoggerFactory
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 private const val CHECK_SECONDS = 1L
 
@@ -65,7 +66,8 @@ internal class RangeSizes(
 
     private fun measure(range: KeyRange) {
         try {
-            measured[range.id] = Measurement(range, coarseSize(estimate(range)), checkCount)
+            val last = measured[range.id]?.takeIf { it.range == range }?.bytes
+            measured[range.id] = Measurement(range, steadySize(estimate(range), last), checkCount)
         } catch (failure: RocksDBException) {
             logger.warn("could not measure range {}", range.label, failure)
         }
@@ -74,9 +76,17 @@ internal class RangeSizes(
     private class Measurement(val range: KeyRange, val bytes: Long, val check: Long)
 }
 
+/**
+ * Keeps the [last] size until the range differs from it by a whole step. One byte more or less at the border between two rounded sizes
+ * could otherwise send ranges back and forth.
+ */
+internal fun steadySize(bytes: Long, last: Long?): Long = if (last != null && abs(bytes - last) < stepOf(last)) last else coarseSize(bytes)
+
 /** Rounds to about a tenth of the size, so that ordinary writes seldom change it. Each change is a report to every other node. */
 internal fun coarseSize(bytes: Long): Long {
-    val step = maxOf(SMALLEST_STEP_BYTES, bytes.takeHighestOneBit() / 8)
+    val step = stepOf(bytes)
 
     return (bytes + step / 2) / step * step
 }
+
+private fun stepOf(bytes: Long): Long = maxOf(SMALLEST_STEP_BYTES, bytes.takeHighestOneBit() / 8)

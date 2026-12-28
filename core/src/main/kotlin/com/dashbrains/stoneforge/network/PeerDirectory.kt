@@ -52,10 +52,11 @@ internal class PeerDirectory(
      */
     fun admit(sender: String, instanceId: Long): Refusal {
         val record = nodes.current[sender]
-        val firstMet = if (record == null && sender in identity.members) knownPeers.remember(sender, instanceId) else null
+        val isUnregistered = record == null || record.isUnregistered
+        val firstMet = if (isUnregistered && sender in identity.members) knownPeers.remember(sender, instanceId) else null
         val standing = peerStanding(instanceId, record, firstMet)
 
-        if (standing == Refusal.OTHER_INSTANCE && record == null && doubted.add(instanceId)) {
+        if (standing == Refusal.OTHER_INSTANCE && isUnregistered && doubted.add(instanceId)) {
             logger.error(
                 "node {} refuses {}, which came back with another data directory before it was registered. It has lost its data, so replace it by a new node",
                 identity.nodeId, sender,
@@ -65,7 +66,7 @@ internal class PeerDirectory(
         return standing
     }
 
-    private fun unregisteredFounders(list: NodeList): List<String> = identity.members.filter { list[it] == null }
+    private fun unregisteredFounders(list: NodeList): List<String> = identity.members.filter { id -> list[id].let { it == null || it.isUnregistered } }
 
     private fun addressOf(id: String): InetSocketAddress? = settings[id] ?: nodes.current[id]?.address ?: identity.founderAddresses[id]
 }

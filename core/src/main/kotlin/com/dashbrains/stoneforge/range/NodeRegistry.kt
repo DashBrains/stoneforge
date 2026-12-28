@@ -33,7 +33,11 @@ internal class NodeRegistry(
     fun register(node: ClusterNode): CompletableFuture<NodeList> = changeRecord { list ->
         val before = list[node.id]
 
-        if (before == null) node else before.copy(address = node.address).takeIf { !before.isRemoved && before.instanceId == node.instanceId && it != before }
+        when {
+            before == null -> node
+            before.isUnregistered || !before.isRemoved && before.instanceId == node.instanceId -> node.copy(state = before.state).takeIf { it != before }
+            else -> null
+        }
     }
 
     /** Like [register], for a node that asks from outside. Fails with a [JoinRefused] if it cannot have this ID. */

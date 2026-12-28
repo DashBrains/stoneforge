@@ -21,6 +21,7 @@ private val LEAVING_NODE_LOST_AFTER = Duration.ofSeconds(30)
 private val LEARNER_ABANDONED_AFTER = Duration.ofSeconds(30)
 private val PAUSE_AFTER_FAILURE = Duration.ofSeconds(5)
 private val PAUSE_AFTER_SLOW_CHANGE = Duration.ofMinutes(1)
+private val SLOW_NODE_AVOIDED_FOR = Duration.ofHours(1)
 
 private val logger = LoggerFactory.getLogger(RangePlanner::class.java)
 
@@ -57,6 +58,12 @@ internal class RangePlanner(
     /** By range, until when it is left alone. */
     private val pausedUntil = mutableMapOf<Long, Long>()
 
+    /** By range and node, until when the node gets no copy of the range if another one can. */
+    private val avoidedUntil = mutableMapOf<Pair<Long, String>, Long>()
+
+    /** The nodes whose loss is in the log already. */
+    private var lostNodes = emptySet<String>()
+
     @Volatile
     private var isClosed = false
 
@@ -88,6 +95,8 @@ internal class RangePlanner(
         running.clear()
         learnersSince.clear()
         pausedUntil.clear()
+        avoidedUntil.clear()
+        lostNodes = emptySet()
     }
 
     private fun plan() {
@@ -95,8 +104,11 @@ internal class RangePlanner(
         endChanges(now)
         noteLearners(now)
         pausedUntil.values.removeIf { now - it >= 0 }
+        avoidedUntil.values.removeIf { now - it >= 0 }
 
-        for ((rangeId, plan) in planChanges(currentView(now))) {
+        val view = currentView(now)
+        logLostNodes(view)
+        for ((rangeId, plan) in planChanges(view)) {
             val started = RunningChange(plan, change(rangeId, plan), now)
             running[rangeId] = started
             logger.info("node {} starts {}", nodeId, started.describe(rangeId))
@@ -104,6 +116,8 @@ internal class RangePlanner(
     }
 
     private fun endChanges(now: Long) {
+        if (running.isEmpty()) return
+
         val view = currentView(now)
         val ranges = view.ranges.associateBy(RangeView::id)
 
@@ -112,7 +126,7 @@ internal class RangePlanner(
             when {
                 change.result.isCompletedExceptionally -> {
                     // The reports that led to the plan were out of date. That is normal.
-                    logger.debug("node {} could not finish {}", nodeId, change.describe(rangeId), change.result.exceptionNow())
+                    logger.info("node {} could not finish {}, because {}", nodeId, change.describe(rangeId), change.result.exceptionNow().message)
                     leaveAlone(rangeId, now + PAUSE_AFTER_FAILURE.toNanos())
                 }
                 change.result.isDone -> if (change.isOver(range, now)) {
@@ -122,10 +136,19 @@ internal class RangePlanner(
                 else -> change.reasonToGiveUp(view, range, now)?.let { end ->
                     logger.info("node {} gives up {}, because {}", nodeId, change.describe(rangeId), end.reason)
                     change.result.cancel(false)
+                    if (end.isTooSlow) change.plan.newNode?.let { avoidedUntil[rangeId to it] = now + SLOW_NODE_AVOIDED_FOR.toNanos() }
                     leaveAlone(rangeId, now + (if (end.isTooSlow) PAUSE_AFTER_SLOW_CHANGE else PAUSE_AFTER_FAILURE).toNanos())
                 }
             }
         }
+    }
+
+    /** Without a node that can take the copies, nothing else would show in the log. */
+    private fun logLostNodes(view: ClusterView) {
+        val lost = view.nodes.filterValues { it.health == NodeHealth.LOST }.keys
+        for (id in lost - lostNodes) logger.warn("node {} has been out of reach for too long. Its ranges go to other nodes, or wait for a new node if there is no other", id)
+
+        lostNodes = lost
     }
 
     private fun leaveAlone(rangeId: Long, until: Long) {
@@ -158,7 +181,9 @@ internal class RangePlanner(
                     since != null && now - since >= LEARNER_ABANDONED_AFTER.toNanos()
                 }
 
-                RangeView(id, voters, learners, locations.sizeOf(id), abandoned, isSetAside = id in pausedUntil)
+                val tooSlow = avoidedUntil.keys.filter { it.first == id }.map { it.second }.toSet()
+
+                RangeView(id, voters, learners, locations.sizeOf(id), abandoned, tooSlow, isSetAside = id in pausedUntil)
             },
             running = running.mapValues { it.value.plan },
         )

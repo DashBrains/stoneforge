@@ -36,6 +36,8 @@ internal data class RangeView(
     val sizeBytes: Long? = 0,
     /** Those of the [learners] that have waited so long that no other node can still be adding them. */
     val abandoned: Set<String> = emptySet(),
+    /** The nodes that took too long to copy the range a while ago. Another node comes first. */
+    val tooSlow: Set<String> = emptySet(),
     /** Whether the last change of the range failed a moment ago. */
     val isSetAside: Boolean = false,
 ) {
@@ -71,6 +73,9 @@ internal data class ClusterView(
     /** Whether enough voters answer to change the members of the range. */
     fun hasMajority(range: RangeView): Boolean = range.voters.count(::isUp) > range.voters.size / 2
 
-    /** Whether the planning node reaches more than half of the nodes, itself included. Otherwise it is more likely cut off itself. */
-    val reachesMajority: Boolean get() = nodes.values.count(NodeView::isUp) > nodes.size / 2
+    /**
+     * Whether the planning node reaches more than half of the nodes, itself included. Otherwise it is more likely cut off itself. A
+     * lost node that leaves does not count, because an operator has said that it is gone.
+     */
+    val reachesMajority: Boolean get() = nodes.values.filterNot { it.isLeaving && it.health == NodeHealth.LOST }.let { it.count(NodeView::isUp) > it.size / 2 }
 }

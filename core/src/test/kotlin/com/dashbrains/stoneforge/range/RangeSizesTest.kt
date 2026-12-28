@@ -88,6 +88,18 @@ class RangeSizesTest {
     }
 
     @Test
+    fun `a size at the border between two rounded ones stays as it is`() {
+        val border = 68 * MIB
+        assertEquals(64 * MIB, steadySize(border - 1, last = null))
+        assertEquals(72 * MIB, steadySize(border, last = null))
+
+        assertEquals(64 * MIB, steadySize(border, last = 64 * MIB))
+        assertEquals(72 * MIB, steadySize(border - 1, last = 72 * MIB))
+        assertEquals(72 * MIB, steadySize(72 * MIB, last = 64 * MIB))
+        assertEquals(0, steadySize(MIB - 1, last = 0))
+    }
+
+    @Test
     fun `the rounding changes a size by at most a tenth, except for small ones`() {
         assertEquals(0, coarseSize(0))
         assertEquals(0, coarseSize(MIB / 2 - 1))

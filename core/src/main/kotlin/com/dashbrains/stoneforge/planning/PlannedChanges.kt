@@ -25,6 +25,9 @@ private class Planning(private val view: ClusterView) {
     /** Whether a range needs a copy that can start as soon as a busy node is free. */
     private var isCopyWaiting = false
 
+    /** The nodes with an unfinished copy that the node that planned before has begun. It counts like a plan, or the disk would get two. */
+    private val copying = view.ranges.filter { it.id !in plans && view.hasMajority(it) }.flatMapTo(mutableSetOf()) { it.learners }
+
     /** Is `null` after each new plan until somebody asks. */
     private var knownLoads: Map<String, Long>? = null
     private val loads: Map<String, Long> get() = knownLoads ?: view.loads(plans).also { knownLoads = it }
@@ -84,36 +87,48 @@ private class Planning(private val view: ClusterView) {
 
     private fun removeAbandonedLearner(range: RangeView): MembersPlan? {
         val staying = range.voters.count { view.healthOf(it) != NodeHealth.LOST && !view.isLeaving(it) }
-        // A learner that is up already has some of the data, so it takes the place that is still open.
-        val learner = range.abandoned.firstOrNull { staying >= view.voterCount || !view.isTarget(it) } ?: return null
+        // A learner that is up already has some of the data, so it takes the place that is still open. There is only one place.
+        val kept = if (staying < view.voterCount) candidatesFor(range).filter { it in range.learners }.minOrNull() else null
+        val learner = range.abandoned.firstOrNull { it != kept } ?: return null
 
         return Removal(learner, isLost = !view.isUp(learner))
     }
 
     private fun emptyLeavingNode(range: RangeView): MembersPlan? {
-        val leaving = range.voters.firstOrNull { view.isLeaving(it) && view.isUp(it) } ?: return null
-        // The leader refuses a move while another node is joining the range.
-        if (range.voters.size != view.voterCount || range.learners.count() > 1 || !range.learners.all(view::isTarget)) return null
-        val target = targetFor(range) ?: return null
+        val leaving = range.voters.filter { view.isLeaving(it) && view.isUp(it) }
+        if (leaving.isEmpty() || range.voters.size != view.voterCount) return null
 
-        if (isSource(leaving)) {
-            isCopyWaiting = true
-            return null
-        }
-        return Move(leaving, target)
+        val target = targetFor(range, isUrgent = false)
+        // The leader refuses a move while another node is joining the range.
+        if (target == null || range.learners.any { it != target }) return null
+
+        val source = leaving.firstOrNull { !isSource(it) }
+        if (source == null) isCopyWaiting = true
+
+        return source?.let { Move(it, target) }
     }
 
     /**
-     * Returns the node that gets a new copy of the range. A learner that is up comes first, because it has some of the data. Then
-     * the node with the least data does. Returns `null` if there is none, or if all of them are busy.
+     * Returns the node with the least data that can get a new copy of the range, or `null` if there is none or all of them are busy.
+     * Only a copy that is not [isUrgent] waits for one that the node that planned before has begun.
      */
-    private fun targetFor(range: RangeView): String? {
-        val candidates = range.learners.filter(view::isTarget).ifEmpty { view.nodes.keys.filter { view.isTarget(it) && it !in range.members } }
-        val free = candidates.filterNot(::isTargetOfPlan)
+    private fun targetFor(range: RangeView, isUrgent: Boolean = true): String? {
+        val candidates = candidatesFor(range)
+        val free = candidates.filterNot { if (isUrgent || it in range.learners) isTargetOfPlan(it) else isReceiving(it) }
         if (free.isEmpty() && candidates.isNotEmpty()) isCopyWaiting = true
 
         return free.minWithOrNull(compareBy({ loads[it] }, { it }))
     }
+
+    /** A learner that is up comes first, because it has some of the data. A node that was too slow is better than none. */
+    private fun candidatesFor(range: RangeView): List<String> {
+        val learners = range.learners.filter(view::isTarget)
+        val others = view.nodes.keys.filter { view.isTarget(it) && it !in range.members }
+
+        return listOf(learners - range.tooSlow, others - range.tooSlow, learners, others).firstOrNull { it.isNotEmpty() }.orEmpty()
+    }
+
+    private fun isReceiving(nodeId: String): Boolean = isTargetOfPlan(nodeId) || nodeId in copying
 
     private fun isTargetOfPlan(nodeId: String): Boolean = plans.values.any { it.newNode == nodeId }
 
@@ -141,7 +156,7 @@ private class Planning(private val view: ClusterView) {
         val lightest = ranges.minOfOrNull { it.weight } ?: return null
         val nodes = view.nodes.keys.filter(view::isTarget).sorted()
         val sources = nodes.filterNot(::isSource)
-        val targets = nodes.filterNot(::isTargetOfPlan)
+        val targets = nodes.filterNot(::isReceiving)
         val pairs = sources.flatMap { from -> targets.map { to -> from to to } }
             .filter { (from, to) -> loads.getValue(from) - loads.getValue(to) > lightest + toleratedDifference(loads.getValue(from)) }
             .sortedByDescending { (from, to) -> loads.getValue(from) - loads.getValue(to) }

@@ -21,6 +21,15 @@ class PeerStandingTest {
         assertEquals(Refusal.OTHER_INSTANCE, peerStanding(20, record = null, firstMet = 19))
     }
 
+    /** Someone can ask for its removal before it has registered. */
+    @Test
+    fun `a founder that leaves before it registered can still send`() {
+        val leaving = active.copy(instanceId = 0, state = NodeState.LEAVING)
+        assertEquals(Refusal.NONE, peerStanding(19, leaving, firstMet = 19))
+        assertEquals(Refusal.OTHER_INSTANCE, peerStanding(20, leaving, firstMet = 19))
+        assertEquals(Refusal.REMOVED, peerStanding(19, leaving.copy(state = NodeState.REMOVED), firstMet = 19))
+    }
+
     @Test
     fun `nobody else can send without a record`() {
         assertEquals(Refusal.UNKNOWN, peerStanding(19, record = null, firstMet = null))

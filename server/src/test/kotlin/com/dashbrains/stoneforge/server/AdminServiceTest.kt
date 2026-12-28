@@ -24,19 +24,19 @@ class AdminServiceTest {
         val wait = CompletableFuture<Unit>()
         withAdmin({ id, report ->
             assertEquals("old", id)
-            report("4 ranges still name old as a member")
+            report("ranges that still have to give up old or complete their copies: 4")
             progress.complete(report)
             wait
         }) { address ->
             withStub(address) { stub ->
                 val messages = stub.removeNode(request)
-                assertEquals("4 ranges still name old as a member", messages.next().message)
+                assertEquals("ranges that still have to give up old or complete their copies: 4", messages.next().message)
 
                 assertEquals("", messages.next().message, "the server says at once that it has the call")
-                progress.get(5, TimeUnit.SECONDS)("2 ranges still name old as a member")
+                progress.get(5, TimeUnit.SECONDS)("ranges that still have to give up old or complete their copies: 2")
                 wait.complete(Unit)
 
-                assertEquals("2 ranges still name old as a member", messages.next().message)
+                assertEquals("ranges that still have to give up old or complete their copies: 2", messages.next().message)
                 assertFalse(messages.hasNext())
             }
         }
@@ -71,12 +71,12 @@ class AdminServiceTest {
         wait.whenComplete { _, _ -> cancelled.complete(wait.isCancelled) }
 
         withAdmin({ _, report ->
-            report("2 ranges still name old as a member")
+            report("ranges that still have to give up old or complete their copies: 2")
             wait
         }) { address ->
             withStub(address) { stub ->
                 val messages = stub.removeNode(request)
-                assertEquals("2 ranges still name old as a member", messages.next().message)
+                assertEquals("ranges that still have to give up old or complete their copies: 2", messages.next().message)
             }
 
             assertTrue(cancelled.get(5, TimeUnit.SECONDS))

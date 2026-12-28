@@ -67,15 +67,16 @@ class MissedSplitRemovalTest {
         cluster.requireFullCopies(listOf(lowerKey, upperKey))
     }
 
-    /** No node that keeps the lower range has the upper one anymore, so nobody can send both. */
+    /** No node that keeps the lower range has the upper one anymore, so nobody can send both. The upper range had to give up the node first. */
     @Test
-    fun `a node that missed a split catches up after the upper range has moved away from the others`() = withCluster { cluster ->
+    fun `a node that missed a split catches up after the upper range has moved away from the others`() = withCluster(nodeCount = 6) { cluster ->
         val lower = cluster.ranges.single()
         val away = cluster.founders.first { it != cluster.awaitLeader().id && cluster.keeps(it, lower.id) }
         val others = cluster.founders.filter { it != away && cluster.keeps(it, lower.id) }
         cluster.isolate(setOf(away))
         val upper = split(cluster, away)
-        for ((old, new) in others.zip(listOf("n4", "n5"))) {
+        cluster.replaceIn(upper.id, away, "n4")
+        for ((old, new) in others.zip(listOf("n5", "n6"))) {
             cluster.move(upper.id, old, new)
             cluster.awaitDeletion(old, upper)
         }
@@ -83,8 +84,8 @@ class MissedSplitRemovalTest {
         repeat(60) { cluster.store(lowerKey) }
 
         cluster.heal()
-        requireServed(cluster, away, upper)
-        assertTrue(cluster.loop.runUntil(10_000) { cluster.runningNode(away).servesItself(lowerKey) })
+        assertTrue(cluster.loop.runUntil(20_000) { cluster.runningNode(away).replicas[lower.id].range.end == splitKey && cluster.runningNode(away).servesItself(lowerKey) })
+        assertFalse(cluster.keeps(away, upper.id))
         cluster.requireFullCopies(listOf(lowerKey, upperKey))
     }
 
@@ -178,6 +179,6 @@ class MissedSplitRemovalTest {
 
     private fun SimulatedCluster.replaceIn(rangeId: Long, old: String, new: String) = advanceUntil(rangeId, Replacement(old, new)) { it is MembersStep.Done }
 
-    private fun withCluster(test: (SimulatedCluster) -> Unit) =
-        SimulatedCluster(seed = 1, Files.createTempDirectory(directory, "cluster"), nodeCount = 5, copies = 3).use(test)
+    private fun withCluster(nodeCount: Int = 5, test: (SimulatedCluster) -> Unit) =
+        SimulatedCluster(seed = 1, Files.createTempDirectory(directory, "cluster"), nodeCount, copies = 3).use(test)
 }

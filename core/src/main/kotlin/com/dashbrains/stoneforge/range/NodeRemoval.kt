@@ -15,6 +15,8 @@ internal class NodeRemoval(
     private val ownId: String,
     private val copies: Int,
     private val nodes: () -> NodeList,
+    /** The other nodes that accept messages from this one. */
+    private val reachable: () -> Set<String>,
     private val ranges: () -> List<RangeHolding>,
     private val leave: (String) -> CompletableFuture<NodeList>,
     private val isStopping: () -> Boolean,
@@ -79,11 +81,21 @@ internal class NodeRemoval(
                 return
             }
 
-            val remaining = ranges().count { !it.isCompleteWithout(nodeId, copies) }
-            val message = if (remaining == 0) "waiting for range leaders to confirm that $nodeId has no ranges"
-            else "ranges that still have to give up $nodeId or complete their copies: $remaining"
-            report(message)
+            report(obstacle())
             driver.retry(::poll)
+        }
+
+        private fun obstacle(): String {
+            val known = ranges()
+            val remaining = known.count { !it.isCompleteWithout(nodeId, copies) }
+            val running = nodes().nodes.values.count { it.state == NodeState.ACTIVE && (it.id == ownId || it.id in reachable()) }
+
+            return when {
+                !coversCluster(known.map(RangeHolding::range)) -> "waiting for reports about all ranges"
+                remaining == 0 -> "waiting for the leaders of the ranges to confirm that $nodeId has none"
+                running < copies -> "each range needs $copies running nodes, but only $running remain. Start another node to go on"
+                else -> "ranges that still have to give up $nodeId or complete their copies: $remaining"
+            }
         }
 
         private fun hasEnded(): Boolean {

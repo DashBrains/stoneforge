@@ -206,6 +206,38 @@ class PlannedChangesTest {
         assertEquals(emptyList(), plansFor(nodes, heavy + copied + range(1, "a", "b", "x"), running))
     }
 
+    /** The node that planned before began the copy, and its plan is not among those that run. */
+    @Test
+    fun `an unfinished copy keeps its node busy for other ranges`() {
+        val nodes = nodes("a", "b", "c", "d") + ("x" to lost)
+        val copying = range(1, "a", "b", "c", learners = setOf("d"))
+        val light = (2L..8L).map { range(it, "a", "b", "c", size = 10 * MIB) }
+        assertEquals(emptyList(), plansFor(nodes, light + copying))
+
+        assertEquals(listOf(2L to Replacement("x", "d")), plansFor(nodes, listOf(range(2, "a", "b", "x", learners = setOf("d")), range(3, "a", "c", "x", learners = setOf("d")))))
+    }
+
+    @Test
+    fun `a node that was too slow gets the copy only if there is no other`() {
+        val slow = range(1, "a", "b", "y", learners = setOf("c")).copy(tooSlow = setOf("c"))
+        val nodes = nodes("a", "b", "c") + ("y" to leaving)
+        assertEquals(listOf(1L to Move("y", "c")), plansFor(nodes, listOf(slow)))
+
+        val more = nodes + nodes("d")
+        assertEquals(emptyList(), plansFor(more, listOf(slow)))
+        assertEquals(listOf(1L to Removal("c", isLost = false)), plansFor(more, listOf(slow.copy(abandoned = setOf("c")))))
+        assertEquals(listOf(1L to Move("y", "d")), plansFor(more, listOf(slow.copy(learners = emptySet()))))
+        assertEquals(listOf(1L to Replacement("y", "d")), plansFor(more + ("y" to lost), listOf(slow)))
+    }
+
+    @Test
+    fun `a busy leaving node does not hold up another one`() {
+        val nodes = nodes("a", "b", "c", "d") + mapOf("x" to leaving, "y" to leaving)
+        val ranges = listOf(range(1, "a", "x", "b"), range(2, "x", "y", "a"))
+
+        assertEquals(listOf(2L to Move("y", "d")), plansFor(nodes, ranges, running = mapOf(1L to Move("x", "c"))))
+    }
+
     @Test
     fun `leaves a range without a majority alone, and one whose last change has just failed`() {
         val nodes = nodes("a", "b", "c", "d", "e") + mapOf("x" to lost, "y" to lost)

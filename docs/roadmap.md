@@ -14,7 +14,7 @@ The first milestone is three nodes that hold the same data and keep every acknow
 | 8 | A caller splits a range while the cluster runs | Done, tested by `ClusterSimulationTest`, `SplitSimulationTest`, `SplitDataTest`, `SplitReplicasTest`, `SplitNodesTest`, `RemoteStoreTest`, `ServerClusterTest` and `EmbeddedClusterTest` |
 | 9 | The nodes share out the leaders of the ranges | Done, tested by `ClusterSimulationTest`, `LeadershipSimulationTest`, `LeadershipTransferTest` and `LeaderBalancerTest` |
 | 10 | Ranges that grow too large split by themselves | Done, tested by `ClusterSimulationTest`, `AutomaticSplitTest`, `RangeSplitterTest`, `SplitDataTest`, `SplitSearchTest`, `StoneforgeNodeTest` and `ServerConfigTest` |
-| 11 | A caller can remove a node that is lost | Done in core, tested by `RemoveNodeTest` and `RemovalSimulationTest`. The server flow in `ServerReplacementTest` depends on step 4 below. |
+| 11 | A caller can remove a node that is lost | Done, tested by `ClusterSimulationTest`, `RemoveNodeTest`, `RemovalSimulationTest`, `NodeRemovalTest`, `LeavingNodesTest`, `RemoveNodeCommandTest` and `ServerReplacementTest` |
 
 The `benchmark` module measures a running cluster. See [benchmarks](benchmarks.md) for measurements on rented servers against etcd, TiKV and FoundationDB.
 

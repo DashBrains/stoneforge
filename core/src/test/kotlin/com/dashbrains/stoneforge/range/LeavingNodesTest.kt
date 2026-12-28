@@ -25,6 +25,7 @@ class LeavingNodesTest {
     private var reports = holdings(KeyRange.CLUSTER, KeyRange.ALL)
     private val asked = mutableListOf<Pair<Long, String>>()
     private val removed = mutableListOf<String>()
+    private var failures = 0
     private var answer: (Long, Removal) -> CompletableFuture<MembersStep> = { id, _ ->
         CompletableFuture.completedFuture(MembersStep.Done(reports.single { it.range.id == id }.range.end))
     }
@@ -38,7 +39,9 @@ class LeavingNodesTest {
             asked += id to plan.node
             answer(id, plan)
         },
-        remove = { id ->
+        remove = remove@{ id ->
+            if (failures-- > 0) return@remove CompletableFuture.failedFuture(StoreException.OutcomeUnknown())
+
             removed += id
             list = NodeList(list.version + 1, list.nodes + (id to list.nodes.getValue(id).copy(state = NodeState.REMOVED)))
             CompletableFuture.completedFuture(list)
@@ -158,6 +161,16 @@ class LeavingNodesTest {
     }
 
     @Test
+    fun `a removal that could not be stored is tried again`() {
+        failures = 2
+        loop.runFor(2_000)
+        assertTrue(removed.isEmpty())
+
+        loop.runFor(1_000)
+        assertEquals(listOf("old"), removed)
+    }
+
+    @Test
     fun `a stalled proof does not stop another node from leaving`() {
         list = nodeList("old", "other")
         val pending = CompletableFuture<MembersStep>()
@@ -178,11 +191,11 @@ class LeavingNodesTest {
     private fun holdings(vararg ranges: KeyRange) = ranges.map { holding(it) }
 }
 
-private fun holding(range: KeyRange, holder: String = "live"): RangeHolding {
-    val voters = setOf(ReplicaId(holder, 0))
+internal fun holding(range: KeyRange, vararg holders: String = arrayOf("live")): RangeHolding {
+    val voters = holders.map { ReplicaId(it, 0) }.toSet()
     val members = GroupMembers(voters, voters)
 
-    return RangeHolding(range, members, members, membersIndex = 1, leader = holder, term = 1)
+    return RangeHolding(range, members, members, membersIndex = 1, leader = holders.first(), term = 1)
 }
 
 internal fun EventLoop.executor(): RaftNodeExecutor = object : RaftNodeExecutor {

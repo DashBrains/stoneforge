@@ -231,6 +231,7 @@ class StoneforgeNode private constructor(
                     ownId = identity.nodeId,
                     copies = identity.votersPerRange,
                     nodes = nodes::current,
+                    reachable = { transportConnections.streams().keys },
                     ranges = { running.locations.all },
                     leave = registry::leave,
                     isStopping = { running.isStopping },

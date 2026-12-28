@@ -242,13 +242,17 @@ A node that is no longer a member of a new range does not keep it. It deletes th
 
 ## Removing a node
 
-`StoneforgeNode.removeNode` marks the named node as leaving in the cluster range. The server exposes the same call as `RemoveNode` on its admin address. The caller must ask a different node. The call refuses an unknown ID. It also refuses a new removal unless the list has enough other active nodes for the number of voters in each range. A founder can leave before it registers. An already removed node completes at once. [`NodeRemoval`](../core/src/main/kotlin/com/dashbrains/stoneforge/range/NodeRemoval.kt), [`NodeRegistry.leave`](../core/src/main/kotlin/com/dashbrains/stoneforge/range/NodeRegistry.kt), [`admin.proto`](../server/src/main/proto/admin.proto)
+`StoneforgeNode.removeNode` marks a node as leaving in the list of the nodes. A server offers the same call on its admin address. From then on the cluster goes on by itself, also if the caller gives up or its node stops. Repeating the call waits for the same removal, and nothing takes it back.
 
-Several nodes can leave at once. The write that marks a node as leaving checks the records of the active nodes it counted. If another removal changes one of those records, the write has no effect and the caller checks the list again. Once the request is recorded, it continues after the caller cancels or its node stops. Repeating the call waits for the same removal. The caller reports a change in how many ranges still name the node. [`NodeRegistry`](../core/src/main/kotlin/com/dashbrains/stoneforge/range/NodeRegistry.kt), [`NodeRecords`](../core/src/main/kotlin/com/dashbrains/stoneforge/storage/NodeRecords.kt), [`NodeRemoval`](../core/src/main/kotlin/com/dashbrains/stoneforge/range/NodeRemoval.kt)
+The call refuses an unknown ID and the ID of the node that it runs on. It also refuses if fewer active nodes would remain than each range has copies. Only the state in the list counts for that, not whether a node answers. If too few of the remaining nodes run, the removal waits, and its progress says that another node has to start. Several nodes can leave at once. The write that marks a node only takes effect if the records of the nodes that it counted on are still the same, so two removals cannot count on each other's nodes. [`NodeRemoval`](../core/src/main/kotlin/com/dashbrains/stoneforge/range/NodeRemoval.kt) makes the request and waits, and [`NodeRegistry`](../core/src/main/kotlin/com/dashbrains/stoneforge/range/NodeRegistry.kt) checks and stores it.
 
-Once a second, `LeavingNodes` checks for work on the leader of the cluster range. Once the reports name a leaving node nowhere and every range has all its voters again, it asks the leader of each range to confirm that the node is gone. A leader returns the end of its range with that confirmation. The confirmed ranges must cover every key and include the cluster range. If a split happened before a leader answered, the new end exposes a gap until the split range is reported. If it happened afterwards, the new range inherits the members without the leaving node. The leader keeps confirmations while it leads and the reports keep the node out. A new leader checks again. [`LeavingNodes`](../core/src/main/kotlin/com/dashbrains/stoneforge/range/LeavingNodes.kt), [`Removal`](../core/src/main/kotlin/com/dashbrains/stoneforge/raft/Removal.kt)
+A leaving node stays a member of the cluster while the [planner](#planning-the-changes) moves its ranges away. That includes a founder that has not registered yet. It can still do so and then keeps its copies until others have them.
 
-The cluster leader then marks the node as removed. The removed node stops when it learns the list. A range change refuses to target a node that the local list says is leaving. An add already on its way can still leave a learner behind, even after the node was marked as removed. Upkeep removes that learner. [`StoredNodeList`](../core/src/main/kotlin/com/dashbrains/stoneforge/storage/StoredNodeList.kt), [`RangeChanges`](../core/src/main/kotlin/com/dashbrains/stoneforge/range/RangeChanges.kt), [`NewNodeCheck`](../core/src/main/kotlin/com/dashbrains/stoneforge/network/NewNodeCheck.kt)
+The leader of the cluster range ends the removal. Once a second, [`LeavingNodes`](../core/src/main/kotlin/com/dashbrains/stoneforge/range/LeavingNodes.kt) looks at the reports. If no range names the node and every range has all its voters, it asks the leader of each range to confirm that the node is gone. Then it marks the node as removed, and the node stops when it learns that.
+
+The reports alone would prove nothing, because they can be old and a split can hide a range. A leader therefore also returns where its range ends. The confirmed ranges must cover every key and include the cluster range. If a range was split before its leader answered, the new end leaves a gap until the other half is reported. If it is split later, the new range inherits members without the node. A new leader of the cluster range asks everyone again.
+
+No change picks a leaving node as its target. A step that was on its way when the node began to leave can still make it a learner of a range, even after its removal. The planner takes such a learner away again.
 
 ### Replacing a copy
 
@@ -261,7 +265,7 @@ A range replaces a copy on a lost node in four steps.
 
 The dead node leaves before the new one votes. With both among the voters, three of four would have to answer, and the loss of the new node would stop the range for good. Between steps 3 and 4, a range with three copies has two voters, and both must answer. [`Replacement`](../core/src/main/kotlin/com/dashbrains/stoneforge/raft/Replacement.kt)
 
-Each change is one entry in the range log. After a crash or a change of leader, the next step follows from the committed members. If a `Move` stopped halfway and left a voter too many, a range with enough voters can remove the dead node without adding another one. [`Replacement`](../core/src/main/kotlin/com/dashbrains/stoneforge/raft/Replacement.kt), [`Removal`](../core/src/main/kotlin/com/dashbrains/stoneforge/raft/Removal.kt)
+Each change is one entry in the range log. After a crash or a change of leader, the next step follows from the committed members. If a `Move` stopped halfway and left a voter too many, a range with enough voters can remove the dead node without adding another one.
 
 If the node being taken out still leads the range, it hands the range over first. No node ever gets its own removal into its log. After a restart it would otherwise count its own vote, which the others no longer do. [`MembersChanges`](../core/src/main/kotlin/com/dashbrains/stoneforge/raft/MembersChanges.kt)
 
@@ -305,35 +309,36 @@ A split in the middle of a move gives the new range the same members, so it can 
 
 ### Planning the changes
 
-The cluster decides by itself which ranges get which nodes. `RangePlanner` runs on every node and plans once a second, but only on the node that leads the cluster range. `planChanges` makes the decision. It is a function of what the node knows at that moment, without a clock or messages, and `RangeChanges` carries the plans out. Nothing about a plan is stored. After a change of leader, the next plan follows from the members of the ranges.
+The cluster decides by itself which ranges get which nodes. `RangePlanner` runs on every node and plans once a second, but only on the node that leads the cluster range. `planChanges` makes the decision. It decides from what the node knows at that moment, without a clock or messages. `RangeChanges` carries the plans out. Nothing about a plan is stored. After a change of leader, the next plan follows from the members of the ranges.
 
 The planner looks at these cases in this order. A later case gets its turn only for changes that the earlier ones leave free.
 
-1. A range with a voter too few gets one. A learner that is up takes the place first, because it has some of the data already.
-2. A voter on a lost node is replaced. If the range has a voter too many, the lost one is only removed.
-3. A range with a voter too many loses one. That is the one on a node that leaves, or else on the node with the most data.
+1. A range with too few voters gets one. A learner that is up takes the place first, because it has some of the data already.
+2. A voter on a lost node is replaced. If the range has too many voters, the lost one is removed without a new one.
+3. A range with too many voters loses one. That is the one on a node that leaves, or else on the node with the most data.
 4. A learner that no change explains is removed after 30 seconds. Another node can still be bringing it in before that.
 5. The ranges of a node that leaves move away.
 6. A range moves from a node with much data to one with little.
 
-Every new copy goes to the node with the least data, including what is on its way there. The node must be up, must not be leaving, and must not have the range yet. If there is none, the range waits. A cluster with as many nodes as copies therefore never moves anything.
+Every new copy goes to the node with the least data, including what is on its way there. The node must be up, must not be leaving, and must not have the range yet. If there is none, the range waits. A node that took too long to copy the range gets it only if there is no other one, for an hour. A cluster with as many nodes as copies therefore never moves anything.
 
-A node has one of three states of health. It is up if it answers and has reported its ranges. It is down if it does not answer, and lost once that has lasted for `NodeOptions.replaceLostNodesAfter`, 30 minutes by default. For a node that leaves, 30 seconds are enough, because an operator has said that it will not stay. Every node counts the time for all others, so a new leader does not start again from zero. It counts from its own start at the earliest. If the process stood still, no more than five seconds of that time count, because nobody could reach it.
+A node has one of three states of health. It is up if it answers, is in the list of the nodes and has reported its ranges. Otherwise it is down. It is lost once it has not answered and that has lasted for `NodeOptions.replaceLostNodesAfter`, 30 minutes by default. For a node that leaves, 30 seconds are enough, because an operator has said that it will not stay. Every node counts the time for all others, so a new leader does not start again from zero. It counts from its own start at the earliest. If the process stood still, no more than five seconds of that time count, because nobody could reach it.
 
-A lost node stays in the list of the nodes. If it comes back, it deletes the copies that it no longer needs and gets data again like a new node. A node that is down but not lost causes no change. The planner also moves nothing for the balance while a node is down. A restart would otherwise set off moves that have to be undone, and would copy ranges that have a copy less at that moment.
+A lost node stays in the list of the nodes. If it comes back, it deletes the copies that it no longer needs and gets data again like a new node. A node that is down but not lost causes no change. The planner also evens out nothing while a node is down. A restart would otherwise set off moves that have to be undone, and would copy ranges that have a copy less at that moment.
 
-The load of a node is the sum of the sizes of its copies, plus 1 MiB for each copy. That way, many empty ranges spread as well. A range moves only if the loads of the two nodes differ by more than the range weighs, plus 0.5 MiB and 5% of the load of the fuller node. Small errors in the sizes therefore never send a range back and forth. The planner begins with the two nodes that differ most and picks the range that brings them closest together. When it stops, the loads of two nodes differ by no more than the lightest range that only the fuller one has, plus this margin.
+The load of a node is the sum of the sizes of its copies, plus 1 MiB for each copy. That way, many empty ranges spread as well. A range moves only if the loads of the two nodes differ by more than the weight of the range, plus 0.5 MiB and 5% of the load of the fuller node. Small errors in the sizes therefore never send a range back and forth. A node also reports a new size only once it differs from the last one by about a tenth. The planner begins with the two nodes that differ most and picks the range that brings them closest together. When it stops, the loads of two nodes differ by no more than the lightest range that only the fuller one has, plus this margin.
 
 These rules keep the changes from doing harm.
 
 - At most four changes run in the cluster at a time. Each node receives one copy at most, and one range at most moves away from it.
-- The planner does nothing if it reaches half of the nodes or fewer. It is then more likely to be cut off itself.
+- The planner does nothing if it reaches half of the nodes or fewer. It is then more likely to be cut off itself. A lost node that leaves does not count, because an operator has said that it is gone.
+- A node that still receives a copy from before a change of the planner gets no second one, unless a range lacks a copy.
 - It leaves a range alone that has no majority, because nobody could change its members.
-- It removes no voter that is up while another one of the range is down.
+- The leader of a range removes no healthy voter while another one does not answer. The range would have a usable copy less than it needs.
 - When its node no longer leads the cluster range, it cancels its changes. A step that has begun still ends, and the new planner goes on from there.
-- It gives a change up if the new node is lost or leaves, if the node to be replaced is back, or if the new node or a majority does not answer for a minute. A change also ends if the members have stayed the same for ten minutes plus one second for each MiB of the range. The next decision can then pick another node.
+- It gives up a change if a node that the change needs is lost, if the new node leaves, or if the node to be replaced is back. It also does so if such a node or a majority of the range does not answer for a minute. A change also ends if the members have stayed the same for ten minutes plus one second for each MiB of the range. The next decision can then pick another node.
 
-A refused plan is normal, because the reports are a moment behind. The planner leaves that range alone for five seconds. The log names each start and end of a change with the range and the nodes.
+A refused plan is normal, because the reports are a moment behind. The planner leaves that range alone for five seconds. The log names each start and end of a change with the range and the nodes, and each node that counts as lost.
 
 ### Numbers of replicas
 
@@ -463,7 +468,7 @@ Servers and clients must run the same version.
 - With one of the three holders of a range down, the other two continue. With two down, writes and strong reads of that range fail on every node. The last holder still answers `BEST_EFFORT` and `EVENTUAL` reads, also those that come through other nodes. Ranges with other holders go on.
 - A node that cannot apply a committed entry of any range stops itself. Continuing would let its data differ from the others.
 - A node refuses to start if its data belongs to another node ID, another list of nodes that created the cluster, other first split keys or another number of copies, or has an older format.
-- A node that lost its data or was replaced stops itself once it sees a [list of the nodes](#which-nodes-belong-to-the-cluster) that says so.
+- A node that lost its data or was removed stops itself once it sees a [list of the nodes](#which-nodes-belong-to-the-cluster) that says so.
 - If the cluster range has no majority, reads and writes of all other ranges go on. New nodes, new addresses and removals wait. Every node goes by the newest list that it has.
 - A `getMany` over several ranges waits for all of them. If one has no leader, a strong read of the others in the same call waits as well. `RemoteStore` puts single reads into such calls, so a range without a leader can delay reads of the others by up to one attempt of the client.
 
@@ -471,13 +476,13 @@ Servers and clients must run the same version.
 
 - A node must finish fetching the data of a range before its leader takes the next snapshot. Otherwise it starts over. A large range under constant heavy writes can therefore keep a node behind. If the range was split meanwhile, the node fetches the data of the new ranges in the same transfer.
 - Each node also holds the log entries since the last snapshot of each range in memory, up to 50,000 for every range by default. With many ranges, set a smaller number.
-- The planner looks at the amount of data and not at how much the clients use it. Nodes can hold equally much while one of them has most of the work.
+- The planner looks at the amount of data and not at how much the clients use it. Nodes can hold the same amount of data while one of them has most of the work.
 - A range is the smallest unit that moves. A cluster with one large range keeps all data on three of its nodes, however many it has. Split the range or turn on [automatic splits](#automatic-splits).
 - While a node is down, the data does not even out until the node is back or counts as lost. A node that joins meanwhile gets only copies that other ranges lack.
-- A range can stay without a leader if a node is lost for good at the moment at which the leader removes another one that does not answer. The leader can then no longer commit the removal, and its longer log keeps the others from leading, also after the removed node is back. With three copies, that takes two failures at the same time.
+- A range can stay without a leader if one node is lost for good while the leader removes another one that does not answer. The leader can then no longer commit the removal, and its longer log keeps the others from leading, also after the removed node is back. With three copies, that takes two failures at the same time.
 - Nothing limits how much disk space the copies take on a node, and the planner does not know how much is free.
 - The number of copies cannot change.
-- A removal remains queued while a range leader cannot confirm that its range has no copy on the leaving node. This can happen while the range lacks a majority. [`LeavingNodes`](../core/src/main/kotlin/com/dashbrains/stoneforge/range/LeavingNodes.kt)
+- A removal waits while a range has no leader or a voter too few. A range that has lost its majority for good blocks every removal.
 - Every node keeps the place of every range in memory and sends all its own over each new connection.
 - A node keeps a note of less than 40 bytes for each range that it ever gave up.
 - A node that joined later can store a new address only while a majority of the cluster range answers without it. If one of three nodes is down and such a node moves, the others cannot find it until the third one is back. A node that created the cluster does not have this limit, because the settings of the others name its address.
@@ -500,7 +505,7 @@ The simulated cluster takes a snapshot every 20 entries and sends one key per me
 
 `PartialPlacementTest` and `PartialReplacementTest` create single cases with three copies on five nodes. Nodes without the cluster range change the list of the nodes. Two ranges lose their majority while calls to the others go on. A new node gets the two halves of a split in either order, loses power right after it has stored a new range, or hears an outdated report. `ReplacementCrashTest` cuts the power at every step of a replacement, with three and with five nodes. `RemoteRangesTest` covers the calls for ranges held elsewhere.
 
-`LeavingNodesTest` covers changes of leader, old reports, splits and simultaneous removals. `RemovalSimulationTest` removes a healthy and a dead node while a caller loses power and clients write. `ServerReplacementTest` starts a new server and removes a dead founder through the admin command. [`LeavingNodesTest`](../core/src/test/kotlin/com/dashbrains/stoneforge/range/LeavingNodesTest.kt), [`RemovalSimulationTest`](../core/src/test/kotlin/com/dashbrains/stoneforge/simulation/RemovalSimulationTest.kt), [`ServerReplacementTest`](../server/src/test/kotlin/com/dashbrains/stoneforge/server/ServerReplacementTest.kt)
+`LeavingNodesTest` covers changes of leader, old reports, splits and simultaneous removals. `RemovalSimulationTest` removes a healthy and a dead node while a caller loses power and clients write. `ServerReplacementTest` starts a new server and removes a dead founder through the admin command.
 
 In a fourth of the runs with three copies on five nodes, the cluster plans its changes itself. A node joins, another one is lost for good and a third one is removed, each at a random moment during the faults. The removed node comes back later and has to stop. A node counts as lost after ten seconds there, so nodes that are only cut off often lose their ranges too. At the end, every range must be complete without the lost and the removed node, and the loads must be as close together as [the planner promises](#planning-the-changes). `PlanningPropertyTest` checks the decision alone in 3,000 random clusters of three to nine nodes. It takes the real steps of the plans on a model of the members, and no range may have fewer usable copies afterwards. The planning must also come to an end. `PlannedChangesTest`, `RangePlannerTest` and `PlannerSimulationTest` cover single cases, and `SpreadToNewNodeTest` adds a fourth node to three real ones.
 

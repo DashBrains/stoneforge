@@ -69,7 +69,7 @@ A `scan` page ends with its range and can be empty. Continue from `nextKey` unti
 
 The setting `copies` of a server, or `NodeOptions.copies` in an application, says how many nodes keep each range. The number must be odd, and three is the default. Three copies survive the loss of one of their nodes, five the loss of two. It applies when the cluster is created and never changes. If the cluster starts with fewer nodes than copies, every node keeps everything.
 
-The nodes that create the cluster share out the first ranges. With five nodes and three copies, each range lies on three of the five. Later, the cluster moves ranges by itself until each node has about the same amount of data. A node that joins therefore gets data within a few seconds. Only whole ranges move, so set `split.keys` or let ranges split by themselves. With a single range, all data stays on three nodes.
+The nodes that create the cluster share out the first ranges. With five nodes and three copies, each range lies on three of the five. Later, the cluster moves ranges by itself until each node has about the same amount of data. A node that joins therefore gets data within a few seconds if all other nodes are up. Only whole ranges move, so set `split.keys` or let ranges split by themselves. With a single range, all data stays on three nodes.
 
 If a node is out of reach for 30 minutes, the cluster copies its ranges to other nodes. With as many nodes as copies there is no other node, so the ranges wait until one joins. Change the time with `lost.node.minutes` or `NodeOptions.replaceLostNodesAfter`.
 
@@ -82,8 +82,8 @@ A cluster of five nodes also keeps three copies unless you set another number. S
 | Anyone who can reach a node can read and change all data. | Authentication and encryption have no design yet. |
 | One write can hold up to 4 MiB. | Nodes send each other every write in one message. |
 | A node can stay behind if the store is large and writes never slow down. | A node has to fetch all data between two snapshots. See the [design](docs/design.md#limits). |
-| A removal can wait while any range has no leader. | The cluster has to confirm that every range has given up the server. See [removing a node](docs/design.md#removing-a-node). |
-| The cluster evens out the amount of data, not the work. A node with ranges that are used a lot stays busy. | The nodes do not measure yet how much a range is used. |
+| A removal waits while a range has no leader or lacks a copy. If too few servers run, start another one. | The cluster has to confirm that every range has given up the server and is complete. See [removing a node](docs/design.md#removing-a-node). |
+| The cluster evens out the amount of data, not the work. A node with ranges that are used a lot stays busy. | The nodes do not measure yet how much work a range causes. |
 | A server that joined later can only move to a new address while a majority of the servers that keep the list of servers answers without it. To move one that created the cluster, change its `member` line on every server that did. | The cluster has to store the new address, and it cannot reach the server before that. |
 | Before you store data, start all nodes of a new cluster together until they have reached each other. | A node refuses one that lost its data only if the cluster has registered it or the two have met. Otherwise a node that lost its data and one that never ran could accept writes without the stored data, while the third is down. |
 | Nodes and clients must all run the same version. | Rolling upgrades have no design yet. |
@@ -124,7 +124,7 @@ server/build/install/server/bin/server n1.properties
 | `copies` | How many servers keep each range. An odd number, 3 by default. Every server that creates the cluster needs the same number. Never change it. |
 | `join.address` | Only for a server that joins an existing cluster. The member address of any running server, which adds the new one to the cluster at its first start. That needs a majority of the servers that keep the list of the servers. The new server gets the first split keys and the number of copies from there, so set neither `split.keys` nor `copies`. |
 | `admin.address` | Where this server accepts `remove-node`. The admin listener is off by default. Anyone who can reach it can remove servers. Use localhost or a private network. |
-| `lost.node.minutes` | How many minutes a server can be out of reach before the others copy its ranges to other servers. A whole number of at least 1, 30 by default. A server that comes back later gets data again. Use the same number on every server, and a longer time than a restart takes. |
+| `lost.node.minutes` | How many minutes a server can be out of reach before the others copy its ranges to other servers. A whole number of at least 1, 30 by default. A server that comes back later gets data again. Use the same number on every server. Choose a longer time than a restart takes. |
 | `split.keys` | The keys at which the first ranges are cut, in ascending order and separated by commas. Each is ASCII text, or hex after `0x`. Every node that creates the cluster needs the same keys. Never change them, also not after a later split. Without this setting, the cluster starts with one range. |
 | `split.auto.max.bytes` | Splits a range once its keys and values take more bytes than this. A node checks a range only when it takes more than that in memory and in files. The files are compressed, so a range with repetitive data can first hold several times as much. Without this setting, only callers split ranges. With it, set a smaller `snapshot.entries`, because every new range keeps its own log entries in memory. |
 | `split.auto.prefix.bytes` | Keeps keys together that start with the same bytes, as many as this number says. A shorter key stands alone. |
@@ -165,9 +165,13 @@ server/build/install/server/bin/server n4.properties
 server/build/install/server/bin/server remove-node 127.0.0.1:7302 n1
 ```
 
-The command reports changes in progress and ends with `Removal complete.` It exits with 0 on success, 1 on failure and 2 for wrong arguments. Once the cluster accepts the request, it continues if the command stops early or the server running it goes down. Run the same command again through any other admin server to see the progress. You can remove several servers at once if enough active servers remain.
+The command reports changes in progress and ends with `Removal complete.` It exits with 0 once the server is removed, 1 if the removal was refused or could not be confirmed, and 2 for wrong arguments.
 
-Reads and writes can continue while ranges have a majority. A range with a lost copy has less room for another failure until all its voters are back in place. A healthy server stops when it learns it was removed. A removed server that starts again learns the same thing and exits with code 1. To reuse the machine, give it an empty data directory and a new ID.
+Once the cluster has accepted the request, it goes on also if the command stops early or the server that runs it goes down. It cannot be taken back. Run the same command again on any other server with an admin address to see the progress. You can remove several servers at once if enough others remain.
+
+Reads and writes go on during a removal. While a range lacks a copy, it cannot lose another server. The command ends only when every range has all its copies again.
+
+A healthy server stops when it learns it was removed. A removed server that starts again learns the same thing and exits with code 1. To reuse the machine, give it an empty data directory and a new ID.
 
 Leave the other servers' `member` lines as they are. They name the servers that created the cluster. Add the new server's client address to your clients.
 
@@ -220,7 +224,7 @@ node.put(Bytes.ofUtf8("key"), Bytes.ofUtf8("value")).whenComplete { result, fail
 
 Each range gets a leader within a few seconds after a majority of its nodes has started. A write, a split or a strong read waits up to eight seconds for a leader and then fails with `Unavailable`. Such a call had no effect, so the application can repeat it. A write whose answer got lost fails with `OutcomeUnknown`. It may or may not take effect. If the connection that carried the write breaks, the node typically reports the unknown outcome after about half a second. A split can fail the same way, and repeating it is harmless.
 
-Close the node before the application ends. A node that is killed instead recovers on its next start. If `node.stopped` completes and you did not close the node, its storage failed or it no longer belongs to the cluster. The log says which. After a storage failure, close the node and start it again. A node that no longer belongs to the cluster was replaced or lost its data, and stops again under the same ID. Do not call `close` in a callback of the node, because the node cannot wait for its own thread.
+Close the node before the application ends. A node that is killed instead recovers on its next start. If `node.stopped` completes and you did not close the node, its storage failed or it no longer belongs to the cluster. The log says which. After a storage failure, close the node and start it again. A node that no longer belongs to the cluster was removed or lost its data, and stops again under the same ID. Do not call `close` in a callback of the node, because the node cannot wait for its own thread.
 
 To replace a dead node, start one with a new ID and the address of a running member. It joins the cluster and passes on every call for data that it does not hold. Then call `removeNode` on any other running node:
 

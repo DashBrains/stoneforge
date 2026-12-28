@@ -24,8 +24,8 @@ class RemoveNodeCommandTest {
     @Test
     fun `prints the cancellation behavior, progress and success on stdout`() {
         withAdmin({ _, report ->
-            report("4 ranges still name old as a member")
-            report("2 ranges still name old as a member")
+            report("ranges that still have to give up old or complete their copies: 4")
+            report("ranges that still have to give up old or complete their copies: 2")
             CompletableFuture.completedFuture(Unit)
         }) { address ->
             val result = runCommand(address.text, "old")
@@ -34,8 +34,8 @@ class RemoveNodeCommandTest {
             assertEquals(
                 listOf(
                     "Removing old. Once accepted, the removal continues if this command stops early.",
-                    "4 ranges still name old as a member",
-                    "2 ranges still name old as a member",
+                    "ranges that still have to give up old or complete their copies: 4",
+                    "ranges that still have to give up old or complete their copies: 2",
                     "Removal complete.",
                 ),
                 result.stdout,
@@ -47,17 +47,27 @@ class RemoveNodeCommandTest {
     @Test
     fun `prints one error line and exits with one after a removal failure`() {
         withAdmin({ _, report ->
-            report("4 ranges still name old as a member")
-            CompletableFuture.failedFuture(IllegalStateException("Removal refused.\nA new node must join first."))
+            report("ranges that still have to give up old or complete their copies: 4")
+            CompletableFuture.failedFuture(IllegalStateException("the node\nis closing"))
         }) { address ->
             val result = runCommand(address.text, "old")
 
             assertEquals(1, result.code)
             assertEquals(
-                listOf("Removing old. Once accepted, the removal continues if this command stops early.", "4 ranges still name old as a member"),
+                listOf("Removing old. Once accepted, the removal continues if this command stops early.", "ranges that still have to give up old or complete their copies: 4"),
                 result.stdout,
             )
-            assertEquals(listOf("Removal failed: Removal refused. A new node must join first."), result.stderr)
+            assertEquals(listOf("Removal not confirmed: the node is closing. It goes on if the cluster has accepted it. Run the same command again to find out."), result.stderr)
+        }
+    }
+
+    @Test
+    fun `a refusal says that nothing goes on`() {
+        withAdmin({ _, _ -> CompletableFuture.failedFuture(IllegalArgumentException("node old is unknown to the cluster")) }) { address ->
+            val result = runCommand(address.text, "old")
+
+            assertEquals(1, result.code)
+            assertEquals(listOf("Removal refused: node old is unknown to the cluster"), result.stderr)
         }
     }
 
@@ -89,14 +99,14 @@ class RemoveNodeCommandTest {
                 arguments = listOf("remove-node", "127.0.0.1:$port", "old"),
             )
             try {
-                command.awaitLine("waiting for range leaders to confirm that old has no ranges")
+                command.awaitLine("waiting for the leaders of the ranges to confirm that old has none")
                 admin.freeze()
 
                 assertTrue(command.process.waitFor(40, TimeUnit.SECONDS), "command did not exit:\n${command.text()}")
                 assertEquals(1, command.process.exitValue(), command.text())
                 val lines = command.text().trimEnd().lines()
                 assertEquals(3, lines.size, command.text())
-                assertContains(lines.last(), "Removal failed:")
+                assertContains(lines.last(), "Run the same command again")
             } finally {
                 command.kill()
             }
@@ -145,7 +155,7 @@ class RemoveNodeCommandTest {
         @JvmStatic
         fun main(args: Array<String>) {
             val server = serveAdmin(InetSocketAddress("127.0.0.1", 0)) { _, report ->
-                report("waiting for range leaders to confirm that old has no ranges")
+                report("waiting for the leaders of the ranges to confirm that old has none")
                 CompletableFuture<Unit>()
             }
             println("admin ready on ${server.port}")

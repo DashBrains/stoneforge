@@ -28,6 +28,7 @@ private const val MINUTE = 60 * SECOND
 class RangePlannerTest {
     private val loop = EventLoop()
     private val locations = RangeLocations()
+    private var ids = setOf("a", "b", "c", "d")
     private var reachable = setOf("b", "c", "d")
     private var leaving = emptySet<String>()
     private var isLeading = true
@@ -38,9 +39,9 @@ class RangePlannerTest {
         nodeId = "a",
         voterCount = 3,
         isLeading = { isLeading },
-        nodes = { NodeList(1, listOf("a", "b", "c", "d").associateWith { ClusterNode(it, null, 1, state = if (it in leaving) NodeState.LEAVING else NodeState.ACTIVE) }) },
-        memberIds = { setOf("a", "b", "c", "d") },
-        contacts = NodeContacts({ setOf("b", "c", "d") }, { reachable }, loop.nanoTime),
+        nodes = { NodeList(1, ids.associateWith { ClusterNode(it, null, 1, state = if (it in leaving) NodeState.LEAVING else NodeState.ACTIVE) }) },
+        memberIds = { ids },
+        contacts = NodeContacts({ ids - "a" }, { reachable }, loop.nanoTime),
         locations = locations,
         change = { _, plan -> CompletableFuture<MembersStep.Done>().also { started += plan to it } },
         lostAfter = Duration.ofMinutes(5),
@@ -151,6 +152,23 @@ class RangePlannerTest {
     }
 
     @Test
+    fun `a node that takes too long makes way for another one`() {
+        ids += "e"
+        reachable += "e"
+        leaving = setOf("c")
+        report(voters = setOf("a", "b", "c"))
+        loop.runFor(SECOND)
+        report(voters = setOf("a", "b", "c"), learners = setOf("d"))
+        loop.runFor(12 * MINUTE)
+        assertEquals(listOf(Move("c", "d"), Removal("d", isLost = false)), started.map { it.first })
+
+        started.last().second.complete(MembersStep.Done(end = null))
+        report(voters = setOf("a", "b", "c"))
+        loop.runFor(2 * SECOND)
+        assertEquals(Move("c", "e"), started.last().first)
+    }
+
+    @Test
     fun `tries again a few seconds after a refusal`() {
         leaving = setOf("c")
         loop.runFor(SECOND)
@@ -209,7 +227,7 @@ class RangePlannerTest {
     private fun report(voters: Set<String>, learners: Set<String> = emptySet(), sizeBytes: Long = 0) {
         membersIndex++
         val holding = holding(voters, learners, sizeBytes)
-        for (node in listOf("a", "b", "c", "d")) locations.update(node, if (node in voters + learners) listOf(holding) else emptyList(), emptySet(), full = true)
+        for (node in ids) locations.update(node, if (node in voters + learners) listOf(holding) else emptyList(), emptySet(), full = true)
     }
 
     private fun holding(voters: Set<String>, learners: Set<String>, sizeBytes: Long): RangeHolding {

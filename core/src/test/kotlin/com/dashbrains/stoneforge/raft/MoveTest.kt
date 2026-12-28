@@ -34,7 +34,14 @@ class MoveTest {
         assertIs<MembersStep.Wait>(step(expanded, caughtUp = original))
         assertIs<MembersStep.Wait>(step(expanded, answering = original, caughtUp = setOf("a", move.from, move.to)))
         assertIs<MembersStep.Wait>(step(expanded, answering = setOf("a", move.from), caughtUp = expanded))
-        assertEquals(MembersStep.Remove(move.from), step(expanded, answering = setOf("a", move.from, move.to)))
+        assertEquals(MembersStep.Remove(move.from), step(expanded, caughtUp = setOf("a", move.from, move.to)))
+    }
+
+    /** Without the source, the range would have a usable copy less than it needs. */
+    @Test
+    fun `the source stays while another voter does not answer`() {
+        assertIs<MembersStep.Wait>(step(expanded, answering = expanded - "b"))
+        assertEquals(MembersStep.Remove(move.from), step(expanded))
     }
 
     @Test

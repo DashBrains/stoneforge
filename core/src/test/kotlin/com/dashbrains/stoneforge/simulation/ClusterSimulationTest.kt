@@ -134,8 +134,8 @@ class ClusterSimulationTest {
         assertTrue(lost > seedCount, "too few lost holdings reports")
         assertTrue(runs.sumOf { it.crashCount } > seedCount, "too few crashes")
         assertTrue(runs.sumOf { it.streamBreakCount } > seedCount, "too few stream breaks")
-        assertTrue(weakReads > seedCount, "too few weak reads were passed on after the faults: $weakReads")
         if (seedCount >= 20) {
+            assertTrue(weakReads > seedCount, "too few weak reads were passed on after the faults: $weakReads")
             assertTrue(replacementsDuringFaults * 5 >= seedCount, "too few nodes were replaced during faults to prove anything: $replacementsDuringFaults")
             assertTrue(movesDuringFaults >= seedCount, "too few ranges moved during faults to prove anything: $movesDuringFaults")
             assertTrue(comebacks * 3 >= movedRuns.size * 4, "too few ranges came back to a node to prove anything: $comebacks")

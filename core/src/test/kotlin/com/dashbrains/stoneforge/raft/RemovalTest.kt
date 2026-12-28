@@ -32,6 +32,12 @@ class RemovalTest {
     }
 
     @Test
+    fun `a healthy voter stays while another one does not answer`() {
+        assertIs<MembersStep.Wait>(nextStep("n4", voters, answering = voters - "n3"))
+        assertEquals(MembersStep.Remove("n4"), nextStep("n4", voters, isLost = true, answering = voters - "n3"))
+    }
+
+    @Test
     fun `only a lost node leaves before it has applied every split`() {
         assertIs<MembersStep.Wait>(nextStep("n4", voters, splitsApplied = voters - "n4"))
         assertEquals(MembersStep.Remove("n4"), nextStep("n4", voters, isLost = true, splitsApplied = voters - "n4"))

@@ -3,6 +3,7 @@ package com.dashbrains.stoneforge.server
 import com.dashbrains.stoneforge.server.admin.proto.AdminGrpc
 import com.dashbrains.stoneforge.server.admin.proto.RemoveNodeRequest
 import io.grpc.Context
+import io.grpc.Status
 import io.grpc.StatusRuntimeException
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder
 import java.io.PrintStream
@@ -69,7 +70,9 @@ internal fun runRemoveNode(args: List<String>, stdout: PrintStream, stderr: Prin
             else -> failure.status.description ?: failure.status.code.name
         }
         val detail = (message ?: "could not confirm removal").lineSequence().joinToString(" ")
-        stderr.println("Removal failed: $detail")
+        val isRefused = (failure as? StatusRuntimeException)?.status?.code == Status.Code.INVALID_ARGUMENT
+        if (isRefused) stderr.println("Removal refused: $detail")
+        else stderr.println("Removal not confirmed: $detail. It goes on if the cluster has accepted it. Run the same command again to find out.")
         return 1
     }
 
