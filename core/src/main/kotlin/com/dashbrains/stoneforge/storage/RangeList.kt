@@ -14,7 +14,7 @@ private val PREFIX = "range/".encodeToByteArray()
 internal data class LocalRange(val range: KeyRange, val isHalfReplaced: Boolean)
 
 /**
- * The ranges of a node, one record for each. Together they hold every key. Every change is a single
+ * The ranges of a node, one record for each. There may be gaps between them. Every change is a single
  * batch, so each snapshot of the database shows a complete list.
  */
 internal object RangeList {
@@ -51,7 +51,7 @@ internal object RangeList {
             }
         }
 
-        return ranges.sortedBy { it.range.start }.also { requireComplete(it.map(LocalRange::range)) }
+        return ranges.sortedBy { it.range.start }.also { requireDisjoint(it.map(LocalRange::range)) }
     }
 
     private fun keyOf(id: Long): ByteArray = ByteBuffer.allocate(PREFIX.size + Long.SIZE_BYTES).put(PREFIX).putLong(id).array()
@@ -64,12 +64,11 @@ internal object RangeList {
         return LocalRange(KeyRange(id, Bytes.of(record.start.toByteArray()), end), record.halfReplaced)
     }
 
-    /** A gap would leave a key without a range, and two ranges with the same key would both change it. */
-    private fun requireComplete(ranges: List<KeyRange>) {
-        val followEachOther = ranges.zipWithNext().all { (range, next) -> range.end == next.start }
-
-        check(followEachOther && ranges.firstOrNull()?.start == Bytes.EMPTY && ranges.last().end == null) {
-            "the list of ranges is damaged: the ranges do not follow each other"
+    /** Two local ranges cannot apply changes to the same key. */
+    private fun requireDisjoint(ranges: List<KeyRange>) {
+        check(ranges.all { it.end == null || it.start < it.end } &&
+            ranges.zipWithNext().all { (range, next) -> range.end?.let { it <= next.start } == true }) {
+            "the list of ranges is damaged: the ranges overlap or have invalid bounds"
         }
     }
 }

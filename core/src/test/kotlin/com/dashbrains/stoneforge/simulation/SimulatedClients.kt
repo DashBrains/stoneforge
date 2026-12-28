@@ -161,6 +161,8 @@ internal class SimulatedClients(
 
     /** A read that accepts outdated data never waits for the cluster, and still shows data that some node held. */
     private fun attemptWeak(node: SimulatedCluster.Node, requests: List<Request>, consistency: Consistency) {
+        if (cluster.hasPartialPlacement) return attemptWeakAcrossNodes(node, requests, consistency)
+
         var answers: List<Any?>? = null
         val mustAnswer = cluster.hasData(node)
         node.execute(requests, consistency) { values, _ ->
@@ -184,6 +186,40 @@ internal class SimulatedClients(
         }
     }
 
+    /** During faults the requester can be cut off from every holder, even though it is alive. */
+    private fun attemptWeakAcrossNodes(node: SimulatedCluster.Node, requests: List<Request>, consistency: Consistency) {
+        var settled = false
+        node.execute(requests, consistency) { values, failure ->
+            if (settled) return@execute
+            settled = true
+            if (values == null) {
+                if (failure !is StoreException.Unavailable) fail("weak read failed unexpectedly", failure)
+            } else {
+                if (values.isEmpty() || values.size > requests.size) fail("weak read returned an invalid prefix")
+                // A read can complete inside the Raft task that made its answer visible.
+                // ReplicaAgreement records that task's state when the task returns.
+                loop.after(0) {
+                    for ((request, value) in requests.zip(values)) {
+                        if (!cluster.agreement.explains(request, value)) {
+                            fail("$consistency read on ${node.id} returned data no node held at ${loop.nowMillis}: $request -> $value")
+                        }
+                    }
+                }
+                weakReadCount++
+            }
+            issueNext()
+        }
+
+        val deadline = if (consistency == Consistency.BEST_EFFORT) 2_200 else CALL_TIMEOUT_MILLIS
+        loop.after(deadline) {
+            if (!settled) {
+                check(!node.isServing) { "${node.id} did not answer a $consistency read in time" }
+                settled = true
+                issueNext()
+            }
+        }
+    }
+
     private fun attemptStrong(node: SimulatedCluster.Node, requests: List<Request>, consistency: Consistency) {
         val calls = requests.map { Call(it, start = loop.historyStep()) }
         history += calls
@@ -201,7 +237,7 @@ internal class SimulatedClients(
                     call.end = loop.historyStep()
                 }
                 // The answer ends before the first range that has none. A single range answers these few keys together.
-                val isComplete = answers.size == calls.size || node.replicas.ranges.size > 1 && answers.isNotEmpty()
+                val isComplete = answers.size == calls.size || (cluster.hasPartialPlacement || node.replicas.ranges.size > 1) && answers.isNotEmpty()
                 if (isComplete) giveUp(calls.drop(answers.size)) else fail("got ${answers.size} answers to $requests")
             }
         }

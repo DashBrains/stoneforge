@@ -73,9 +73,14 @@ message PeerMessage {
     KeysMovedMessage keys_moved = 16;
     ReplacementRequestMessage replacement_request = 18;
     ReplacementAnswerMessage replacement_answer = 19;
+    RangeHoldingsMessage range_holdings = 21;
+    RangeReadRequestMessage range_read_request = 22;
+    RangeReadAnswerMessage range_read_answer = 23;
+    KeysMovedMessage range_read_moved = 24;
+    RangeHoldingsAckMessage range_holdings_ack = 25;
   }
   // The range whose replica gets the message. The ranges from the settings count from 1. The others
-  // have random IDs.
+  // have random IDs. Node-level messages do not set this.
   fixed64 range_id = 14;
 }
 
@@ -249,4 +254,78 @@ message ReplacementAnswerMessage {
 
 message VotersMessage {
   repeated string node_ids = 1;
+}
+
+// A report of the sender's holdings. This and its acknowledgment have no range_id.
+message RangeHoldingsMessage {
+  fixed64 incarnation = 1;
+  uint64 revision = 2;
+  uint32 part = 3;
+  uint32 parts = 4;
+  bool full = 5;
+  repeated RangeHoldingMessage reports = 6;
+  repeated fixed64 removed = 7;
+}
+
+message RangeHoldingMessage {
+  fixed64 id = 1;
+  bytes start = 2;
+  optional bytes end = 3;
+  uint64 applied_index = 4;
+  com.dashbrains.stoneforge.raft.MembersRecord members = 5;
+  uint64 members_index = 6;
+  optional string leader = 7;
+  uint32 term = 8;
+}
+
+message RangeHoldingsAckMessage {
+  fixed64 incarnation = 1;
+  uint64 revision = 2;
+}
+
+message RangeReadRequestMessage {
+  enum Consistency {
+    STRONG = 0;
+    BEST_EFFORT = 1;
+    EVENTUAL = 2;
+  }
+
+  fixed64 call_id = 1;
+  Consistency consistency = 2;
+  uint32 ticks_left = 3;
+  oneof read {
+    RangeReadKeys keys = 4;
+    RangeReadScan scan = 5;
+  }
+}
+
+message RangeReadKeys {
+  repeated bytes keys = 1;
+}
+
+message RangeReadScan {
+  bytes start = 1;
+  optional bytes end = 2;
+  uint32 limit = 3;
+}
+
+message RangeReadAnswerMessage {
+  fixed64 call_id = 1;
+  oneof result {
+    RangeReadValues values = 2;
+    RangeReadPage page = 3;
+  }
+}
+
+message RangeReadValues {
+  repeated RangeReadValue values = 1;
+}
+
+message RangeReadValue {
+  optional bytes value = 1;
+}
+
+message RangeReadPage {
+  repeated DataEntry entries = 1;
+  optional bytes next_key = 2;
 }

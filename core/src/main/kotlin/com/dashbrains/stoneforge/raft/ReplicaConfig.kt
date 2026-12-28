@@ -9,7 +9,7 @@ import java.util.Random
 
 internal data class ReplicaConfig(
     val nodeId: String,
-    /** The nodes that created the cluster. A node that joined later is not one of them. */
+    /** The founders assigned to this range. A split records its own first members. */
     val founders: Set<String>,
     /** The range as this node opens it. A split can move its end later. */
     val range: KeyRange,

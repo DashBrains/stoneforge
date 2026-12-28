@@ -32,7 +32,7 @@ internal class RocksRaftStore(
     private val database: NodeDatabase,
     private val range: KeyRange,
     private val nodeId: String,
-    /** The nodes that created the cluster. */
+    /** The founders assigned to this range. */
     private val founders: Set<String>,
 ) : RaftStore {
 

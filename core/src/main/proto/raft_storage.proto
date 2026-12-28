@@ -76,6 +76,7 @@ message NodeIdentityRecord {
   fixed64 instance_id = 5;
   repeated PeerAddressRecord contacts = 6;
   repeated PeerAddressRecord founder_addresses = 7;
+  optional uint32 copies = 8;
 }
 
 message PeerAddressRecord {
@@ -90,7 +91,7 @@ message KnownPeerRecord {
   fixed64 instance_id = 1;
 }
 
-// One range of this node. The key holds its ID. Together the ranges hold every key.
+// One range of this node. The key holds its ID. This node may hold only some ranges.
 message RangeRecord {
   bytes start = 1;
   // The first key after the range. Absent for the last range.

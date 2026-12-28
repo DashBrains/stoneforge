@@ -104,7 +104,11 @@ internal class DataReceiver(
     /** The files go into the store as they are, so a foreign key would replace data of another range. */
     private fun requireInside(current: Transfer, data: ReplicaMessage.Data) {
         val start = maxOf(data.start, current.range.start)
-        val end = data.part.nextKey ?: current.range.end
+        val next = data.part.nextKey
+        if (next != null && (next <= start || !KeyRange.isBefore(next, current.range.end))) {
+            throw IOException("the data ends outside the requested interval")
+        }
+        val end = next ?: current.range.end
         val isInside = data.part.entries.all { it.key >= start && KeyRange.isBefore(it.key, end) }
         val isOwnFirst = current.pieces.isNotEmpty() || data.part.rangeId == current.range.id
 

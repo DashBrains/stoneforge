@@ -244,7 +244,10 @@ internal class AppliedState(
     private fun shrinkTo(index: Long, added: Map<KeyRange, Long>, addRaftState: (WriteBatch, KeyRange) -> Unit) {
         val remaining = if (added.isEmpty()) range else range.copy(end = added.keys.first().start)
 
-        advanceTo(index) { batch ->
+        advanceTo(index, afterWrite = {
+            if (added.isNotEmpty()) onRangesAdded(added.keys.toList())
+            range = remaining
+        }) { batch ->
             RangeList.put(batch, database, remaining)
 
             for ((range, appliedIndex) in added) {
@@ -254,12 +257,9 @@ internal class AppliedState(
                 addRaftState(batch, range)
             }
         }
-
-        if (added.isNotEmpty()) onRangesAdded(added.keys.toList())
-        range = remaining
     }
 
-    private fun advanceTo(index: Long, addChanges: (WriteBatch) -> Unit) {
+    private fun advanceTo(index: Long, afterWrite: () -> Unit = {}, addChanges: (WriteBatch) -> Unit) {
         check(index > appliedIndex) { "entry $index is already applied, the last applied entry is $appliedIndex" }
 
         WriteBatch().use { batch ->
@@ -268,6 +268,7 @@ internal class AppliedState(
             database.write(batch)
         }
 
+        afterWrite()
         appliedIndex = index
     }
 

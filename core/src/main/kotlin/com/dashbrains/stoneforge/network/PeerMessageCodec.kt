@@ -9,6 +9,7 @@ import com.dashbrains.stoneforge.network.proto.DataMessage
 import com.dashbrains.stoneforge.network.proto.DataRequestMessage
 import com.dashbrains.stoneforge.network.proto.KeysMovedMessage
 import com.dashbrains.stoneforge.network.proto.PeerMessage
+import com.dashbrains.stoneforge.network.proto.RangeHoldingsAckMessage
 import com.dashbrains.stoneforge.network.proto.ReadIndexMessage
 import com.dashbrains.stoneforge.network.proto.ReadIndexRequestMessage
 import com.dashbrains.stoneforge.network.proto.SplitRequestMessage
@@ -30,6 +31,13 @@ internal object PeerMessageCodec {
         val encoded = PeerMessage.newBuilder().setRangeId(rangeId)
 
         when (message) {
+            is ReplicaMessage.Holdings -> encoded.clearRangeId().setRangeHoldings(RangeMessageCodec.encode(message))
+            is ReplicaMessage.HoldingsAck -> encoded.clearRangeId().setRangeHoldingsAck(
+                RangeHoldingsAckMessage.newBuilder().setIncarnation(message.incarnation).setRevision(message.revision),
+            )
+            is ReplicaMessage.ReadRequest -> encoded.setRangeReadRequest(RangeMessageCodec.encode(message))
+            is ReplicaMessage.ReadAnswer -> encoded.setRangeReadAnswer(RangeMessageCodec.encode(message))
+            is ReplicaMessage.ReadMoved -> encoded.setRangeReadMoved(KeysMovedMessage.newBuilder().setCallId(message.callId))
             is ReplicaMessage.Raft -> encoded.setRaft(RaftMessageCodec.encode(message.message))
             is ReplicaMessage.DataRequest -> encoded.setDataRequest(encode(message))
             is ReplicaMessage.Data -> encoded.setData(encode(message))
@@ -52,6 +60,11 @@ internal object PeerMessageCodec {
 
     /** Throws an [IllegalArgumentException] for a message this version does not know. */
     fun decode(from: String, message: PeerMessage): ReplicaMessage = when (message.contentCase) {
+        PeerMessage.ContentCase.RANGE_HOLDINGS -> RangeMessageCodec.decode(message.rangeHoldings)
+        PeerMessage.ContentCase.RANGE_HOLDINGS_ACK -> message.rangeHoldingsAck.run { ReplicaMessage.HoldingsAck(incarnation, revision) }
+        PeerMessage.ContentCase.RANGE_READ_REQUEST -> RangeMessageCodec.decode(message.rangeReadRequest)
+        PeerMessage.ContentCase.RANGE_READ_ANSWER -> RangeMessageCodec.decode(message.rangeReadAnswer)
+        PeerMessage.ContentCase.RANGE_READ_MOVED -> ReplicaMessage.ReadMoved(message.rangeReadMoved.callId)
         PeerMessage.ContentCase.RAFT -> ReplicaMessage.Raft(RaftMessageCodec.decode(from, message.rangeId, message.raft))
         PeerMessage.ContentCase.DATA_REQUEST -> message.dataRequest.run {
             ReplicaMessage.DataRequest(transferId, start.toBytes(), if (hasEnd()) end.toBytes() else null, onlyFirstRange)

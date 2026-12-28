@@ -7,6 +7,7 @@ import com.dashbrains.stoneforge.ScanPage
 import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
+import com.dashbrains.stoneforge.range.RangeHolding
 import com.dashbrains.stoneforge.storage.AppliedState
 import com.dashbrains.stoneforge.storage.GroupMembers
 import com.dashbrains.stoneforge.storage.KeyRange
@@ -112,6 +113,17 @@ internal class Replica private constructor(
 
     val appliedIndex: Long get() = state.appliedIndex
 
+    fun holding(): RangeHolding? {
+        if (!hasStarted || !isServing || isNew) return null
+
+        val term = node.term
+        val members = node.committedMembers
+        // Read the applied index first. The end of the range can move before its index becomes visible.
+        val index = state.appliedIndex
+
+        return RangeHolding(range, index, members.toGroupMembers(), members.logIndex, term.leaderEndpoint?.nodeId, term.term)
+    }
+
     /** The members as of the last entry that this node has applied. */
     val committedMembers: GroupMembers get() = node.committedMembers.toGroupMembers()
 
@@ -171,7 +183,16 @@ internal class Replica private constructor(
         is ReplicaMessage.DataRequest -> runWhileActive { dataSender.onRequest(sender, message) }
         is ReplicaMessage.Data -> runWhileActive { dataReceiver.onData(sender, message) }
         is ReplicaMessage.DataExpired -> runWhileActive { dataReceiver.onExpired(sender, message) }
-        is ReplicaMessage.Call -> runWhileActive { router.receive(sender, message) }
+        is ReplicaMessage.Call -> runtime.executor.execute {
+            if (!hasStarted || !isServing) {
+                message.refusal()?.let { send(sender, it) }
+            } else if (message is ReplicaMessage.ReadRequest) {
+                serveRead(this, message) { send(sender, it) }
+            } else {
+                ifActive { router.receive(sender, message) }
+            }
+        }
+        is ReplicaMessage.Holdings, is ReplicaMessage.HoldingsAck -> Unit
     }
 
     fun connectionLost(stream: PeerStream) {

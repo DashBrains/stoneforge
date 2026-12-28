@@ -13,6 +13,8 @@ import com.dashbrains.stoneforge.history.Request
 import com.dashbrains.stoneforge.raft.delete
 import com.dashbrains.stoneforge.raft.put
 import com.dashbrains.stoneforge.storage.GroupMembers
+import com.dashbrains.stoneforge.storage.KeyRange
+import com.dashbrains.stoneforge.storage.firstRangeMembers
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Files
 import java.nio.file.Path
@@ -81,6 +83,62 @@ class ClusterSimulationTest {
             assertTrue(missedSplits * 5 >= seedCount, "too few nodes fetched the data of a range that was split meanwhile: $missedSplits")
             assertTrue(replacementsDuringFaults * 5 >= seedCount, "too few nodes were replaced during faults to prove anything: $replacementsDuringFaults")
             assertTrue(rangesLedByNewNodes * 5 >= seedCount, "too few ranges have a new node as their leader: $rangesLedByNewNodes")
+        }
+    }
+
+    @Test
+    fun `stays linearizable with three copies spread over five nodes`() {
+        val firstSeed = System.getProperty("stoneforge.simulation.firstSeed")?.toLong() ?: 1
+        val seedCount = System.getProperty("stoneforge.simulation.seeds")?.toLong() ?: 20
+        val results = (firstSeed until firstSeed + seedCount).toList().parallelStream().map { seed ->
+            runCatching {
+                val run = RandomRun.of(seed, Files.createTempDirectory(directory, "partial$seed-"), partialPlacement = true)
+                val checker = LinearizabilityChecker(run.splitKeys)
+                assertTrue(checker.isLinearizable(run.history), "seed $seed is not linearizable:\n${run.history.joinToString("\n")}")
+                assertPartialPlacement(run)
+                run
+            }.recoverCatching { failure ->
+                throw AssertionError("partial placement seed $seed failed: ${failure.message}", failure)
+            }
+        }.toList()
+        val runs = results.map { it.getOrThrow() }
+
+        val reads = runs.sumOf { it.traffic.remoteReads }
+        val writes = runs.sumOf { it.traffic.remoteWrites }
+        val moved = runs.sumOf { it.traffic.remoteMoved }
+        val lost = runs.sumOf { it.traffic.lostReports }
+        val refused = runs.sumOf { it.traffic.holderRefusals }
+        val transfers = runs.sumOf { it.leadershipTransferCount }
+        val splits = runs.sumOf { it.automaticSplits.count { split -> split.end != null } }
+        println("partial placement: $reads remote read answers, $writes remote write answers, $moved moved answers, $refused missing holders, $lost lost reports, $transfers leadership transfers, $splits automatic splits")
+        assertTrue(reads > seedCount, "too few remote reads")
+        assertTrue(writes > seedCount, "too few remote writes")
+        assertTrue(lost > seedCount, "too few lost holdings reports")
+        assertTrue(runs.sumOf { it.crashCount } > seedCount, "too few crashes")
+        assertTrue(runs.sumOf { it.streamBreakCount } > seedCount, "too few stream breaks")
+        if (seedCount >= 20) {
+            assertTrue(moved > 0, "no remote call learned its key moved")
+            assertTrue(refused > 0, "no remote call reached a node missing the range")
+            assertTrue(transfers > 0, "no leadership transferred during faults")
+            assertTrue(splits > 0, "no range split by size")
+        }
+    }
+
+    private fun assertPartialPlacement(run: RandomRun) {
+        assertEquals(run.nodeIds.size, run.finalIndexes.size, "seed ${run.seed}: a node stopped by itself")
+        val first = KeyRange.cutAt(run.splitKeys)
+        val ranges = run.finalReplicas.keys.sortedBy { it.start }
+        assertEquals(Bytes.EMPTY, ranges.first().start)
+        assertEquals(null, ranges.last().end)
+        assertTrue(ranges.zipWithNext().all { (range, next) -> range.end == next.start }, "final ranges have a gap or overlap")
+
+        for ((range, replicas) in run.finalReplicas) {
+            val start = first.indexOfFirst { range.start in it }
+            val expected = firstRangeMembers(run.nodeIds, 3, start)
+            assertEquals(expected, replicas.map { it.nodeId }.toSet(), "holders of ${range.label}")
+            assertEquals(setOf(GroupMembers(expected, voting = expected)), replicas.map { it.members }.toSet())
+            assertEquals(1, replicas.map { it.index }.toSet().size, "replicas of ${range.label} did not catch up")
+            assertEquals(1, replicas.map { it.entries }.toSet().size, "replicas of ${range.label} hold different data")
         }
     }
 

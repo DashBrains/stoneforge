@@ -10,6 +10,7 @@ import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
 
 class NodeIdentityTest {
 
@@ -75,7 +76,46 @@ class NodeIdentityTest {
             database.write(batch)
         }
 
-        assertRefused(database, identity, "this data has format 3, but this version reads only format 4")
+        assertRefused(database, identity, "this data has format 3, but this version reads formats 4 and 5")
+    }
+
+    @Test
+    fun `reopens its assigned ranges after power loss and refuses a different copy count`() {
+        val founders = setOf("n5", "n3", "n1", "n2", "n4")
+        val keys = listOf("c", "f", "m", "t").map(Bytes::ofUtf8)
+        val partial = NodeIdentity("n1", founders, keys, copies = 3)
+        val original = directory.resolve("original")
+        val recovered = directory.resolve("recovered")
+        val allRanges = KeyRange.cutAt(keys)
+
+        assertEquals(setOf("n4", "n5", "n1"), firstRangeMembers(founders, 3, rangeIndex = 3))
+        assertEquals(founders, firstRangeMembers(founders, 7, rangeIndex = 3))
+        NodeDatabase.open(original).use { database ->
+            partial.claim(database)
+            database.copyAfterPowerLoss(original, recovered)
+        }
+
+        NodeDatabase.open(recovered).use { database ->
+            assertEquals(3, partial.claim(database).copies)
+            assertEquals(listOf(allRanges[0], allRanges[3], allRanges[4]), RangeList.read(database).map { it.range })
+            assertRefused(database, partial.copy(copies = 5), "created with 3 copies")
+            assertNull(StateView.open(database, allRanges.first(), end = null))
+            checkNotNull(StateView.open(database, allRanges.first(), end = keys.first())).use { view ->
+                assertEquals(allRanges.first().id, view.read(Bytes.EMPTY, 1_000).rangeId)
+            }
+        }
+    }
+
+    @Test
+    fun `refuses overlapping local ranges`() = NodeDatabase.open(directory).use { database ->
+        identity.claim(database)
+        WriteBatch().use { batch ->
+            RangeList.put(batch, database, KeyRange(99, Bytes.ofUtf8("a"), Bytes.ofUtf8("z")))
+            database.write(batch)
+        }
+
+        assertFailsWith<IllegalStateException> { RangeList.read(database) }
+        Unit
     }
 
     @Test

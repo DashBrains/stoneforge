@@ -16,6 +16,7 @@ import com.dashbrains.stoneforge.range.LeaderBalancer
 import com.dashbrains.stoneforge.range.NodeReplacement
 import com.dashbrains.stoneforge.range.NodeReplicas
 import com.dashbrains.stoneforge.range.RangeExecutors
+import com.dashbrains.stoneforge.range.RangeRuntime
 import com.dashbrains.stoneforge.range.RangeSplitter
 import com.dashbrains.stoneforge.range.SplitData
 import com.dashbrains.stoneforge.storage.KeyRange
@@ -147,11 +148,13 @@ class StoneforgeNode private constructor(
                 val raft = raftConfig(options)
                 val random = SecureRandom()
                 val clock = Clock.systemUTC()
-                val running = NodeReplicas.open(identity, database) { range, onRangesAdded ->
+                val upkeep = executors.forUpkeep()
+                val routing = RangeRuntime(upkeep, clock, random, send = transportConnections::send)
+                val running = NodeReplicas.open(identity, database, routing) { range, onRangesAdded ->
                     val transport = ReplicaTransport { target, message -> transportConnections.send(target, range.id, message) }
 
                     Replica.open(
-                        ReplicaConfig(options.nodeId, identity.members, range, raft),
+                        ReplicaConfig(options.nodeId, identity.firstMembersOf(range), range, raft),
                         database,
                         ReplicaRuntime(executors.forRange(range), transport, clock, random, options.openTelemetry),
                         onRangesAdded,
@@ -189,7 +192,6 @@ class StoneforgeNode private constructor(
                 peerServer.start()
                 logger.info("node {} listens for other nodes on {}", options.nodeId, address)
 
-                val upkeep = executors.forUpkeep()
                 val replacement = NodeReplacement(
                     nodeId = identity.nodeId,
                     founders = identity.members,
@@ -204,6 +206,7 @@ class StoneforgeNode private constructor(
                 val balancer = LeaderBalancer(
                     nodeId = identity.nodeId,
                     replicas = running::activeReplicas,
+                    locations = running.locations,
                     executor = upkeep,
                     clock = clock,
                     random = random,

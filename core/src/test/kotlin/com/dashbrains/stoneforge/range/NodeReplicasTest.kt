@@ -97,7 +97,7 @@ class NodeReplicasTest {
 
         NodeDatabase.open(directory.resolve("data")).use { database ->
             val other = identity.copy(splitKeys = identity.splitKeys.drop(1))
-            assertFailsWith<IllegalStateException> { NodeReplicas.open(other, database) { range, _ -> error("it opened range ${range.id}") } }
+            assertFailsWith<IllegalStateException> { NodeReplicas.open(other, database, RangeRuntime(RangeExecutors("test").forUpkeep(), java.time.Clock.systemUTC(), java.util.Random())) { range, _ -> error("it opened range ${range.id}") } }
         }
     }
 

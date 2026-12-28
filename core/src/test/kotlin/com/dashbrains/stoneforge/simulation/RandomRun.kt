@@ -34,10 +34,14 @@ internal class RandomRun(
     val missedSplitTransferCount: Int,
     val leadershipTransferCount: Int,
     val replacement: ReplacedNode?,
+    val finalReplicas: Map<KeyRange, List<FinalReplica>>,
+    val traffic: RangeTraffic,
 ) {
     val manualSplits = clientHistory.filter { it.request is Request.Split }
     val history = (clientHistory + automaticSplits).sortedBy(Call::start)
     var isLinearizable = false
+
+    class FinalReplica(val nodeId: String, val index: Long, val members: GroupMembers, val entries: List<Entry>)
 
     /** How the new node took over. [ledRanges] counts the ranges whose last leader it was. */
     class ReplacedNode(val steps: List<Pair<Long, ReplacementStep>>, val wasDoneDuringFaults: Boolean, val ledRanges: Int)
@@ -50,16 +54,19 @@ internal class RandomRun(
          * In every fifth seed, the clients split no ranges. In every seventh, the ranges split by themselves.
          * In the odd seeds and in every eighth, one node is lost for good and a new one replaces it.
          */
-        fun of(seed: Long, directory: Path): RandomRun {
-            val splitKeys = when (seed % 3) {
+        fun of(seed: Long, directory: Path, partialPlacement: Boolean = false): RandomRun {
+            val splitKeys = when (if (partialPlacement) 2L else seed % 3) {
                 0L -> emptyList()
                 1L -> listOf("b")
                 else -> listOf("110", "b", "bb", "c")
             }.map(Bytes::ofUtf8)
             val autoSplit = if (seed % 7 == 2L) AutoSplit(7, KeyGrouping.FixedPrefix(2)) else null
-            val nodeCount = if (seed % 4 == 0L) 5 else 3
+            val nodeCount = if (partialPlacement || seed % 4 == 0L) 5 else 3
 
-            return SimulatedCluster(seed, directory, nodeCount, splitKeys, balanceLeaders = true, autoSplit = autoSplit)
+            return SimulatedCluster(
+                seed, directory, nodeCount, splitKeys,
+                balanceLeaders = true, autoSplit = autoSplit, copies = if (partialPlacement) 3 else nodeCount,
+            )
                 .use { run(seed, splitKeys, it) }
         }
 
@@ -70,7 +77,7 @@ internal class RandomRun(
             cluster.messageFaultRate = 0.02
             cluster.streamFaultRate = 0.01
             val end = cluster.loop.nowMillis + FAULT_PHASE_MILLIS
-            val replacement = if (seed % 2 == 1L || seed % 8 == 0L) replaceRandomNode(cluster) else null
+            val replacement = if (!cluster.hasPartialPlacement && (seed % 2 == 1L || seed % 8 == 0L)) replaceRandomNode(cluster) else null
             cluster.loop.runFor(end - cluster.loop.nowMillis)
             val leadershipTransfersDuringFaults = cluster.leadershipTransferCount
             val wasReplacedDuringFaults = replacement?.isDone == true
@@ -103,11 +110,26 @@ internal class RandomRun(
                 weakReadCount = clients.weakReadCount,
                 missedSplitTransferCount = cluster.missedSplitTransferCount,
                 leadershipTransferCount = leadershipTransfersDuringFaults,
+                finalReplicas = if (cluster.hasPartialPlacement) replicasOf(nodes) else emptyMap(),
+                traffic = cluster.traffic,
                 replacement = replacement?.let { done ->
                     val ledRanges = nodes.first().replicas.ranges.count { cluster.lastLeadOf(it.id)?.first == NEW_NODE }
                     ReplacedNode(done.steps.toList(), wasReplacedDuringFaults, ledRanges)
                 },
             )
+        }
+
+        private fun replicasOf(nodes: List<SimulatedCluster.Node>): Map<KeyRange, List<FinalReplica>> {
+            val replicas = mutableMapOf<KeyRange, MutableList<FinalReplica>>()
+            for (node in nodes.filter { it.isRunning }) {
+                for (replica in node.replicas.all) {
+                    val range = replica.range
+                    val page = AppliedState(node.database, range).scan(Scan(range.start, range.end, limit = 1_000))
+                    replicas.getOrPut(range, ::mutableListOf) += FinalReplica(node.id, replica.appliedIndex, replica.committedMembers, page.entries)
+                }
+            }
+
+            return replicas
         }
 
         /** The faults go on. They can hit the other nodes and the new one at any step. */

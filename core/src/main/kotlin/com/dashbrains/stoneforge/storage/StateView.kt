@@ -68,12 +68,15 @@ internal class StateView private constructor(
             val ranges = mutableListOf<KeyRange>()
 
             try {
+                var expectedStart = range.start
                 for ((next, isHalfReplaced) in RangeList.read(database, snapshot)) {
                     if (next.start < range.start) continue
-                    if (isHalfReplaced) break
+                    if (isHalfReplaced || next.start != expectedStart || ranges.isEmpty() && next.id != range.id) break
+                    if (end != null && (next.end == null || next.end > end)) break
 
                     ranges += next
                     if (next.end == end) return StateView(database, snapshot, ranges, onlyFirstRange)
+                    expectedStart = next.end ?: break
                 }
             } catch (failure: Throwable) {
                 database.releaseSnapshot(snapshot)

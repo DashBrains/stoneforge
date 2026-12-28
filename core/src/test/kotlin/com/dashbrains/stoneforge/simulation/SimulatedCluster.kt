@@ -18,6 +18,7 @@ import com.dashbrains.stoneforge.raft.ReplicaRuntime
 import com.dashbrains.stoneforge.raft.ReplicaTransport
 import com.dashbrains.stoneforge.range.LeaderBalancer
 import com.dashbrains.stoneforge.range.NodeReplicas
+import com.dashbrains.stoneforge.range.RangeRuntime
 import com.dashbrains.stoneforge.range.RangeSplitter
 import com.dashbrains.stoneforge.range.SplitData
 import com.dashbrains.stoneforge.storage.AppliedState
@@ -46,7 +47,7 @@ import kotlin.test.assertEquals
  * those syncs leaves a state on disk that this simulation never creates.
  */
 internal class SimulatedCluster(
-    seed: Long,
+    private val seed: Long,
     private val directory: Path,
     nodeCount: Int = 3,
     private val splitKeys: List<Bytes> = emptyList(),
@@ -54,10 +55,15 @@ internal class SimulatedCluster(
     private val maxLogBatchBytes: Int = 100,
     private val balanceLeaders: Boolean = false,
     private val autoSplit: AutoSplit? = null,
+    val copies: Int = nodeCount or 1,
 ) : AutoCloseable {
 
     val loop = EventLoop()
     val random = Random(seed)
+    val hasPartialPlacement = copies < nodeCount
+    val traffic = RangeTraffic()
+
+    var dropMessage: (String, String, Long, ReplicaMessage) -> Boolean = { _, _, _, _ -> false }
 
     /** The nodes that created the cluster. */
     val founders = (1..nodeCount).map { "n$it" }
@@ -171,11 +177,20 @@ internal class SimulatedCluster(
 
         val databaseDirectory = directory.resolve("$id-${restarts[id] ?: 0}")
         val node = Node(id, NodeDatabase.open(databaseDirectory), databaseDirectory)
-        node.replicas = NodeReplicas.open(NodeIdentity(id, founders.toSet(), splitKeys), node.database) { range, onRangesAdded ->
+        val identity = NodeIdentity(id, founders.toSet(), splitKeys, copies = copies, instanceId = 1)
+        val routing = RangeRuntime(
+            node.executor, loop.clock, Random(seed xor id.hashCode().toLong() xor (restarts[id] ?: 0).toLong()),
+            streams = {
+                if (hasPartialPlacement) running.keys.filter { it != id }.associateWith { node.outgoing.getOrPut(it, ::PeerStream) }
+                else emptyMap()
+            },
+            send = { target, rangeId, message -> deliver(id, target, rangeId, message) },
+        )
+        node.replicas = NodeReplicas.open(identity, node.database, routing) { range, onRangesAdded ->
             val transport = ReplicaTransport { target, message -> deliver(id, target, range.id, message) }
 
             Replica.open(
-                ReplicaConfig(id, founders.toSet(), range, raftConfig, maxDataPartBytes = 1, maxLogBatchBytes),
+                ReplicaConfig(id, identity.firstMembersOf(range), range, raftConfig, maxDataPartBytes = 1, maxLogBatchBytes),
                 node.database,
                 ReplicaRuntime(node.executor, transport, loop.clock, Random(random.nextLong())),
                 onRangesAdded,
@@ -187,6 +202,7 @@ internal class SimulatedCluster(
             val balancer = LeaderBalancer(
                 nodeId = id,
                 replicas = node.replicas::activeReplicas,
+                locations = node.replicas.locations,
                 executor = node.executor,
                 clock = loop.clock,
                 random = Random(random.nextLong()),
@@ -314,7 +330,11 @@ internal class SimulatedCluster(
         val stream = sender.outgoing.getOrPut(to, ::PeerStream)
         if (random.nextDouble() < streamFaultRate) loop.after(random.nextLong(30)) { breakStream(sender, to, stream) }
         val extraDelay = extraDelayMillis(from, to)
-        if (extraDelay == null || isUnlucky()) return stream
+        traffic.sent(sender, to, rangeId, message)
+        if (extraDelay == null || isUnlucky() || dropMessage(from, to, rangeId, message)) {
+            traffic.lost(message)
+            return stream
+        }
 
         val encoded = PeerMessageCodec.encode(rangeId, message)
         val isRepeated = message !is ReplicaMessage.ChangeRequest && isUnlucky()
@@ -322,11 +342,14 @@ internal class SimulatedCluster(
             loop.after(extraDelay + messageDelayMillis()) {
                 val connected = (from in isolated) == (to in isolated)
                 if (connected && receiver.alive) {
+                    traffic.delivered(receiver, rangeId, message)
                     receiver.replicas.receive(from, rangeId, PeerMessageCodec.decode(from, encoded), onHandled = {})
                     if (message is ReplicaMessage.Data && message.part.nextKey == null) {
                         dataTransfers.merge(rangeId, 1, Int::plus)
                         if (message.part.rangeId != rangeId) missedSplitTransferCount++
                     }
+                } else {
+                    traffic.lost(message)
                 }
             }
         }

@@ -5,6 +5,9 @@ import com.dashbrains.stoneforge.Condition
 import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
+import com.dashbrains.stoneforge.raft.ReplicaMessage
+import io.microraft.model.message.PreVoteRequest
+import io.microraft.model.message.VoteRequest
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
@@ -60,12 +63,19 @@ class LeadershipSimulationTest {
     fun `a node cut off before the elections is skipped while the other nodes balance`() = cluster().use { cluster ->
         val isolated = cluster.nodeIds.last()
         cluster.isolate(setOf(isolated))
+        val initialFollower = cluster.nodeIds[1]
+        // Give one reachable node the first elections. The other can still take over in a transfer.
+        cluster.dropMessage = { from, _, _, message ->
+            val raft = (message as? ReplicaMessage.Raft)?.message
+            from == initialFollower && (raft is PreVoteRequest || raft is VoteRequest && raft.isSticky)
+        }
 
         cluster.awaitBalance(cluster.nodeIds - isolated)
         cluster.loop.runFor(10_000)
 
         assertTrue(cluster.leadershipRequests.isNotEmpty(), "the two reachable nodes never transferred leadership")
         assertEquals(0, cluster.requestsTo(isolated))
+        cluster.dropMessage = { _, _, _, _ -> false }
         cluster.heal()
         cluster.awaitBalance(cluster.nodeIds)
     }
