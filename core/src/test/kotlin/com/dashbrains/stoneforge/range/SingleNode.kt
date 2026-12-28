@@ -19,7 +19,7 @@ internal fun runSingleNode(
     use: (NodeDatabase, NodeReplicas) -> Unit,
 ) = NodeDatabase.open(data).use { database ->
     val replicas = NodeReplicas.open(identity, database) { range, onRangesAdded ->
-        val runtime = ReplicaRuntime(executors.forRange(range), ReplicaTransport { _, _ -> false }, Clock.systemUTC(), Random())
+        val runtime = ReplicaRuntime(executors.forRange(range), ReplicaTransport { _, _ -> null }, Clock.systemUTC(), Random())
         Replica.open(ReplicaConfig("n1", setOf("n1"), range), database, runtime, onRangesAdded)
     }
     replicas.start().get(10, TimeUnit.SECONDS)

@@ -4,6 +4,7 @@ import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Entry
 import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Scan
+import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.history.Call
@@ -18,6 +19,7 @@ import java.nio.file.Path
 import kotlin.io.path.listDirectoryEntries
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class ClusterSimulationTest {
@@ -50,6 +52,7 @@ class ClusterSimulationTest {
         val acknowledged = runs.sumOf { run -> run.history.count { it.end != null } }
         val unknown = runs.sumOf { run -> run.history.count { it.end == null } }
         val crashes = runs.sumOf { it.crashCount }
+        val streamBreaks = runs.sumOf { it.streamBreakCount }
         val transfers = runs.sumOf { it.dataTransferCount }
         val leadershipTransfers = runs.sumOf { it.leadershipTransferCount }
         val weakReads = runs.sumOf { it.weakReadCount }
@@ -63,10 +66,11 @@ class ClusterSimulationTest {
         val replacements = runs.mapNotNull { it.replacement }
         val replacementsDuringFaults = replacements.count { it.wasDoneDuringFaults }
         val rangesLedByNewNodes = replacements.sumOf { it.ledRanges }
-        println("simulated $seedCount seeds: $acknowledged acknowledged calls, $unknown unknown outcomes, $weakReads weak reads, $crashes crashes, $transfers data transfers, $splits splits ($automaticSplits acknowledged automatic proposals), $repeatedSplits repeated splits, $missedSplits transfers after a missed split, $leadershipTransfers leadership transfers during faults, ${replacements.size} replaced nodes ($replacementsDuringFaults of them during faults), $rangesLedByNewNodes ranges led by a new node at the end")
+        println("simulated $seedCount seeds: $acknowledged acknowledged calls, $unknown unknown outcomes, $weakReads weak reads, $crashes crashes, $streamBreaks broken streams, $transfers data transfers, $splits splits ($automaticSplits acknowledged automatic proposals), $repeatedSplits repeated splits, $missedSplits transfers after a missed split, $leadershipTransfers leadership transfers during faults, ${replacements.size} replaced nodes ($replacementsDuringFaults of them during faults), $rangesLedByNewNodes ranges led by a new node at the end")
         assertTrue(acknowledged > seedCount * 50, "too few calls succeeded to prove anything: $acknowledged")
         assertTrue(weakReads > seedCount * 10, "too few weak reads succeeded to prove anything: $weakReads")
         assertTrue(crashes > seedCount, "too few crashes to prove anything: $crashes")
+        assertTrue(streamBreaks > seedCount, "too few broken streams to prove anything: $streamBreaks")
         assertTrue(transfers >= seedCount, "too few data transfers to prove anything: $transfers")
         // A few seeds can lack these. One in five has no manual splits.
         if (seedCount >= 20) {
@@ -107,6 +111,24 @@ class ClusterSimulationTest {
             val leader = cluster.awaitLeader()
             val page = cluster.await(leader.replica.scan(Scan(Bytes.EMPTY, end = null, limit = 100)))
             assertEquals(expected, page.entries)
+        }
+    }
+
+    @Test
+    fun `packet loss leaves a sent write pending until the leader loses power`() {
+        newCluster(seed = 1).use { cluster ->
+            val leader = cluster.awaitLeader()
+            val follower = cluster.runningNodes.first { it != leader }
+            assertTrue(cluster.loop.runUntil(1_000) { follower.replica.leaderId == leader.id })
+
+            cluster.extraDelayMillis = { from, to -> if (from == follower.id && to == leader.id) null else 0 }
+            val write = follower.replica.put(Bytes.ofUtf8("key"), Bytes.ofUtf8("value"))
+            cluster.loop.runFor(1_000)
+            assertEquals(false, write.isDone)
+
+            cluster.crash(leader.id)
+            assertTrue(cluster.loop.runUntil(1_000, write::isDone), "the write kept waiting after the crash")
+            assertIs<StoreException.OutcomeUnknown>(write.handle { _, failure -> failure }.join())
         }
     }
 

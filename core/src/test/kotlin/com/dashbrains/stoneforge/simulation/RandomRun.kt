@@ -28,6 +28,7 @@ internal class RandomRun(
     /** The committed members of every range on every node. */
     val finalMembers: Set<GroupMembers>,
     val crashCount: Int,
+    val streamBreakCount: Int,
     val dataTransferCount: Int,
     val weakReadCount: Int,
     val missedSplitTransferCount: Int,
@@ -67,6 +68,7 @@ internal class RandomRun(
             val clients = SimulatedClients(cluster, clientCount = 4, laterSplitKeys.map(Bytes::ofUtf8))
             val faults = SimulatedFaults(cluster)
             cluster.messageFaultRate = 0.02
+            cluster.streamFaultRate = 0.01
             val end = cluster.loop.nowMillis + FAULT_PHASE_MILLIS
             val replacement = if (seed % 2 == 1L || seed % 8 == 0L) replaceRandomNode(cluster) else null
             cluster.loop.runFor(end - cluster.loop.nowMillis)
@@ -75,6 +77,7 @@ internal class RandomRun(
 
             faults.stopAndRepair()
             cluster.messageFaultRate = 0.0
+            cluster.streamFaultRate = 0.0
             replacement?.let(cluster::finish)
             cluster.loop.runFor(15_000)
             clients.isBestEffortStrong = true
@@ -95,6 +98,7 @@ internal class RandomRun(
                 finalStates = nodes.map(::contentsOf),
                 finalMembers = nodes.flatMap { node -> node.replicas.all.map { it.committedMembers } }.toSet(),
                 crashCount = faults.crashCount,
+                streamBreakCount = cluster.streamBreakCount,
                 dataTransferCount = cluster.dataTransferCount,
                 weakReadCount = clients.weakReadCount,
                 missedSplitTransferCount = cluster.missedSplitTransferCount,

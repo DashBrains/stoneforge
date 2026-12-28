@@ -49,6 +49,9 @@ internal sealed interface ReplicaMessage {
 }
 
 internal fun interface ReplicaTransport {
-    /** Returns false if the message will certainly not arrive. It must never deliver a [ReplicaMessage.ChangeRequest] twice. */
-    fun send(target: String, message: ReplicaMessage): Boolean
+    /** Returns the stream that accepted the message, or null if it cannot arrive. Never repeats a [ReplicaMessage.ChangeRequest]. */
+    fun send(target: String, message: ReplicaMessage): PeerStream?
 }
+
+/** The identity of one outgoing stream. A reconnect always uses a new identity. */
+internal class PeerStream
