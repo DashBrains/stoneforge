@@ -184,7 +184,7 @@ It has these costs.
 
 A cluster can have more nodes than each range has copies. A node therefore has to find out who holds a key that it lacks. Each node reports its own ranges to all others, and every node keeps the reports in memory. A lookup needs no message.
 
-What a node has heard can be out of date. That is safe, because the holder of a range checks the keys of each call itself and refuses a call for a range that it does not have. The reports also carry the log index of the last change, so an old one never replaces a new one.
+What a node has heard can be out of date. That is safe, because the holder of a range checks the keys of each call itself and refuses a call for a range that it does not have. An old report never replaces a new one. The end of the range, the log index of the last change of its members and the term of its leader show which one is newer.
 
 CockroachDB stores the places in [meta ranges](https://docs.cockroachlabs.com/docs/stable/architecture/distribution-layer#meta-ranges), a two-level index in the cluster itself. Its nodes look a range up there and remember the answer. This suits clusters with so many ranges that no node wants to know all of them. It also means that every split and every change of members is a write to a second range, and that calls to a new place wait for the meta ranges if these have no leader.
 

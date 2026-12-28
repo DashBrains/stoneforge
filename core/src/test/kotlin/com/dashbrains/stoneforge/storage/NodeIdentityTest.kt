@@ -90,17 +90,17 @@ class NodeIdentityTest {
     }
 
     @Test
-    fun `refuses the earlier format without a list of nodes`() = NodeDatabase.open(directory).use { database ->
+    fun `refuses the earlier format without a number of copies`() = NodeDatabase.open(directory).use { database ->
         identity.claim(database)
         val key = "node_identity".encodeToByteArray()
         val older = NodeIdentityRecord.parseFrom(database.rocks.get(database.metadata, key)).toBuilder()
-            .setFormatVersion(4).build()
+            .setFormatVersion(5).clearCopies().build()
         WriteBatch().use { batch ->
             batch.put(database.metadata, key, older.toByteArray())
             database.write(batch)
         }
 
-        assertRefused(database, identity, "this data has format 4, but this version reads only format 5")
+        assertRefused(database, identity, "this data has format 5, but this version reads only format 6")
     }
 
     @Test

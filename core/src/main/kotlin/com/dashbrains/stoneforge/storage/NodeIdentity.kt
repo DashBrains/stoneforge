@@ -10,7 +10,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 
 /** Raise this when a change to the stored data would mislead older code or needs data that older code did not write. */
-private const val FORMAT_VERSION = 5
+private const val FORMAT_VERSION = 6
 
 /** No range uses this key, because the keys of ranges start with their ID and end in other names. */
 private val IDENTITY_KEY = "node_identity".encodeToByteArray()
