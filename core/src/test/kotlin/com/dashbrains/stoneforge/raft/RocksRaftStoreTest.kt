@@ -17,7 +17,6 @@ import io.microraft.persistence.RestoredRaftState
 import org.junit.jupiter.api.io.TempDir
 import org.rocksdb.WriteBatch
 import java.io.IOException
-import java.net.InetSocketAddress
 import java.nio.file.Path
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -35,7 +34,7 @@ class RocksRaftStoreTest {
     private val nodes = listOf("n1", "n2", "n3").map(::NodeId)
 
     /** The members after a node was replaced. */
-    private val later = GroupMembers(mapOf("n1" to null, "n2" to null, "n4" to InetSocketAddress.createUnresolved("n4.example", 7_000)), voting = setOf("n1", "n2"))
+    private val later = GroupMembers(setOf("n1", "n2", "n4"), voting = setOf("n1", "n2"))
     private val key = Bytes.ofUtf8("key")
     private val value = Bytes.ofUtf8("value")
     private val database by lazy { NodeDatabase.open(directory.resolve("original")) }
@@ -208,7 +207,7 @@ class RocksRaftStoreTest {
             val chunks = checkNotNull(store.restore().snapshotEntry).operation as List<*>
             val restored = (chunks.single() as SnapshotChunk).operation as SnapshotContent.ReceivedData
             assertEquals(content, restored)
-            assertEquals(content.following.map { it.firstMembers?.addresses }, restored.following.map { it.firstMembers?.addresses })
+            assertEquals(content.following.map { it.firstMembers }, restored.following.map { it.firstMembers })
         }
     }
 
@@ -229,7 +228,7 @@ class RocksRaftStoreTest {
         assertEquals(listOf(2L), restored.logEntries.map { it.index })
         for (view in listOf(snapshot.groupMembersView, restored.initialGroupMembers)) {
             assertEquals(later.voting, view.votingMembers.map { it.nodeId }.toSet())
-            assertEquals(later.addresses, view.toGroupMembers().addresses)
+            assertEquals(later, view.toGroupMembers())
         }
     }
 
@@ -243,7 +242,7 @@ class RocksRaftStoreTest {
 
         assertEquals(null, restored.snapshotEntry)
         assertEquals(0, restored.termPersistentState.term)
-        assertEquals(later.addresses, restored.initialGroupMembers.toGroupMembers().addresses)
+        assertEquals(later, restored.initialGroupMembers.toGroupMembers())
     }
 
     @Test

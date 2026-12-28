@@ -1,7 +1,6 @@
 package com.dashbrains.stoneforge.raft
 
 import com.dashbrains.stoneforge.StoreException
-import java.net.InetSocketAddress
 import java.util.concurrent.CompletableFuture
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -9,7 +8,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 
 internal class ReplacementRoutingTest : FollowerTest() {
-    private val replacement = Replacement("n3", "n4", InetSocketAddress.createUnresolved("n4.example", 7_000))
+    private val replacement = Replacement("n3", "n4")
 
     @Test
     fun `a follower takes the next step through the leader`() {
@@ -18,7 +17,7 @@ internal class ReplacementRoutingTest : FollowerTest() {
         assertEquals(replacement, request.replacement)
         assertEquals(listOf("n2"), targets)
 
-        val added = ReplacementStep.AddLearner(replacement.new, replacement.address)
+        val added = ReplacementStep.AddLearner(replacement.new)
         answer(ReplicaMessage.ReplacementAnswer(request.callId, added))
 
         assertEquals(added, call.join())

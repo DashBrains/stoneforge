@@ -61,7 +61,7 @@ internal class Replica private constructor(
         .setClock(runtime.clock)
         .setRandom(runtime.random)
         .setStore(store)
-        .setRaftNodeReportListener(::onReport)
+        .setRaftNodeReportListener(::logLeadership)
         .setModelFactory(LogModelFactory())
         .setStateMachine(ReplicatedStateMachine(state, database.receivedDirectory, store::putFirstState, ::stopAfterFailedApply) { committedMembers })
         .setRestoredState(restored)
@@ -117,13 +117,6 @@ internal class Replica private constructor(
 
     /** The members as of the last entry in the log of this node. Raft uses these, although that entry can still be replaced. */
     val effectiveMembers: GroupMembers get() = node.effectiveMembers.toGroupMembers()
-
-    /** Runs on the executor of the replica after the committed or effective members have changed. Set it before [start]. */
-    @Volatile
-    var onMembersChanged: () -> Unit = {}
-
-    /** The log indexes of the committed and the effective members when [onMembersChanged] last ran. */
-    private var reportedMembers = node.committedMembers.logIndex to node.effectiveMembers.logIndex
 
     val isRunning: Boolean get() = !RaftNodeStatus.isTerminal(node.status)
 
@@ -221,9 +214,12 @@ internal class Replica private constructor(
     override fun write(write: Write, time: CallTime): CompletableFuture<WriteResult> =
         traced("write") { router.change(LogOperation.ApplyWrite(write), time) }
 
-    /** The ID of the new range is random, so that no node has to hand them out. */
-    override fun split(key: Bytes, time: CallTime): CompletableFuture<Unit> =
-        traced("split", finish = { }) { router.change(LogOperation.Split(key, newRangeId = runtime.random.nextLong()), time) }
+    /** The ID of the new range is random, so that no node has to hand them out. It must not be that of [KeyRange.CLUSTER]. */
+    override fun split(key: Bytes, time: CallTime): CompletableFuture<Unit> {
+        val newRangeId = generateSequence(runtime.random::nextLong).first { it != KeyRange.CLUSTER.id }
+
+        return traced("split", finish = { }) { router.change(LogOperation.Split(key, newRangeId), time) }
+    }
 
     /**
      * Asks the leader to take one step of [replacement] and returns the step once it is committed.
@@ -232,8 +228,10 @@ internal class Replica private constructor(
     override fun advance(replacement: Replacement): CompletableFuture<ReplacementStep> =
         router.advance(replacement, membersIndex = node.committedMembers.logIndex, CallTime())
 
-    override fun catchUp(): CompletableFuture<Unit> =
-        router.read(Consistency.STRONG, CallTime()) { }
+    override fun catchUp(): CompletableFuture<Unit> = readState { }
+
+    /** A strong read of the range as a whole. No change of the data runs during the [operation]. */
+    fun <T> readState(operation: (AppliedState) -> T): CompletableFuture<T> = router.read(Consistency.STRONG, CallTime(), operation)
 
     /** The data transfer asks again for whatever gets no answer. */
     private fun send(target: String, message: ReplicaMessage) {
@@ -245,19 +243,8 @@ internal class Replica private constructor(
         stopped.complete(Unit)
     }
 
-    /** MicroRaft also reports a change of the status whenever it commits a change of the members. */
-    private fun onReport(report: RaftNodeReport) {
-        if (report.reason == RaftNodeReportReason.ROLE_CHANGE) logLeadership(report)
-
-        val members = report.committedMembers.logIndex to report.effectiveMembers.logIndex
-        if (members != reportedMembers) {
-            reportedMembers = members
-            onMembersChanged()
-        }
-    }
-
     private fun logLeadership(report: RaftNodeReport) {
-        if (report.role != RaftRole.LEADER) return
+        if (report.reason != RaftNodeReportReason.ROLE_CHANGE || report.role != RaftRole.LEADER) return
 
         logger.info("node {} leads range {} in term {}", config.nodeId, config.range.label, report.term.term)
     }
@@ -295,17 +282,20 @@ internal class Replica private constructor(
     companion object {
         /**
          * Creates the replica from what [database] holds. Call [start] to join the cluster. When the
-         * range is cut, [onRangesAdded] must open the new ranges. See [AppliedState].
+         * range is cut, [onRangesAdded] must open the new ranges. See [AppliedState]. [onDataChanged] also runs
+         * here if the range holds data already, because a crash can have kept it from running for the last change.
          */
         fun open(
             config: ReplicaConfig,
             database: NodeDatabase,
             runtime: ReplicaRuntime,
             onRangesAdded: (List<KeyRange>) -> Unit = {},
+            onDataChanged: (AppliedState) -> Unit = {},
         ): Replica {
             val store = RocksRaftStore(database, config.range, config.nodeId, config.founders)
             val restored = store.restore()
-            val state = AppliedState(database, config.range, onRangesAdded)
+            val state = AppliedState(database, config.range, onRangesAdded, onDataChanged)
+            if (state.hasData) onDataChanged(state)
 
             ReceivedFile.deleteOthers(database.receivedDirectory, config.range, keep = restored.dataToInstall(state)?.fileNames.orEmpty())
             logger.info(

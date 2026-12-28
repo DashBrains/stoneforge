@@ -69,9 +69,9 @@ A `scan` page ends with its range and can be empty. Continue from `nextKey` unti
 | Anyone who can reach a node can read and change all data. | Authentication and encryption have no design yet. |
 | One write can hold up to 4 MiB. | Nodes send each other every write in one message. |
 | A node can stay behind if the store is large and writes never slow down. | A node has to fetch all data between two snapshots. See the [design](docs/design.md#limits). |
-| A cluster cannot grow or shrink. | A replacement keeps the number of nodes. |
-| The address of a node that joined later cannot change. Replace that node again instead. | The logs of the ranges hold its address, not the settings. |
-| Start every node of a new cluster once before you store data. | A node refuses one that lost its data only if it has met it before. Otherwise a node that lost its data and one that never ran could accept writes without the stored data, while the third is down. |
+| More nodes do not hold more data. A new node holds nothing until it takes the place of another one. | Ranges cannot move between nodes yet. See the [roadmap](docs/roadmap.md#more-nodes-than-copies). |
+| A server that joined later can only move to a new address while a majority of the others answers. | The cluster has to store the new address, and it cannot reach the server before that. |
+| Start every node of a new cluster once before you store data. | A node refuses one that lost its data only if the cluster has registered it or the two have met. Otherwise a node that lost its data and one that never ran could accept writes without the stored data, while the third is down. |
 | Nodes and clients must all run the same version. | Rolling upgrades have no design yet. |
 | Ranges cannot be merged. If old keys are deleted and new ones always sort after them, automatic splits leave more and more empty ranges behind. | Merging has no design yet. |
 | A node refuses a data directory from an earlier version. Start with an empty one. | There is no migration between storage formats. |
@@ -107,7 +107,7 @@ server/build/install/server/bin/server n1.properties
 | `data.dir` | Where this node keeps its data. |
 | `client.address` | Where this node serves clients. |
 | `member.<id>` | Where the node `<id>` listens for other nodes. Every server that creates the cluster lists all of them, and keeps that list after a replacement. A server that joins later lists only itself. |
-| `join.address` | Only for a server that joins an existing cluster. The member address of any running server, which the new one asks once at its first start. The new server gets the first split keys from there, so do not set `split.keys`. |
+| `join.address` | Only for a server that joins an existing cluster. The member address of any running server, which adds the new one to the cluster at its first start. That needs a majority of the cluster. The new server gets the first split keys from there, so do not set `split.keys`. |
 | `admin.address` | Where this server accepts `replace-node`. Without this setting, it does not. Everyone who can reach the address can replace servers, so use localhost or a private network. |
 | `split.keys` | The keys at which the first ranges are cut, in ascending order and separated by commas. Each is ASCII text, or hex after `0x`. Every node that creates the cluster needs the same keys. Never change them, also not after a later split. Without this setting, the cluster starts with one range. |
 | `split.auto.max.bytes` | Splits a range once its keys and values take more bytes than this. A node checks a range only when it takes more than that in memory and in files. The files are compressed, so a range with repetitive data can first hold several times as much. Without this setting, only callers split ranges. With it, set a smaller `snapshot.entries`, because every new range keeps its own log entries in memory. |
@@ -144,24 +144,32 @@ member.n4=127.0.0.1:7204
 join.address=127.0.0.1:7202
 ```
 
-Start the new server. Then run `replace-node` with the admin address, the dead ID, the new ID and the member address of the new server:
+Start the new server. It joins the cluster but holds no data yet. Then run `replace-node` with the admin address, the dead ID and the new ID:
 
 ```sh
 server/build/install/server/bin/server n4.properties
-server/build/install/server/bin/server replace-node 127.0.0.1:7302 n1 n4 127.0.0.1:7204
+server/build/install/server/bin/server replace-node 127.0.0.1:7302 n1 n4
 ```
 
 The command prints a line for each step and ends with `Replacement complete.`:
 
 ```text
 Replacing n1 with n4. If this command stops early, run it again to continue.
+range 0: added n4 as a learner
+range 0: n4 does not have the data yet
+range 0: removed n1
+range 0: promoted n4 to voter
+range 0: replacement is done
 range 1: added n4 as a learner
 range 1: n4 does not have the data yet
 range 1: removed n1
 range 1: promoted n4 to voter
 range 1: replacement is done
+removed n1 from the list of nodes
 Replacement complete.
 ```
+
+Range 0 is internal and holds the list of the servers.
 
 It exits with 0 after a success, with 1 after a failure and with 2 for wrong arguments. It waits as long as the new server or a majority does not answer, and says so. You can run it again at any time, also through another server.
 
@@ -171,9 +179,9 @@ It exits with 0 after a success, with 1 after a failure and with 2 for wrong arg
 - Leave the `member` lines of the other servers as they are. They name the servers that created the cluster.
 - Add the client address of the new server to your clients.
 
-If `n1` comes back with its old data, the others refuse it. It logs the reason and exits with code 1. The same happens to a server that starts with an empty directory under its old ID. Give it a new ID and use it as a replacement.
+If `n1` comes back with its old data, the others tell it that it was removed. It logs the reason and exits with code 1. The same happens to a server that starts with an empty directory under its old ID. Give it a new ID and use it as a replacement.
 
-If the address of a server that created the cluster changes, change its `member` line on every server. On a server that joined later, remove `join.address` and add that line.
+If the address of a server that created the cluster changes, change its `member` line on every server. If a server that joined later moves, change only its own `member` line and restart it. It tells the others.
 
 ## Measure a cluster
 
@@ -222,9 +230,9 @@ node.put(Bytes.ofUtf8("key"), Bytes.ofUtf8("value")).whenComplete { result, fail
 
 Each range gets a leader within a few seconds after two nodes have started. A write, a split or a strong read waits up to eight seconds for a leader and then fails with `Unavailable`. Such a call had no effect, so the application can repeat it. A write whose answer got lost fails with `OutcomeUnknown`. It may or may not take effect. If the connection that carried the write breaks, the node typically reports the unknown outcome after about half a second. A split can fail the same way, and repeating it is harmless.
 
-Close the node before the application ends. A node that is killed instead recovers on its next start. If `node.stopped` completes and you did not close the node, its storage failed or the other nodes refused it. The log says which. After a storage failure, close the node and start it again. A node that was refused was replaced or lost its data, and stops again under the same ID. Do not call `close` in a callback of the node, because the node cannot wait for its own thread.
+Close the node before the application ends. A node that is killed instead recovers on its next start. If `node.stopped` completes and you did not close the node, its storage failed or it no longer belongs to the cluster. The log says which. After a storage failure, close the node and start it again. A node that no longer belongs to the cluster was replaced or lost its data, and stops again under the same ID. Do not call `close` in a callback of the node, because the node cannot wait for its own thread.
 
-To replace a dead node, start one with a new ID and the address of a running member. Then call `replaceNode` on any other running node:
+To replace a dead node, start one with a new ID and the address of a running member. It joins the cluster but holds no data yet. Then call `replaceNode` on any other running node:
 
 ```kotlin
 val address = InetSocketAddress("127.0.0.1", 7204)
@@ -232,7 +240,7 @@ val seed = InetSocketAddress("127.0.0.1", 7202)
 StoneforgeNode.start(NodeOptions("n4", mapOf("n4" to address), Path.of("data/n4"), joinThrough = seed))
 
 // In the application that runs n2 or n3
-node.replaceNode("n1", "n4", address) { progress -> println(progress) }
+node.replaceNode("n1", "n4") { progress -> println(progress) }
 ```
 
 The call returns a `CompletableFuture`. Cancelling it stops the replacement after the current step. The rules for [replacing a server](#replace-a-dead-server) apply here too.

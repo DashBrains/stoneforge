@@ -2,7 +2,6 @@ package com.dashbrains.stoneforge.raft
 
 import com.dashbrains.stoneforge.storage.GroupMembers
 import com.dashbrains.stoneforge.storage.KeyRange
-import java.net.InetSocketAddress
 import java.util.concurrent.CompletableFuture
 
 internal interface ReplacementRange {
@@ -15,7 +14,7 @@ internal interface ReplacementRange {
 
 /** What has to happen next in one range to replace a node. Each change of the members is one entry in the log of the range. */
 internal sealed interface ReplacementStep {
-    data class AddLearner(val nodeId: String, val address: InetSocketAddress) : ReplacementStep
+    data class AddLearner(val nodeId: String) : ReplacementStep
 
     data class Promote(val nodeId: String) : ReplacementStep
 
@@ -48,7 +47,7 @@ internal data class LeaderView(
 )
 
 /**
- * Replaces the node [old], which is lost, by the empty node [new] at [address]. It keeps no progress of its
+ * Replaces the node [old], which is lost, by the empty node [new]. It keeps no progress of its
  * own. The next step follows from the members of the range, so any node can go on at any time.
  *
  * The new node gets the data before anything else changes. The old node leaves before the new one
@@ -57,7 +56,7 @@ internal data class LeaderView(
  *
  * Run only one replacement at a time. Two of them would remove each other's new node again and again.
  */
-internal data class Replacement(val old: String, val new: String, val address: InetSocketAddress) {
+internal data class Replacement(val old: String, val new: String) {
 
     init {
         require(old != new) { "a node cannot replace itself, because an empty node has forgotten how it voted" }
@@ -68,19 +67,14 @@ internal data class Replacement(val old: String, val new: String, val address: I
         val members = range.members
         val otherLearner = (members.all - members.voting - new).firstOrNull()
         val isComplete = old !in members.voting && members.voting.size >= range.voterCount
-        val otherAddress = members.addresses[new]?.takeUnless { it.hostString == address.hostString && it.port == address.port }
 
         return when {
             old in members.voting && new in members.voting -> ReplacementStep.Refused("both $old and $new already vote in this range")
             isComplete && new !in members.voting -> ReplacementStep.NotReplaced(members.voting)
             otherLearner != null -> ReplacementStep.Remove(otherLearner)
-            otherAddress != null && new in members.voting ->
-                ReplacementStep.Refused("$new already votes in this range at ${otherAddress.hostString}:${otherAddress.port}, and its address cannot change")
-            // It comes back with the right address in the next step. It has never voted, so nothing is lost.
-            otherAddress != null -> ReplacementStep.Remove(new)
             isComplete -> ReplacementStep.Done
             new !in members.all && new in range.firstMembers.all -> ReplacementStep.Refused("$new kept this range before, so the new node needs another ID")
-            new !in members.all -> ReplacementStep.AddLearner(new, address)
+            new !in members.all -> ReplacementStep.AddLearner(new)
             new !in range.caughtUp -> ReplacementStep.Wait("$new does not have the data yet")
             old in members.voting -> removeOld(members.voting - old, range.answering)
             else -> ReplacementStep.Promote(new)

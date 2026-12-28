@@ -13,8 +13,8 @@ service Admin {
 message ReplaceNodeRequest {
   string dead_node_id = 1;
   string new_node_id = 2;
-  // The new node's address for traffic from other nodes, as host:port.
-  string new_address = 3;
+  // The address of the new node. The cluster knows it since that node joined.
+  reserved 3;
 }
 
 message ReplaceNodeProgress {

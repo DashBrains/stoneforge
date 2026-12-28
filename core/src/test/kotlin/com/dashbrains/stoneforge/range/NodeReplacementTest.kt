@@ -6,9 +6,10 @@ import com.dashbrains.stoneforge.raft.Replacement
 import com.dashbrains.stoneforge.raft.ReplacementRange
 import com.dashbrains.stoneforge.raft.ReplacementStep
 import com.dashbrains.stoneforge.simulation.EventLoop
+import com.dashbrains.stoneforge.storage.ClusterNode
 import com.dashbrains.stoneforge.storage.KeyRange
+import com.dashbrains.stoneforge.storage.NodeList
 import io.microraft.executor.RaftNodeExecutor
-import java.net.InetSocketAddress
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
@@ -20,21 +21,26 @@ import kotlin.test.assertTrue
 
 class NodeReplacementTest {
     private val loop = EventLoop()
-    private val address = InetSocketAddress.createUnresolved("new.example", 7_000)
     private val calls = mutableListOf<Long>()
     private val first = FakeRange(KeyRange.ALL)
     private var ranges = listOf(first)
-    private var members = setOf("self", "dead", "current")
-    private val met = setOf("current", "former")
+    private var nodes = nodeList(active = setOf("self", "dead", "current"), removed = setOf("former"))
+
+    /** The nodes that left the list, and the answers to the next attempts if they fail. */
+    private val removed = mutableListOf<String>()
+    private val removalFailures = ArrayDeque<StoreException>()
     private var isStopping = false
     private val problems = ArrayDeque<String>()
     private val replacement = NodeReplacement(
         nodeId = "self",
         founders = setOf("self", "dead", "founder"),
-        members = { members },
-        hasMet = { it in met },
+        nodes = { nodes },
         ranges = { ranges },
         problemWith = { CompletableFuture.completedFuture(problems.removeFirstOrNull()) },
+        remove = { id ->
+            assertTrue(calls.size >= ranges.size, "the node leaves the list before the ranges")
+            removalFailures.removeFirstOrNull()?.let { CompletableFuture.failedFuture<Unit>(it) } ?: CompletableFuture.completedFuture(Unit).also { removed += id }
+        },
         isStopping = { isStopping },
         executor = object : RaftNodeExecutor {
             override fun execute(task: Runnable) = loop.after(0, task::run)
@@ -52,7 +58,7 @@ class NodeReplacementTest {
         first.fail(StoreException.Unavailable())
         first.fail(StoreException.OutcomeUnknown())
         first.answer(ReplacementStep.Wait("only one voter answers"))
-        first.answer(ReplacementStep.AddLearner("new", address))
+        first.answer(ReplacementStep.AddLearner("new"))
         first.answer(ReplacementStep.Remove("dead"))
         first.answer(ReplacementStep.Promote("new"))
         val updates = mutableListOf<String>()
@@ -80,6 +86,7 @@ class NodeReplacementTest {
                 "range 1: removed dead",
                 "range 1: promoted new to voter",
                 "range 1: replacement is done",
+                "removed dead from the list of nodes",
             ),
             updates,
         )
@@ -127,7 +134,7 @@ class NodeReplacementTest {
         assertTrue(result.cancel(false))
         assertFalse(inFlight.isCancelled)
 
-        inFlight.complete(ReplacementStep.AddLearner("new", address))
+        inFlight.complete(ReplacementStep.AddLearner("new"))
         loop.runFor(1_000)
         assertEquals(listOf(1L), calls)
 
@@ -191,9 +198,9 @@ class NodeReplacementTest {
 
     @Test
     fun `accepts a repeat after the dead node leaves and the new node has joined`() {
-        members = setOf("self", "current")
+        nodes = nodeList(active = setOf("self", "current"), removed = setOf("former"))
         for (dead in listOf("dead", "former")) {
-            val result = replacement.start(dead, "current", address) {}
+            val result = replacement.start(dead, "current") {}
             loop.runFor(0)
             result.join()
         }
@@ -214,7 +221,7 @@ class NodeReplacementTest {
         result.join()
         other.join()
         assertEquals(firstUpdates, otherUpdates, "the second caller does not know what the replacement waits for")
-        assertEquals(2, firstUpdates.size)
+        assertEquals(3, firstUpdates.size)
         assertEquals(listOf(1L, 1L), calls)
     }
 
@@ -243,7 +250,7 @@ class NodeReplacementTest {
         loop.runFor(1_000)
 
         result.join()
-        assertEquals(listOf("new does not answer at new.example:7000", "range 1: replacement is done"), updates)
+        assertEquals(listOf("new does not answer at new.example:7000", "range 1: replacement is done", "removed dead from the list of nodes"), updates)
     }
 
     /** An earlier new node can have died after it had taken over some of the ranges. */
@@ -260,17 +267,37 @@ class NodeReplacementTest {
         val message = checkNotNull(assertIs<IllegalStateException>(failureOf(result)).message)
         assertContains(message, "new did not take over 1 of 2 ranges")
         assertContains(message, "range 1 by [self, current, earlier]")
+        assertEquals(listOf("dead"), removed, "no range has the dead node anymore")
     }
 
-    private fun start(onProgress: (String) -> Unit = {}) = replacement.start("dead", "new", address, onProgress)
+    @Test
+    fun `the dead node leaves the list at the end, also if that takes several attempts`() {
+        removalFailures += listOf(StoreException.Unavailable(), StoreException.OutcomeUnknown())
+        val updates = mutableListOf<String>()
+        val result = start { updates += it }
+
+        loop.runFor(0)
+        assertFalse(result.isDone)
+        loop.runFor(1_000)
+
+        result.join()
+        assertEquals(listOf("dead"), removed)
+        val waits = listOf("list of nodes: waiting for the range to be available", "list of nodes: waiting to confirm the last step")
+        assertEquals(waits + "removed dead from the list of nodes", updates.drop(1))
+    }
+
+    private fun start(onProgress: (String) -> Unit = {}) = replacement.start("dead", "new", onProgress)
 
     private fun assertRefused(old: String, new: String, reason: String) {
-        val result = replacement.start(old, new, address) {}
+        val result = replacement.start(old, new) {}
         loop.runFor(0)
 
         val refusal = assertIs<IllegalArgumentException>(failureOf(result))
         assertContains(checkNotNull(refusal.message), reason)
     }
+
+    private fun nodeList(active: Set<String>, removed: Set<String>) =
+        NodeList(1, (active + removed).associateWith { ClusterNode(it, address = null, instanceId = 1, isRemoved = it in removed) })
 
     private fun failureOf(result: CompletableFuture<Unit>): Throwable? = result.handle { _, failure -> failure }.getNow(null)
 

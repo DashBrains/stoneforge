@@ -63,7 +63,8 @@ message TermRecord {
   optional string voted_for = 2;
 }
 
-// Says whose data this is. A node writes it once, before anything else.
+// Says whose data this is. A node writes it before anything else. A node that joins a cluster first writes it
+// with only its own ID and instance ID, and the rest once the cluster has accepted it.
 message NodeIdentityRecord {
   // The layout of the whole database. The first one had no such record.
   uint32 format_version = 1;
@@ -74,8 +75,35 @@ message NodeIdentityRecord {
   // ranges of today.
   repeated bytes split_keys = 4;
   fixed64 instance_id = 5;
-  repeated PeerAddressRecord contacts = 6;
+  // The members that a new node was told about, before the cluster kept a list of its nodes.
+  reserved 6;
+  // Where a node that joined later finds a founder that is not in the list of nodes yet.
   repeated PeerAddressRecord founder_addresses = 7;
+}
+
+// One node of the cluster. The internal range holds one for each node that ever belonged to it.
+message ClusterNodeRecord {
+  enum State {
+    UNKNOWN = 0;
+    ACTIVE = 1;
+    // Stays for ever, so that nobody uses the ID again.
+    REMOVED = 2;
+  }
+
+  string node_id = 1;
+  // An empty host and zero port mean the address is unknown.
+  string host = 2;
+  uint32 port = 3;
+  // 0 if the node was removed before it registered itself.
+  fixed64 instance_id = 4;
+  State state = 5;
+}
+
+// All nodes as of one entry in the log of the internal range. Every node keeps the newest one it has seen.
+message NodeListRecord {
+  // The index of that entry.
+  uint64 version = 1;
+  repeated ClusterNodeRecord nodes = 2;
 }
 
 message PeerAddressRecord {
@@ -103,9 +131,8 @@ message RangeRecord {
 message MembersRecord {
   repeated string members = 1;
   repeated string voting_members = 2;
-  // Where the other nodes reach each member, as "host:port". One for each entry of members, in the same
-  // order. Empty if unknown, as for the nodes that created the cluster.
-  repeated string addresses = 3;
+  // The addresses of the members, before the cluster kept a list of its nodes.
+  reserved 3;
 }
 
 // Says that the log up to an index is replaced by the applied data. The key holds the index.

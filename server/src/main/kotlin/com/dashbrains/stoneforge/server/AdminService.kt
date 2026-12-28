@@ -19,7 +19,7 @@ import java.util.concurrent.TimeUnit
 
 private val logger = LoggerFactory.getLogger(AdminService::class.java)
 
-internal typealias ReplaceNode = (String, String, InetSocketAddress, (String) -> Unit) -> CompletableFuture<Unit>
+internal typealias ReplaceNode = (String, String, (String) -> Unit) -> CompletableFuture<Unit>
 
 /** Serves unauthenticated admin calls. Bind this listener to localhost or a private network. */
 internal fun serveAdmin(address: InetSocketAddress, replace: ReplaceNode): Server =
@@ -59,7 +59,7 @@ internal class AdminService(private val replace: ReplaceNode) : AdminGrpc.AdminI
         }
 
         val result = try {
-            replace(request.deadNodeId, request.newNodeId, parseHostPort("new address", request.newAddress), ::report)
+            replace(request.deadNodeId, request.newNodeId, ::report)
         } catch (failure: Exception) {
             finish(failure)
             return

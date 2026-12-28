@@ -18,4 +18,16 @@ The first milestone is three nodes that hold the same data and keep every acknow
 
 The `benchmark` module measures a running cluster. See [benchmarks](benchmarks.md) for measurements on rented servers against etcd, TiKV and FoundationDB.
 
-Merging ranges, changing the number of nodes, placement, backup, authentication and rolling upgrades have no design yet. They come after the first milestone.
+## More nodes than copies
+
+The second milestone is a cluster with more nodes than each range has copies, so that more nodes hold more data.
+
+| Step | Outcome | Status |
+| --- | --- | --- |
+| 1 | The cluster keeps a replicated list of its nodes, and a node can belong to it without holding a range | Done, tested by `ClusterSimulationTest`, `NodeListSimulationTest`, `NodeRegistryTest`, `StoredNodeListTest`, `OwnRegistrationTest`, `NodeJoiningTest` and `ReplaceNodeTest`. See [decision 19](decisions.md#19-the-cluster-keeps-a-list-of-its-nodes-in-a-range-of-its-own) |
+| 2 | A node holds only some of the ranges and still accepts every call | Planned |
+| 3 | A range moves from one node to another while clients use it | Planned |
+| 4 | The leader of the internal range plans the moves, so that the nodes hold about the same amount of data | Planned |
+| 5 | Measurements show what more nodes bring | Planned |
+
+Merging ranges, backup, authentication and rolling upgrades have no design yet.

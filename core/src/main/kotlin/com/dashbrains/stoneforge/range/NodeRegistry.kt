@@ -1,0 +1,90 @@
+package com.dashbrains.stoneforge.range
+
+import com.dashbrains.stoneforge.Write
+import com.dashbrains.stoneforge.WriteResult
+import com.dashbrains.stoneforge.storage.ClusterNode
+import com.dashbrains.stoneforge.storage.NodeList
+import com.dashbrains.stoneforge.storage.NodeRecords
+import java.util.concurrent.CompletableFuture
+
+/** The cluster will never accept the node that asked to join. The message says why. */
+internal class JoinRefused(message: String) : Exception(message)
+
+/**
+ * Changes the list of nodes in the cluster range. [read] has to be a strong read of the whole list.
+ *
+ * Each change reads the list, decides, and writes one record on the condition that nobody changed it meanwhile.
+ * Then it reads again, so the list that a call returns contains the change. If the outcome of the write is
+ * unknown, the call fails. The caller can repeat it, because the next one starts with what the list says then.
+ */
+internal class NodeRegistry(
+    private val founders: Set<String>,
+    private val read: () -> CompletableFuture<NodeList>,
+    private val write: (Write) -> CompletableFuture<WriteResult>,
+    /** Gets each list before the call that read it returns. */
+    private val onRead: (NodeList) -> Unit,
+) {
+    /**
+     * Stores the address of the node that calls this, and its record if it has none. The list that comes back can
+     * also say that the node was removed or belongs to the cluster with another data directory.
+     */
+    fun register(node: ClusterNode): CompletableFuture<NodeList> = change { list ->
+        val before = list[node.id]
+
+        node.takeIf { before == null || (!before.isRemoved && before.instanceId == node.instanceId && before != node) }
+    }
+
+    /** Like [register], for a node that asks from outside. Fails with a [JoinRefused] if it cannot have this ID. */
+    fun join(node: ClusterNode): CompletableFuture<NodeList> = change { list ->
+        val before = list[node.id]
+        val refusal = when {
+            before == null && node.id in founders -> "node ${node.id} is one of the nodes that create the cluster, so use a new node ID"
+            before == null -> null
+            before.isRemoved -> "node ${node.id} was removed from the cluster, so use a new node ID"
+            before.instanceId != node.instanceId -> "node ${node.id} belongs to the cluster with another data directory, so use a new node ID"
+            else -> null
+        }
+        if (refusal != null) throw JoinRefused(refusal)
+
+        node.takeIf { it != before }
+    }
+
+    /** A founder can be lost before it was registered. It gets a record as well, so that it cannot register later. */
+    fun remove(nodeId: String): CompletableFuture<NodeList> = change { list ->
+        val before = list[nodeId] ?: ClusterNode(nodeId, address = null, instanceId = 0)
+
+        before.copy(isRemoved = true).takeIf { it != before }
+    }
+
+    /** [decide] returns the new record, or `null` if the list is right. */
+    private fun change(decide: (NodeList) -> ClusterNode?): CompletableFuture<NodeList> {
+        val result = CompletableFuture<NodeList>()
+        attempt(decide, result)
+
+        return result
+    }
+
+    /** Passes on each failure as it is, without the exception that dependent stages put around it. */
+    private fun attempt(decide: (NodeList) -> ClusterNode?, result: CompletableFuture<NodeList>) {
+        read().whenComplete { list, failure ->
+            if (failure != null) return@whenComplete fail(result, failure)
+
+            val node = try {
+                onRead(list)
+                decide(list)
+            } catch (refusal: Exception) {
+                return@whenComplete fail(result, refusal)
+            }
+            if (node == null) {
+                result.complete(list)
+                return@whenComplete
+            }
+
+            write(NodeRecords.replace(list[node.id], node)).whenComplete { _, problem -> if (problem == null) attempt(decide, result) else fail(result, problem) }
+        }
+    }
+
+    private fun fail(result: CompletableFuture<NodeList>, cause: Throwable) {
+        result.completeExceptionally(cause)
+    }
+}

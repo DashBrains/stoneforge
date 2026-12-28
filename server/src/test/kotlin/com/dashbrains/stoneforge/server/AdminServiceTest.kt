@@ -22,10 +22,9 @@ class AdminServiceTest {
     fun `streams progress from different threads in order and ends after success`() {
         val progress = CompletableFuture<(String) -> Unit>()
         val replacement = CompletableFuture<Unit>()
-        withAdmin({ dead, new, address, report ->
+        withAdmin({ dead, new, report ->
             assertEquals("old", dead)
             assertEquals("new", new)
-            assertEquals(InetSocketAddress.createUnresolved("replacement", 9000), address)
             report("Adding the new node.")
             progress.complete(report)
             replacement
@@ -45,30 +44,17 @@ class AdminServiceTest {
     }
 
     @Test
-    fun `rejects an invalid address before calling the node`() {
-        withAdmin({ _, _, _, _ -> error("unexpected replacement") }) { address ->
-            withStub(address) { stub ->
-                val invalid = request.toBuilder().setNewAddress("replacement").build()
-                val failure = assertFailsWith<StatusRuntimeException> { stub.replaceNode(invalid).hasNext() }
-
-                assertEquals(Status.Code.INVALID_ARGUMENT, failure.status.code)
-                assertEquals("new address needs host:port, got 'replacement'", failure.status.description)
-            }
-        }
-    }
-
-    @Test
     fun `reports invalid IDs whether the node throws or fails the future`() {
         val invalid = IllegalArgumentException("use a new ID")
-        assertStatus(Status.INVALID_ARGUMENT, "use a new ID") { _, _, _, _ -> throw invalid }
-        assertStatus(Status.INVALID_ARGUMENT, "use a new ID") { _, _, _, _ ->
+        assertStatus(Status.INVALID_ARGUMENT, "use a new ID") { _, _, _ -> throw invalid }
+        assertStatus(Status.INVALID_ARGUMENT, "use a new ID") { _, _, _ ->
             CompletableFuture.failedFuture(CompletionException(invalid))
         }
     }
 
     @Test
     fun `reports a refused replacement`() {
-        assertStatus(Status.FAILED_PRECONDITION, "both nodes already vote") { _, _, _, _ ->
+        assertStatus(Status.FAILED_PRECONDITION, "both nodes already vote") { _, _, _ ->
             CompletableFuture.failedFuture(IllegalStateException("both nodes already vote"))
         }
     }
@@ -76,7 +62,7 @@ class AdminServiceTest {
     @Test
     fun `reports an unavailable node`() {
         val failure = StoreException.Unavailable()
-        assertStatus(Status.UNAVAILABLE, checkNotNull(failure.message)) { _, _, _, _ -> CompletableFuture.failedFuture(failure) }
+        assertStatus(Status.UNAVAILABLE, checkNotNull(failure.message)) { _, _, _ -> CompletableFuture.failedFuture(failure) }
     }
 
     @Test
@@ -85,7 +71,7 @@ class AdminServiceTest {
         val cancelled = CompletableFuture<Boolean>()
         replacement.whenComplete { _, _ -> cancelled.complete(replacement.isCancelled) }
 
-        withAdmin({ _, _, _, report ->
+        withAdmin({ _, _, report ->
             report("Waiting for the new node to catch up.")
             replacement
         }) { address ->
@@ -110,7 +96,6 @@ class AdminServiceTest {
     private val request = ReplaceNodeRequest.newBuilder()
         .setDeadNodeId("old")
         .setNewNodeId("new")
-        .setNewAddress("replacement:9000")
         .build()
 }
 

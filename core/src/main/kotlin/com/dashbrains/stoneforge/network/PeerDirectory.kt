@@ -1,90 +1,67 @@
 package com.dashbrains.stoneforge.network
 
-import com.dashbrains.stoneforge.range.JoinedMembers
+import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
+import com.dashbrains.stoneforge.storage.KnownPeers
+import com.dashbrains.stoneforge.storage.NodeIdentity
+import com.dashbrains.stoneforge.storage.NodeList
+import com.dashbrains.stoneforge.storage.StoredNodeList
+import org.slf4j.LoggerFactory
 import java.net.InetSocketAddress
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 
-/** Long enough to outlast a restart of the nodes that confirm an introduction. */
-private const val INTRODUCTION_SECONDS = 60L
+private val logger = LoggerFactory.getLogger(PeerDirectory::class.java)
 
 /**
- * Knows who belongs to the cluster and where to find them. The ranges of this node decide that. Two others
- * can be missing in its ranges.
+ * Knows who belongs to the cluster and where to find them. The list of nodes decides that.
  *
- * - A node that joins relies on the [contacts] that it got when it joined, until all its ranges have
- *   added it. The first part of a log can still name members that have been replaced since.
- * - A node that was away while another one was replaced does not know the new node. If the new one leads all
- *   ranges, nobody else could tell. The node therefore asks those it knows about each stranger, see
- *   [noteStranger] and [introduce].
+ * A founder that has no record yet belongs to the cluster as well. Otherwise the founders could not elect
+ * the first leader, without whom none of them can register.
  */
 internal class PeerDirectory(
-    private val founders: Set<String>,
+    private val identity: NodeIdentity,
     private val settings: Map<String, InetSocketAddress>,
-    private val contacts: Map<String, InetSocketAddress?>,
-    private val members: () -> JoinedMembers,
-    /** Nodes to ask whether this one still belongs to the cluster. This node does not listen to them. */
-    private val judges: () -> Map<String, InetSocketAddress?>,
-    private val nanoTime: () -> Long,
+    private val nodes: StoredNodeList,
+    private val knownPeers: KnownPeers,
 ) {
-    private val strangers = ConcurrentHashMap.newKeySet<String>()
-    private val introduced = ConcurrentHashMap<String, Introduction>()
+    /** The instances that this node refused without a proof. Each is logged once. */
+    private val doubted = ConcurrentHashMap.newKeySet<Long>()
 
-    /** The members of the ranges of this node. */
-    fun currentMembers(): Map<String, InetSocketAddress?> = members().members.addresses.let { current -> current.mapValues { (id, _) -> addressOf(id, current) } }
+    /** Everyone who belongs to the cluster, this node included. */
+    fun members(): Set<String> = nodes.current.let { it.activeIds + unregisteredFounders(it) }
 
-    fun membersForTraffic(): Set<String> = idsForTraffic(members())
-
-    /** Everyone to connect to. */
-    fun reachableNodes(): Map<String, InetSocketAddress?> {
-        val current = members()
-        val now = nanoTime()
-        introduced.entries.removeIf { (id, introduction) -> id in current.members.all || now - introduction.confirmedAt > TimeUnit.SECONDS.toNanos(INTRODUCTION_SECONDS) }
-
-        return judges() + idsForTraffic(current).associateWith { addressOf(it, current.members.addresses) }
-    }
+    /** Everyone to connect to. An address is missing only if this node was never told one. */
+    fun reachableNodes(): Map<String, InetSocketAddress?> = (members() - identity.nodeId).associateWith(::addressOf)
 
     fun reachableAddress(id: String): InetSocketAddress? {
-        val current = members()
+        val list = nodes.current
+        val belongs = list[id]?.isRemoved?.not() ?: (id in identity.members)
 
-        return if (id in idsForTraffic(current)) addressOf(id, current.members.addresses) else null
+        return if (belongs) addressOf(id) else null
     }
+
+    /** Where the founders are, for a node that joins. */
+    fun founderAddresses(): Map<String, InetSocketAddress?> = identity.members.associateWith(::addressOf)
 
     /**
-     * Remembers a sender that this node does not take for a member. A founder was in the ranges from the start
-     * and never comes back under its ID, so the ranges are right about it.
+     * Decides whether this node takes messages from [instanceId] of [sender]. It remembers the first instance
+     * of a founder that has no record yet before it answers.
      */
-    fun noteStranger(id: String) {
-        if (id !in founders) strangers += id
+    fun admit(sender: String, instanceId: Long): Refusal {
+        val record = nodes.current[sender]
+        val firstMet = if (record == null && sender in identity.members) knownPeers.remember(sender, instanceId) else null
+        val standing = peerStanding(instanceId, record, firstMet)
+
+        if (standing == Refusal.OTHER_INSTANCE && record == null && doubted.add(instanceId)) {
+            logger.error(
+                "node {} refuses {}, which came back with another data directory before it was registered. It has lost its data, so replace it by a new node",
+                identity.nodeId, sender,
+            )
+        }
+
+        return standing
     }
 
-    /** Returns the strangers since the last call. */
-    fun takeStrangers(): Set<String> = strangers.toSet().also(strangers::removeAll)
+    private fun unregisteredFounders(list: NodeList): List<String> = identity.members.filter { list[it] == null }
 
-    /** Those that this node accepts only because others know them. They need to be confirmed from time to time. */
-    fun introducedNodes(): Set<String> = introduced.keys.toSet()
-
-    /**
-     * Accepts those of the [asked] strangers that [describer] has [described] as members, until a range of this node
-     * has them. An introduced node cannot confirm itself or others.
-     */
-    fun introduce(describer: String, asked: Set<String>, described: Map<String, InetSocketAddress?>) {
-        if (describer !in knownIds(members())) return
-
-        val now = nanoTime()
-        for ((id, address) in described) if (id in asked && address != null) introduced[id] = Introduction(address, now)
-    }
-
-    private fun idsForTraffic(current: JoinedMembers): Set<String> {
-        val known = knownIds(current)
-
-        return if (introduced.isEmpty()) known else known + introduced.keys
-    }
-
-    private fun knownIds(current: JoinedMembers): Set<String> = if (current.areComplete) current.members.all else current.members.all + contacts.keys
-
-    private fun addressOf(id: String, current: Map<String, InetSocketAddress?>): InetSocketAddress? =
-        settings[id] ?: current[id] ?: introduced[id]?.address ?: contacts[id]
-
-    private class Introduction(val address: InetSocketAddress, val confirmedAt: Long)
+    private fun addressOf(id: String): InetSocketAddress? = settings[id] ?: nodes.current[id]?.address ?: identity.founderAddresses[id]
 }

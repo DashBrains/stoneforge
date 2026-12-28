@@ -54,8 +54,7 @@ internal class MembersChanges(private val node: RaftNode, private val local: Loc
     /** MicroRaft refuses the change if the members are no longer those of the entry at [membersIndex]. */
     private fun take(step: ReplacementStep, membersIndex: Long, result: CompletableFuture<ReplacementStep>) {
         val (member, mode) = when (step) {
-            is ReplacementStep.AddLearner -> NodeId(step.nodeId, step.address) to MembershipChangeMode.ADD_LEARNER
-            // MicroRaft keeps the address that the learner came with.
+            is ReplacementStep.AddLearner -> NodeId(step.nodeId) to MembershipChangeMode.ADD_LEARNER
             is ReplacementStep.Promote -> NodeId(step.nodeId) to MembershipChangeMode.ADD_OR_PROMOTE_TO_FOLLOWER
             is ReplacementStep.Remove -> NodeId(step.nodeId) to MembershipChangeMode.REMOVE_MEMBER
             is ReplacementStep.Wait, is ReplacementStep.Refused, is ReplacementStep.NotReplaced, ReplacementStep.Done -> return result.finish(step)

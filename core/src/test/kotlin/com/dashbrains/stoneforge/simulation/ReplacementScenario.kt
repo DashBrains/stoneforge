@@ -37,13 +37,17 @@ internal fun SimulatedCluster.finish(replacement: SimulatedReplacement) = assert
 
 /** Checks that all nodes hold every range with the same data and agree on who keeps it. */
 internal fun SimulatedCluster.requireFullCopies(keys: Collection<Bytes>) {
-    val hasSettled = { runningNodes.map { it.appliedIndexes }.toSet().size == 1 }
-    assertTrue(loop.runUntil(30_000, hasSettled), "the nodes differ: ${runningNodes.map { it.id to it.appliedIndexes }}")
+    val ids = nodeIds.toSet()
+    // A change of the members does not count as an applied entry, so a node can still lack one with the same indexes.
+    val hasSettled = {
+        runningNodes.map { it.appliedIndexes to it.replicas.cluster.appliedIndex }.toSet().size == 1 &&
+            runningNodes.all { node -> node.membership.nodes.activeIds == ids && (node.replicas.all + node.replicas.cluster).all { it.committedMembers.voting == ids } }
+    }
+    assertTrue(loop.runUntil(30_000, hasSettled), "the nodes differ: ${runningNodes.map { listOf(it.id, it.appliedIndexes, it.membership.nodes, (it.replicas.all + it.replicas.cluster).map { replica -> replica.committedMembers }) }}")
 
     assertEquals(founders.size, runningNodes.size)
     for (node in runningNodes) {
-        assertEquals(nodeIds.toSet(), node.replicas.members().keys, "members on ${node.id}")
-        for (replica in node.replicas.all) {
+        for (replica in node.replicas.all + node.replicas.cluster) {
             assertEquals(nodeIds.toSet(), replica.committedMembers.voting, "voters of ${replica.range.label} on ${node.id}")
             assertEquals(nodeIds.toSet(), replica.effectiveMembers.all, "members of ${replica.range.label} on ${node.id}")
         }

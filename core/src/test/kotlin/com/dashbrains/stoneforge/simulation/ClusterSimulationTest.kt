@@ -46,7 +46,9 @@ class ClusterSimulationTest {
             assertEquals(run.nodeIds.size, run.finalIndexes.size, "seed ${run.seed}: a node stopped by itself")
             assertEquals(1, run.finalIndexes.toSet().size, "seed ${run.seed}: replicas did not catch up: ${run.finalIndexes}")
             assertEquals(1, run.finalStates.toSet().size, "seed ${run.seed}: replicas hold different data")
-            assertEquals(setOf(GroupMembers(all = run.nodeIds, voting = run.nodeIds)), run.finalMembers, "seed ${run.seed}: not every node keeps every range")
+            val complete = GroupMembers(all = run.nodeIds, voting = run.nodeIds)
+            assertEquals(emptyMap(), run.finalMembers.filterValues { it != complete }, "seed ${run.seed}: not every node keeps every range")
+            assertEquals(run.nodeIds, run.finalLists.single().activeIds, "seed ${run.seed}: the list has other nodes")
         }
 
         val acknowledged = runs.sumOf { run -> run.history.count { it.end != null } }
@@ -64,9 +66,11 @@ class ClusterSimulationTest {
         val automaticSplits = runs.sumOf { run -> run.automaticSplits.count { it.end != null } }
         val missedSplits = runs.sumOf { it.missedSplitTransferCount }
         val replacements = runs.mapNotNull { it.replacement }
+        val returns = replacements.count { it.returned }
+        val clusterTransfers = runs.sumOf { it.clusterTransferCount }
         val replacementsDuringFaults = replacements.count { it.wasDoneDuringFaults }
         val rangesLedByNewNodes = replacements.sumOf { it.ledRanges }
-        println("simulated $seedCount seeds: $acknowledged acknowledged calls, $unknown unknown outcomes, $weakReads weak reads, $crashes crashes, $streamBreaks broken streams, $transfers data transfers, $splits splits ($automaticSplits acknowledged automatic proposals), $repeatedSplits repeated splits, $missedSplits transfers after a missed split, $leadershipTransfers leadership transfers during faults, ${replacements.size} replaced nodes ($replacementsDuringFaults of them during faults), $rangesLedByNewNodes ranges led by a new node at the end")
+        println("simulated $seedCount seeds: $acknowledged acknowledged calls, $unknown unknown outcomes, $weakReads weak reads, $crashes crashes, $streamBreaks broken streams, $transfers data transfers, $splits splits ($automaticSplits acknowledged automatic proposals), $repeatedSplits repeated splits, $missedSplits transfers after a missed split, $leadershipTransfers leadership transfers during faults, ${replacements.size} replaced nodes ($replacementsDuringFaults of them during faults, $returns came back), $clusterTransfers transfers of the list of nodes, $rangesLedByNewNodes ranges led by a new node at the end")
         assertTrue(acknowledged > seedCount * 50, "too few calls succeeded to prove anything: $acknowledged")
         assertTrue(weakReads > seedCount * 10, "too few weak reads succeeded to prove anything: $weakReads")
         assertTrue(crashes > seedCount, "too few crashes to prove anything: $crashes")
@@ -80,6 +84,7 @@ class ClusterSimulationTest {
             assertTrue(repeatedSplits >= seedCount, "too few splits at a key where a range starts already: $repeatedSplits")
             assertTrue(missedSplits * 5 >= seedCount, "too few nodes fetched the data of a range that was split meanwhile: $missedSplits")
             assertTrue(replacementsDuringFaults * 5 >= seedCount, "too few nodes were replaced during faults to prove anything: $replacementsDuringFaults")
+            assertTrue(returns * 5 >= seedCount, "too few replaced nodes came back to prove anything: $returns")
             assertTrue(rangesLedByNewNodes * 5 >= seedCount, "too few ranges have a new node as their leader: $rangesLedByNewNodes")
         }
     }

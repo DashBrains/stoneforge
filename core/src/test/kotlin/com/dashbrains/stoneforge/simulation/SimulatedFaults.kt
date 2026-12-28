@@ -51,6 +51,6 @@ internal class SimulatedFaults(private val cluster: SimulatedCluster) {
 
         cluster.crash(id)
         crashCount++
-        loop.after(100 + random.nextLong(4_000)) { if (active) cluster.start(id) }
+        loop.after(100 + random.nextLong(4_000)) { if (active && cluster.node(id) == null) cluster.start(id) }
     }
 }

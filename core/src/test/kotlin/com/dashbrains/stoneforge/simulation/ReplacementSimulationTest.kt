@@ -6,6 +6,7 @@ import com.dashbrains.stoneforge.raft.Replacement
 import com.dashbrains.stoneforge.raft.ReplacementStep
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.range.NodeReplacement
+import com.dashbrains.stoneforge.storage.KeyRange
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Files
 import java.nio.file.Path
@@ -37,9 +38,8 @@ class ReplacementSimulationTest {
         val replacement = cluster.replace(dead, "n4")
         cluster.finish(replacement)
 
-        val address = cluster.addressOf("n4")
-        val expected = listOf(ReplacementStep.AddLearner("n4", address), ReplacementStep.Remove(dead), ReplacementStep.Promote("n4"))
-        for (range in cluster.runningNodes.first().replicas.ranges) assertEquals(expected, replacement.stepsIn(range.id), range.label)
+        val expected = listOf(ReplacementStep.AddLearner("n4"), ReplacementStep.Remove(dead), ReplacementStep.Promote("n4"))
+        for (range in cluster.runningNodes.first().replicas.ranges + KeyRange.CLUSTER) assertEquals(expected, replacement.stepsIn(range.id), range.label)
         assertEquals(3, cluster.dataTransfers.size, "not every range came by itself: ${cluster.dataTransfers}")
         cluster.requireFullCopies(keys)
         for (id in cluster.nodeIds) {
@@ -57,7 +57,6 @@ class ReplacementSimulationTest {
             val dead = cluster.loseLeader()
             val new = "n6"
             cluster.join(new)
-            val firstRange = cluster.ranges.single()
             val leader = cluster.awaitLeader()
             val host = cluster.runningNodes.first { it != leader && it.id != new }
             assertTrue(cluster.loop.runUntil(5_000) { host.replica.leaderId == leader.id })
@@ -75,16 +74,16 @@ class ReplacementSimulationTest {
             NodeReplacement(
                 nodeId = host.id,
                 founders = cluster.founders.toSet(),
-                members = { host.replicas.members().keys },
-                hasMet = { false },
-                ranges = { host.replicas.all },
+                nodes = { host.membership.nodes },
+                ranges = { listOf(host.replicas.cluster) + host.replicas.all },
                 problemWith = { CompletableFuture.completedFuture(null) },
+                remove = host.membership.registry::remove,
                 isStopping = { host.replicas.isStopping },
                 executor = host.executor,
                 clock = cluster.loop.clock,
             ).use { driver ->
-                val result = driver.start(dead, new, cluster.addressOf(new)) { progress += it }
-                assertTrue(cluster.loop.runUntil(20_000) { "range ${firstRange.label}: added $new as a learner" in progress }, "$progress")
+                val result = driver.start(dead, new) { progress += it }
+                assertTrue(cluster.loop.runUntil(20_000) { "range 0: added $new as a learner" in progress }, "$progress")
 
                 val crashed = cluster.runningNodes.first { it != host && it != leader && it.id != new }.id
                 cluster.crash(crashed)
@@ -112,8 +111,8 @@ class ReplacementSimulationTest {
         val dead = cluster.loseLeader()
         val leader = cluster.awaitLeader()
         val sender = cluster.runningNodes.single { it != leader }
-        val earlier = Replacement(dead, "n4", cluster.addressOf("n4"))
-        val later = Replacement(dead, "n5", cluster.addressOf("n5"))
+        val earlier = Replacement(dead, "n4")
+        val later = Replacement(dead, "n5")
         val delayed = ReplicaMessage.ReplacementRequest(1, earlier, membersIndex = 0)
 
         assertIs<ReplacementStep.AddLearner>(cluster.await(leader.replica.advance(later)))
@@ -122,9 +121,54 @@ class ReplacementSimulationTest {
         assertFalse(cluster.loop.runUntil(2_000) { later.new !in leader.replica.effectiveMembers.all })
     }
 
-    /** Shows why the new node needs an ID of its own. One disk is lost for good, and one node restarts once. */
+    /** Shows what the list and the known peers protect from. One disk is lost for good, and one node restarts once. */
     @Test
-    fun `an empty node with the old ID loses an acknowledged write`() = withCluster { cluster ->
+    fun `an empty node with the old ID loses an acknowledged write if nobody refuses it`() = withCluster { cluster ->
+        cluster.admitsEveryone = true
+        bringBackEmpty(cluster)
+
+        // The two nodes elect one of them, although neither has the write. Its place in the log gets another entry.
+        val failure = assertFailsWith<AssertionError> { cluster.loop.runFor(10_000) }
+        assertTrue(failure.message.orEmpty().contains("another node held"), "failed for another reason: $failure")
+    }
+
+    /** The one node that is left is no majority, so the cluster waits for the leader and its data. */
+    @Test
+    fun `an empty node with the old ID stops as soon as another node shows it the list`() = withCluster { cluster ->
+        cluster.awaitRegistration()
+        val (leader, lost) = bringBackEmpty(cluster)
+        cluster.loop.runFor(5_000)
+        assertTrue(checkNotNull(cluster.node(lost)).replicas.stopped.isDone, "the empty node goes on")
+
+        cluster.start(leader)
+        assertEquals(bytes("value"), cluster.awaitCall { it.store.get(bytes("a")) })
+    }
+
+    /** No list says which instance is the right one yet. Only the node that met the first one knows. */
+    @Test
+    fun `an empty node with the old ID gets nowhere before anyone is registered`() = withCluster { cluster ->
+        cluster.isRegistrationPaused = true
+        val (leader, lost) = bringBackEmpty(cluster)
+        cluster.loop.runFor(10_000)
+        val empty = checkNotNull(cluster.node(lost))
+        assertTrue(empty.isRunning, "nothing proves that it has lost its data")
+
+        cluster.start(leader)
+        assertEquals(bytes("value"), cluster.awaitCall { it.store.get(bytes("a")) })
+        cluster.isRegistrationPaused = false
+        cluster.loop.runFor(10_000)
+        assertEquals(setOf(leader), cluster.runningNodes.map { it.id }.toSet() intersect setOf(leader, lost))
+        for (node in cluster.runningNodes) assertEquals(cluster.nodeIds.toSet(), node.membership.nodes.activeIds, "the empty node registered")
+
+        cluster.join("n4")
+        cluster.finish(cluster.replace(lost, "n4"))
+        cluster.loop.runFor(5_000)
+        assertTrue(empty.replicas.stopped.isDone, "the empty node goes on after its removal")
+        cluster.requireFullCopies(listOf(bytes("a")))
+    }
+
+    /** Returns the leader that is down and the node that came back without its data. The write of `a` was acknowledged before. */
+    private fun bringBackEmpty(cluster: SimulatedCluster): Pair<String, String> {
         val leader = cluster.awaitLeader().id
         val (lost, behind) = cluster.nodeIds - leader
         cluster.isolate(setOf(behind))
@@ -134,12 +178,10 @@ class ReplacementSimulationTest {
         cluster.crash(leader)
         // What the leader sent to the isolated node gets lost.
         cluster.loop.runFor(100)
-        cluster.join(lost)
+        cluster.startOutside(lost)
         cluster.heal()
 
-        // The two nodes elect one of them, although neither has the write. Its place in the log gets another entry.
-        val failure = assertFailsWith<AssertionError> { cluster.loop.runFor(10_000) }
-        assertTrue(failure.message.orEmpty().contains("another node held"), "failed for another reason: $failure")
+        return leader to lost
     }
 
     @Test
@@ -194,8 +236,9 @@ class ReplacementSimulationTest {
             cluster.join("n4")
             cluster.finish(cluster.replace(old, "n4"))
 
-            val replicas = checkNotNull(cluster.node(old)).replicas.all
-            assertTrue(replicas.all { old in it.effectiveMembers.voting }, "the old node has its own removal in its log")
+            val replicas = checkNotNull(cluster.node(old)).replicas
+            assertTrue(replicas.all.all { old in it.effectiveMembers.voting }, "the old node has its own removal in its log")
+            assertTrue(cluster.loop.runUntil(3_000, replicas.stopped::isDone), "the old node goes on")
             cluster.lose(old)
             cluster.requireFullCopies(keys)
         }
@@ -214,7 +257,7 @@ class ReplacementSimulationTest {
             cluster.loop.runFor(60_000)
             wrong.isPaused = true
 
-            assertEquals<List<Any>>(listOf(ReplacementStep.AddLearner("n4", cluster.addressOf("n4"))), wrong.steps.map { it.second })
+            assertEquals<List<Any>>(listOf(ReplacementStep.AddLearner("n4")), wrong.steps.map { it.second })
             cluster.finish(cluster.replace(dead, "n4"))
             cluster.requireFullCopies(keys)
         }
@@ -234,16 +277,13 @@ class ReplacementSimulationTest {
         cluster.loop.runFor(60_000)
 
         assertEquals(before, leads(), "the old node caused an election")
-        val old = checkNotNull(cluster.node(dead)).store
-        val strong = old.get(keys.first())
-        cluster.loop.runUntil(9_000, strong::isDone)
-        assertTrue(strong.isCompletedExceptionally, "the old node answered a strong read")
-        // Nothing in the log tells it that it was removed, so it goes on serving outdated data.
-        assertTrue(old.get(keys.first(), Consistency.EVENTUAL).join() != null)
+        val old = checkNotNull(cluster.node(dead))
+        assertTrue(old.replicas.stopped.isDone, "nobody told the old node that it was removed")
+        assertTrue(old.store.get(keys.first(), Consistency.EVENTUAL).isCompletedExceptionally, "the old node serves outdated data")
     }
 
     @Test
-    fun `a second new node takes over when the first one is lost before it is done`() = (0..2).toList().parallelStream().forEach { stepNumber ->
+    fun `a second new node takes over when the first one is lost before it is done`() = (0..5).toList().parallelStream().forEach { stepNumber ->
         withCluster { cluster ->
             val keys = cluster.splitAndFill()
             val dead = cluster.loseLeader()
@@ -267,6 +307,8 @@ class ReplacementSimulationTest {
                 val again = cluster.replace(old, "n5")
                 cluster.loop.runFor(30_000)
                 again.isPaused = true
+                // The real replacement does this as well when it finds ranges that neither of its two nodes keeps.
+                cluster.awaitCall { it.membership.registry.remove(old) }
             }
             cluster.requireFullCopies(keys)
         }

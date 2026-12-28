@@ -1,51 +1,44 @@
 package com.dashbrains.stoneforge.network
 
 import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
+import com.dashbrains.stoneforge.storage.ClusterNode
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
 class PeerStandingTest {
-    private val founders = setOf("n1", "n2", "n3")
+
+    private val active = ClusterNode("n2", address = null, instanceId = 19)
 
     @Test
-    fun `a known member and an unmet member can send`() {
-        assertEquals(Refusal.NONE, standing("n2", founders, known = 19))
-        assertEquals(Refusal.NONE, standing("n2", founders, known = null))
+    fun `a node with a record can send`() {
+        assertEquals(Refusal.NONE, peerStanding(19, active, firstMet = null))
     }
 
     @Test
-    fun `a node that lags does not recognize a new member yet`() {
-        assertEquals(Refusal.UNKNOWN, standing("recent", founders, known = null))
+    fun `a founder without a record can send as the instance that was met first`() {
+        assertEquals(Refusal.NONE, peerStanding(19, record = null, firstMet = 19))
+        assertEquals(Refusal.OTHER_INSTANCE, peerStanding(20, record = null, firstMet = 19))
     }
 
     @Test
-    fun `a former founder and a member met after founding are removed`() {
-        val current = setOf("n1", "n2", "n4")
-        assertEquals(Refusal.REMOVED, standing("n3", current, known = null))
-        assertEquals(Refusal.REMOVED, standing("past", current, known = 19))
+    fun `nobody else can send without a record`() {
+        assertEquals(Refusal.UNKNOWN, peerStanding(19, record = null, firstMet = null))
     }
 
     @Test
-    fun `a wiped member has another instance even under the same ID`() {
-        assertEquals(Refusal.OTHER_INSTANCE, standing("n3", founders, known = 44))
+    fun `a wiped node has another instance even under the same ID`() {
+        assertEquals(Refusal.OTHER_INSTANCE, peerStanding(20, active, firstMet = null))
+    }
+
+    /** An instance that was met before the registration can be the one that then got lost. */
+    @Test
+    fun `the record counts and not the instance that was met first`() {
+        assertEquals(Refusal.NONE, peerStanding(19, active, firstMet = 20))
+        assertEquals(Refusal.OTHER_INSTANCE, peerStanding(20, active, firstMet = 20))
     }
 
     @Test
-    fun `a node replaced in one range remains a member while another range has it`() {
-        val firstRange = setOf("n1", "n2", "n4")
-        val secondRange = founders
-
-        assertEquals(Refusal.NONE, standing("n3", firstRange + secondRange, known = 19))
+    fun `a removed node cannot send, whatever its data directory is`() {
+        for (instance in listOf(19L, 20L)) assertEquals(Refusal.REMOVED, peerStanding(instance, active.copy(isRemoved = true), firstMet = 19))
     }
-
-    @Test
-    fun `a new node can hear from a leader in its contacts who was not a founder`() {
-        val bootstrapContacts = setOf("n1", "n2", "newLeader")
-
-        assertEquals(Refusal.NONE, standing("newLeader", bootstrapContacts, known = null))
-        assertEquals(Refusal.REMOVED, standing("n3", bootstrapContacts, known = null))
-    }
-
-    private fun standing(sender: String, members: Set<String>, known: Long?): Refusal =
-        peerStanding(sender, instanceId = 19, members = members, founders = founders, knownInstance = known)
 }

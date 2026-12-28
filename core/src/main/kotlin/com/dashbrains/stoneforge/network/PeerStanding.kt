@@ -1,17 +1,15 @@
 package com.dashbrains.stoneforge.network
 
 import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
+import com.dashbrains.stoneforge.storage.ClusterNode
 
-/** The caller includes bootstrap contacts in [members] only while the node has received no data. */
-internal fun peerStanding(
-    sender: String,
-    instanceId: Long,
-    members: Set<String>,
-    founders: Set<String>,
-    knownInstance: Long?,
-): Refusal = when {
-    sender in members && (knownInstance == null || knownInstance == instanceId) -> Refusal.NONE
-    sender in members -> Refusal.OTHER_INSTANCE
-    sender in founders || knownInstance != null -> Refusal.REMOVED
-    else -> Refusal.UNKNOWN
+/**
+ * Judges a sender by its [record] in the list of nodes. The [firstMet] instance counts only without a record,
+ * and only a founder can have one then.
+ */
+internal fun peerStanding(instanceId: Long, record: ClusterNode?, firstMet: Long?): Refusal = when {
+    record != null && record.isRemoved -> Refusal.REMOVED
+    record == null && firstMet == null -> Refusal.UNKNOWN
+    instanceId != (record?.instanceId ?: firstMet) -> Refusal.OTHER_INSTANCE
+    else -> Refusal.NONE
 }

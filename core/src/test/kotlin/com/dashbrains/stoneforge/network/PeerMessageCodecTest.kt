@@ -21,7 +21,9 @@ import com.dashbrains.stoneforge.raft.snapshotOffer
 import com.dashbrains.stoneforge.raft.testMembers
 import com.dashbrains.stoneforge.raft.toGroupMembers
 import com.dashbrains.stoneforge.raft.toView
+import com.dashbrains.stoneforge.storage.ClusterNode
 import com.dashbrains.stoneforge.storage.GroupMembers
+import com.dashbrains.stoneforge.storage.NodeList
 import com.dashbrains.stoneforge.storage.StatePart
 import com.google.protobuf.ByteString
 import io.microraft.MembershipChangeMode
@@ -42,7 +44,7 @@ class PeerMessageCodecTest {
     private val models = DefaultRaftModelFactory()
     private val sender = NodeId("n1")
     private val key = Bytes.ofUtf8("key")
-    private val members = GroupMembers(mapOf("n1" to null, "n4" to InetSocketAddress.createUnresolved("n4.example", 7_000)), voting = setOf("n1"))
+    private val members = GroupMembers(setOf("n1", "n4"), voting = setOf("n1"))
 
     @Test
     fun `keeps every field of a Raft message`() {
@@ -140,9 +142,8 @@ class PeerMessageCodecTest {
         assertEquals(messages, messages.map(::overTheNetwork))
     }
 
-    /** Two lists of members are equal even if their addresses differ, so this compares those by themselves. */
     @Test
-    fun `keeps the addresses of the members`() {
+    fun `keeps the members wherever they travel`() {
         val change = LogOperation.MembersChange(members, "n4", MembershipChangeMode.ADD_LEARNER)
         val entry = models.createLogEntryBuilder().setIndex(10).setTerm(3).setOperation(change).build()
         val append = models.createAppendEntriesRequestBuilder().setGroupId(raftGroupId(1)).setSender(sender).setTerm(4).setPreviousLogTerm(2)
@@ -161,7 +162,6 @@ class PeerMessageCodecTest {
         assertEquals(change, receivedChange)
         for (received in listOf(receivedChange.result, receivedOffer.groupMembersView.toGroupMembers(), receivedData.part.firstMembers)) {
             assertEquals(members, received)
-            assertEquals(members.addresses, received?.addresses)
         }
     }
 
@@ -185,10 +185,9 @@ class PeerMessageCodecTest {
 
     @Test
     fun `keeps the request and every possible answer to a replacement step`() {
-        val address = InetSocketAddress.createUnresolved("2001:db8::4", 7_000)
-        val request = ReplicaMessage.ReplacementRequest(27, Replacement("n3", "n4", address), membersIndex = 60)
+        val request = ReplicaMessage.ReplacementRequest(27, Replacement("n3", "n4"), membersIndex = 60)
         val steps = listOf(
-            ReplacementStep.AddLearner("n4", address),
+            ReplacementStep.AddLearner("n4"),
             ReplacementStep.Promote("n4"),
             ReplacementStep.Remove("n3"),
             ReplacementStep.Wait("n4 does not have the data yet"),
@@ -229,6 +228,20 @@ class PeerMessageCodecTest {
         val unknown = PeerMessage.getDefaultInstance()
 
         assertFailsWith<IllegalArgumentException> { PeerMessageCodec.decode("n1", unknown) }
+    }
+
+    @Test
+    fun `keeps every field of a list of nodes and tells it from the messages of replicas`() {
+        val nodes = listOf(
+            ClusterNode("n1", InetSocketAddress.createUnresolved("2001:db8::4", 7_000), instanceId = -1),
+            ClusterNode("n2", address = null, instanceId = 0, isRemoved = true),
+        )
+        val message = NodeMessage.Nodes(NodeList(Long.MAX_VALUE, nodes.associateBy { it.id }))
+        val encoded = PeerMessage.parseFrom(NodeMessageCodec.encode(message).toByteArray())
+
+        assertEquals(message, NodeMessageCodec.decode(encoded))
+        assertEquals(null, NodeMessageCodec.decode(PeerMessageCodec.encode(0, ReplicaMessage.DataExpired(1))))
+        assertFailsWith<IllegalArgumentException> { PeerMessageCodec.decode("n1", encoded) }
     }
 
     private fun overTheNetwork(message: ReplicaMessage): ReplicaMessage =

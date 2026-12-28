@@ -105,7 +105,7 @@ class NodeReplicasTest {
     fun `drops a message for a range that the node does not have`() = runNode(directory.resolve("data")) { _, replicas ->
         val handled = AtomicInteger()
 
-        for (unknown in listOf(0L, ranges.size + 1L)) replicas.receive("n2", unknown, ReplicaMessage.DataExpired(1), handled::incrementAndGet)
+        for (unknown in listOf(-1L, ranges.size + 1L)) replicas.receive("n2", unknown, ReplicaMessage.DataExpired(1), handled::incrementAndGet)
 
         assertEquals(2, handled.get(), "the messages would take up memory forever")
         assertEquals(false, replicas.stopped.isDone)

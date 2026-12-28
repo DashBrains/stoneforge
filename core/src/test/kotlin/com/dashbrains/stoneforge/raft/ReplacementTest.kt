@@ -1,7 +1,6 @@
 package com.dashbrains.stoneforge.raft
 
 import com.dashbrains.stoneforge.storage.GroupMembers
-import java.net.InetSocketAddress
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -9,8 +8,7 @@ import kotlin.test.assertIs
 
 class ReplacementTest {
 
-    private val address = InetSocketAddress.createUnresolved("n4.example", 7_000)
-    private val replacement = Replacement("n3", "n4", address)
+    private val replacement = Replacement("n3", "n4")
 
     private fun nextStep(
         voting: String,
@@ -19,10 +17,8 @@ class ReplacementTest {
         caughtUp: String = "n1 n2 n4",
         answering: String = "n1 n2 n4",
         voterCount: Int = 3,
-        newAddress: InetSocketAddress? = address,
     ): ReplacementStep {
-        val addresses = (ids(voting) + ids(learners)).associateWith { if (it == "n4") newAddress else null }
-        val members = GroupMembers(addresses, voting = ids(voting))
+        val members = GroupMembers(ids(voting) + ids(learners), voting = ids(voting))
 
         return replacement.nextStep(LeaderView(members, GroupMembers(ids(first), ids(first)), voterCount, ids(caughtUp), ids(answering)))
     }
@@ -31,7 +27,7 @@ class ReplacementTest {
 
     @Test
     fun `the new node learns, the old one leaves, the new one votes`() {
-        assertEquals(ReplacementStep.AddLearner("n4", address), nextStep("n1 n2 n3"))
+        assertEquals(ReplacementStep.AddLearner("n4"), nextStep("n1 n2 n3"))
         assertEquals(ReplacementStep.Remove("n3"), nextStep("n1 n2 n3", "n4"))
         assertEquals(ReplacementStep.Promote("n4"), nextStep("n1 n2", "n4"))
         assertEquals(ReplacementStep.Done, nextStep("n1 n2 n4"))
@@ -58,7 +54,7 @@ class ReplacementTest {
 
     @Test
     fun `a range that was split while a voter was missing gets the new node`() {
-        assertEquals(ReplacementStep.AddLearner("n4", address), nextStep("n1 n2", first = "n1 n2"))
+        assertEquals(ReplacementStep.AddLearner("n4"), nextStep("n1 n2", first = "n1 n2"))
     }
 
     /** The other node can be dead as well, so the caller has to know that the new node did not come here. */
@@ -69,19 +65,9 @@ class ReplacementTest {
     }
 
     @Test
-    fun `a learner with a wrong address leaves and comes back with the right one`() {
-        val wrong = InetSocketAddress.createUnresolved("n4.example", 7_001)
-
-        assertEquals(ReplacementStep.Remove("n4"), nextStep("n1 n2 n3", "n4", newAddress = wrong))
-        assertEquals(ReplacementStep.Remove("n4"), nextStep("n1 n2", "n4", newAddress = wrong))
-        assertIs<ReplacementStep.Refused>(nextStep("n1 n2 n4", newAddress = wrong))
-        assertEquals(ReplacementStep.Remove("n3"), nextStep("n1 n2 n3", "n4", newAddress = null), "an unknown address is not a wrong one")
-    }
-
-    @Test
     fun `two voters cannot replace each other`() {
         assertIs<ReplacementStep.Refused>(nextStep("n1 n3 n4"))
-        assertFailsWith<IllegalArgumentException> { Replacement("n3", "n3", address) }
+        assertFailsWith<IllegalArgumentException> { Replacement("n3", "n3") }
     }
 
     /** It voted once and may have lost the memory of that with its disk. MicroRaft refuses such a node for the same reason. */

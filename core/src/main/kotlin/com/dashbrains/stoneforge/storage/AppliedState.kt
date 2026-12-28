@@ -27,7 +27,7 @@ internal const val MAX_ANSWER_BYTES = 1024 * 1024
 internal const val FIRST_SPLIT_INDEX = 1L
 
 /**
- * The user data of one range, produced by applying the replicated log of that range in order. It
+ * The data of one range, produced by applying the replicated log of that range in order. It
  * never touches a key outside the range.
  *
  * The index of the last applied entry is written in the same batch as its changes. After a
@@ -41,7 +41,11 @@ internal class AppliedState(
     range: KeyRange,
     /** Gets the ranges that take over keys of this one. Calls for these keys can come as soon as it returns, and no read of this range runs meanwhile. */
     private val onRangesAdded: (List<KeyRange>) -> Unit = {},
+    /** Runs on the thread that changes the data, after each write that had an effect and after each replacement. */
+    private val onDataChanged: (AppliedState) -> Unit = {},
 ) {
+
+    private val data = database.dataOf(range)
 
     /** Its end changes only while no read runs, and after [onRangesAdded]. Whoever sees the new end therefore also finds the new ranges. */
     @Volatile
@@ -56,6 +60,9 @@ internal class AppliedState(
     var appliedIndex: Long = ReadOptions().use { readAppliedIndex(database, range, it) }
         private set
 
+    /** Whether there is data that can be read. A node that joined later has none at first. */
+    val hasData: Boolean get() = appliedIndex != NO_DATA_INDEX && !isHalfReplaced
+
     /** Applies the entry at [index]. The caller must skip entries up to [appliedIndex]. */
     fun apply(index: Long, write: Write): WriteResult {
         check(write.keys.all { it in range }) { "a key lies outside range ${range.label}" }
@@ -64,11 +71,12 @@ internal class AppliedState(
         advanceTo(index) { batch ->
             if (failed == null) write.mutations.forEach { batch.add(it) }
         }
+        if (failed == null) onDataChanged(this)
 
         return if (failed == null) WriteResult.Applied else WriteResult.ConditionFailed(failed.key)
     }
 
-    /** Records that the entry at [index] is applied when it changes no user data. */
+    /** Records that the entry at [index] is applied when it changes no data. */
     fun applyEmpty(index: Long) = advanceTo(index) {}
 
     /**
@@ -111,7 +119,7 @@ internal class AppliedState(
         val entries = mutableListOf<Entry>()
         var size = 0L
 
-        database.rocks.newIterator(database.userData).use { iterator ->
+        database.rocks.newIterator(data).use { iterator ->
             iterator.seek(scan.start.toByteArray())
 
             while (iterator.isValid) {
@@ -158,7 +166,12 @@ internal class AppliedState(
         index: Long,
         following: List<ReceivedRange> = emptyList(),
         addRaftState: (WriteBatch, KeyRange) -> Unit = { _, _ -> },
-    ) = database.exclusively(range) {
+    ) {
+        database.exclusively(range) { replaceAndAdvance(file, index, following, addRaftState) }
+        onDataChanged(this)
+    }
+
+    private fun replaceAndAdvance(file: Path?, index: Long, following: List<ReceivedRange>, addRaftState: (WriteBatch, KeyRange) -> Unit) {
         // This node may have applied some of the splits meanwhile. It then has these ranges already.
         val missed = following.filter { it.start in range }
         val ends = missed.drop(1).map { it.start } + range.end
@@ -188,11 +201,11 @@ internal class AppliedState(
             RangeList.put(batch, database, range, isHalfReplaced = true)
 
             if (end != null) {
-                batch.deleteRange(database.userData, start, end)
+                batch.deleteRange(data, start, end)
             } else {
                 lastKey()?.let { lastKey ->
-                    batch.deleteRange(database.userData, start, lastKey)
-                    batch.delete(database.userData, lastKey)
+                    batch.deleteRange(data, start, lastKey)
+                    batch.delete(data, lastKey)
                 }
             }
 
@@ -201,7 +214,7 @@ internal class AppliedState(
     }
 
     /** The last key of the store, or `null` if it lies before this range. */
-    private fun lastKey(): ByteArray? = database.rocks.newIterator(database.userData).use { iterator ->
+    private fun lastKey(): ByteArray? = database.rocks.newIterator(data).use { iterator ->
         iterator.seekToLast()
         iterator.status()
 
@@ -215,7 +228,7 @@ internal class AppliedState(
         links.zip(files).forEach { (link, file) -> Files.createLink(link, file) }
 
         IngestExternalFileOptions().setMoveFiles(true).use { options ->
-            database.rocks.ingestExternalFile(database.userData, links.map(Path::toString), options)
+            database.rocks.ingestExternalFile(data, links.map(Path::toString), options)
         }
         links.forEach(Files::deleteIfExists)
     }
@@ -225,7 +238,7 @@ internal class AppliedState(
     private fun find(key: Bytes): Bytes? {
         requireOwn(key)
 
-        return database.rocks.get(database.userData, key.shared)?.let(Bytes::owning)
+        return database.rocks.get(data, key.shared)?.let(Bytes::owning)
     }
 
     private fun requireOwn(key: Bytes) {
@@ -275,8 +288,8 @@ internal class AppliedState(
         put(database.metadata, appliedIndexKeyOf(range), ByteBuffer.allocate(Long.SIZE_BYTES).putLong(index).array())
 
     private fun WriteBatch.add(mutation: Mutation) = when (mutation) {
-        is Mutation.Put -> put(database.userData, mutation.key.shared, mutation.value.shared)
-        is Mutation.Delete -> delete(database.userData, mutation.key.shared)
+        is Mutation.Put -> put(data, mutation.key.shared, mutation.value.shared)
+        is Mutation.Delete -> delete(data, mutation.key.shared)
     }
 
     companion object {

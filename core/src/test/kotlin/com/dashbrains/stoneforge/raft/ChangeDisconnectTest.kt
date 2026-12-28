@@ -4,7 +4,6 @@ import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
-import java.net.InetSocketAddress
 import java.util.concurrent.CompletableFuture
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -113,7 +112,7 @@ internal class ChangeDisconnectTest : FollowerTest() {
     fun `a split and a replacement step both become unknown when their stream breaks`() {
         val split = replica.split(key)
         assertIs<LogOperation.Split>(awaitRequest<ReplicaMessage.ChangeRequest>().change)
-        val step = replica.advance(Replacement("n3", "n4", InetSocketAddress.createUnresolved("new.example", 7_000)))
+        val step = replica.advance(Replacement("n3", "n4"))
         awaitRequest<ReplicaMessage.ReplacementRequest>()
 
         replica.connectionLost(leaderStream)

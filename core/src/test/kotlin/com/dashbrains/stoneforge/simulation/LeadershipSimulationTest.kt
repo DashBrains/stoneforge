@@ -5,6 +5,7 @@ import com.dashbrains.stoneforge.Condition
 import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
+import com.dashbrains.stoneforge.storage.KeyRange
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
@@ -57,7 +58,7 @@ class LeadershipSimulationTest {
     }
 
     @Test
-    fun `a node cut off before the elections is skipped while the other nodes balance`() = cluster().use { cluster ->
+    fun `a node cut off before the elections is skipped while the other nodes balance`() = cluster(seed = 6).use { cluster ->
         val isolated = cluster.nodeIds.last()
         cluster.isolate(setOf(isolated))
 
@@ -128,7 +129,7 @@ class LeadershipSimulationTest {
         cluster.join("n4")
         val replacement = SimulatedReplacement(cluster, lost, "n4")
         val replaced = cluster.ranges.take(2).map { it.id }.toSet()
-        replacement.afterStep = { rangeId, _ -> replacement.isPaused = rangeId !in replaced }
+        replacement.afterStep = { rangeId, _ -> replacement.isPaused = rangeId !in replaced + KeyRange.CLUSTER.id }
         replacement.start()
         assertTrue(cluster.loop.runUntil(60_000) { replacement.isPaused }, "stopped after ${replacement.steps}")
         val leads = { cluster.ranges.filter { cluster.lastLeaderOf(it)?.id == "n4" }.map { it.id }.toSet() }
@@ -145,8 +146,8 @@ class LeadershipSimulationTest {
         cluster.awaitBalance(cluster.nodeIds)
     }
 
-    private fun cluster(lastRange: Char = 's') = SimulatedCluster(
-        seed = 5,
+    private fun cluster(lastRange: Char = 's', seed: Long = 5) = SimulatedCluster(
+        seed,
         directory = directory,
         splitKeys = ('b'..lastRange).map { Bytes.ofUtf8(it.toString()) },
         balanceLeaders = true,

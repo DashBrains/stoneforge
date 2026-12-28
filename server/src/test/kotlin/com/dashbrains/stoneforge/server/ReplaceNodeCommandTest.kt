@@ -23,12 +23,12 @@ class ReplaceNodeCommandTest {
 
     @Test
     fun `prints the resume instructions, progress and success on stdout`() {
-        withAdmin({ _, _, _, report ->
+        withAdmin({ _, _, report ->
             report("Adding the new node.")
             report("Promoting the new node.")
             CompletableFuture.completedFuture(Unit)
         }) { address ->
-            val result = runCommand(address.text, "old", "new", "localhost:9001")
+            val result = runCommand(address.text, "old", "new")
 
             assertEquals(0, result.code)
             assertEquals(
@@ -46,11 +46,11 @@ class ReplaceNodeCommandTest {
 
     @Test
     fun `prints one error line and exits with one after a replacement failure`() {
-        withAdmin({ _, _, _, report ->
+        withAdmin({ _, _, report ->
             report("Adding the new node.")
             CompletableFuture.failedFuture(IllegalStateException("Replacement refused.\nUse a new ID."))
         }) { address ->
-            val result = runCommand(address.text, "old", "new", "localhost:9001")
+            val result = runCommand(address.text, "old", "new")
 
             assertEquals(1, result.code)
             assertEquals(
@@ -62,18 +62,19 @@ class ReplaceNodeCommandTest {
     }
 
     @Test
-    fun `prints usage and exits with two for a missing argument or invalid address`() {
+    fun `prints usage and exits with two for a wrong number of arguments or an invalid one`() {
         for (args in listOf(
-            arrayOf("localhost:9000", "old", "new"),
-            arrayOf("localhost", "old", "new", "localhost:9001"),
-            arrayOf("localhost:9000", "old", "new", "localhost:99999"),
-            arrayOf("localhost:9000", "old", "", "localhost:9001"),
+            arrayOf("localhost:9000", "old"),
+            arrayOf("localhost:9000", "old", "new", "localhost:9001"),
+            arrayOf("localhost", "old", "new"),
+            arrayOf("localhost:99999", "old", "new"),
+            arrayOf("localhost:9000", "old", ""),
         )) {
             val result = runCommand(*args)
 
             assertEquals(2, result.code)
             assertEquals(emptyList(), result.stdout)
-            assertContains(result.stderr, "Usage: server replace-node <admin host:port> <dead id> <new id> <new host:port>")
+            assertContains(result.stderr, "Usage: server replace-node <admin host:port> <dead id> <new id>")
         }
     }
 
@@ -85,7 +86,7 @@ class ReplaceNodeCommandTest {
             val command = launchServerProgram(
                 name = "replace-node",
                 directory = directory,
-                arguments = listOf("replace-node", "127.0.0.1:$port", "old", "new", "localhost:9001"),
+                arguments = listOf("replace-node", "127.0.0.1:$port", "old", "new"),
             )
             try {
                 command.awaitLine("Waiting for the new node to catch up.")
@@ -106,7 +107,7 @@ class ReplaceNodeCommandTest {
 
     @Test
     fun `the command exits when something else listens at the admin address`() = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { silent ->
-        val result = runCommand("127.0.0.1:${silent.localPort}", "old", "new", "localhost:9001")
+        val result = runCommand("127.0.0.1:${silent.localPort}", "old", "new")
 
         assertEquals(1, result.code)
         assertContains(result.stderr.single(), "did not answer within")
@@ -143,7 +144,7 @@ class ReplaceNodeCommandTest {
     private object PendingAdmin {
         @JvmStatic
         fun main(args: Array<String>) {
-            val server = serveAdmin(InetSocketAddress("127.0.0.1", 0)) { _, _, _, report ->
+            val server = serveAdmin(InetSocketAddress("127.0.0.1", 0)) { _, _, report ->
                 report("Waiting for the new node to catch up.")
                 CompletableFuture<Unit>()
             }

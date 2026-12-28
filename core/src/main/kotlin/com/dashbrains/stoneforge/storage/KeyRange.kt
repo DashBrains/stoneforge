@@ -17,6 +17,9 @@ internal data class KeyRange(val id: Long, val start: Bytes, val end: Bytes?) {
     /** The ID for logs and file names. */
     val label: String get() = labelOf(id)
 
+    /** Whether this is the internal range that holds the list of the nodes. Its keys are not those of the store. */
+    val isCluster: Boolean get() = id == CLUSTER.id
+
     operator fun contains(key: Bytes): Boolean = key >= start && isBefore(key, end)
 
     /** Where this range keeps [name] in the Raft log and the metadata. No range uses a key of another one. */
@@ -25,6 +28,9 @@ internal data class KeyRange(val id: Long, val start: Bytes, val end: Bytes?) {
     companion object {
         /** The only range of a store that is not split. */
         val ALL = KeyRange(id = 1, start = Bytes.EMPTY, end = null)
+
+        /** Holds the records of the nodes, in a column family of its own. It is never split. */
+        val CLUSTER = KeyRange(id = 0, start = Bytes.EMPTY, end = null)
 
         fun labelOf(id: Long): String = java.lang.Long.toUnsignedString(id)
 

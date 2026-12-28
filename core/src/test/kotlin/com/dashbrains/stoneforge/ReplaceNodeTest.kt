@@ -42,13 +42,13 @@ class ReplaceNodeTest {
         val hosts = running.filterKeys { it != "n4" }
         val (hostId, host) = awaitFollower(hosts)
         val progress = ConcurrentLinkedQueue<String>()
-        host.replaceNode("n3", "n4", newAddress) { progress += it }.get(60, TimeUnit.SECONDS)
+        host.replaceNode("n3", "n4") { progress += it }.get(60, TimeUnit.SECONDS)
 
-        for (rangeId in 1..3) assertTrue("range $rangeId: replacement is done" in progress, "$progress")
+        for (rangeId in 0..3) assertTrue("range $rangeId: replacement is done" in progress, "$progress")
         for (key in keys) assertEquals(value, answer(newNode.get(key)))
 
         val other = hosts.keys.single { it != hostId }
-        running.getValue(other).replaceNode("n3", "n4", newAddress).get(30, TimeUnit.SECONDS)
+        running.getValue(other).replaceNode("n3", "n4").get(30, TimeUnit.SECONDS)
         stop(other)
 
         val newValue = bytes("value after replacement")
@@ -59,22 +59,23 @@ class ReplaceNodeTest {
     }
 
     @Test
-    fun `a call waits for a node that does not run yet or runs somewhere else`() {
+    fun `a call waits for a node that has not joined yet or does not run`() {
         val founders = addresses.filterKeys { it in setOf("n1", "n2", "n3") }
         for (id in listOf("n1", "n2")) start(NodeOptions(id, founders, directory.resolve(id)))
         val host = running.getValue("n1")
         val progress = LinkedBlockingQueue<String>()
-        val replacement = host.replaceNode("n3", "n4", addresses.getValue("n4")) { progress += it }
-        assertContains(checkNotNull(progress.poll(20, TimeUnit.SECONDS)), "n4 does not answer")
+        val replacement = host.replaceNode("n3", "n4") { progress += it }
+        assertContains(checkNotNull(progress.poll(20, TimeUnit.SECONDS)), "n4 has not joined")
 
-        // It would find itself among the members and refuse to start if the call had already added it.
         start(NodeOptions("n4", mapOf("n4" to addresses.getValue("n4")), directory.resolve("n4"), joinThrough = addresses.getValue("n1")))
         replacement.get(60, TimeUnit.SECONDS)
 
-        val wrong = host.replaceNode("n3", "n5", addresses.getValue("n4")) { progress += it }
-        val problem = generateSequence { progress.poll(20, TimeUnit.SECONDS) }.first { "range" !in it }
-        assertContains(problem, "is not n5")
-        wrong.cancel(false)
+        start(NodeOptions("n5", mapOf("n5" to addresses.getValue("n5")), directory.resolve("n5"), joinThrough = addresses.getValue("n1")))
+        stop("n5")
+        progress.clear()
+        val absent = host.replaceNode("n3", "n5") { progress += it }
+        assertContains(checkNotNull(progress.poll(20, TimeUnit.SECONDS)), "n5 does not answer")
+        absent.cancel(false)
     }
 
     /** The first part of the log names only nodes that are gone, and a node that comes back knows few of the current ones. */
@@ -97,7 +98,7 @@ class ReplaceNodeTest {
 
         replace("n2", "n5", host = "n1")
 
-        // Of the nodes it knows, only n1 is left to refuse it.
+        // Of the nodes it knows, only n1 is left to tell it.
         start(NodeOptions("n3", founders, directory.resolve("n3"))).stopped.get(30, TimeUnit.SECONDS)
         stop("n3")
 
@@ -107,20 +108,28 @@ class ReplaceNodeTest {
         val newest = running.getValue("n6")
         assertEquals(WriteResult.Applied, answer(newest.put(bytes("last"), bytes("value"))))
         for (key in listOf("key 0", "key 2999", "last")) assertEquals(bytes("value"), answer(newest.get(bytes(key))))
-        assertEquals(setOf("n4", "n5", "n6"), newest.replicas.members().keys)
+        assertEquals(setOf("n4", "n5", "n6"), newest.nodes.current.activeIds)
 
         // A node that joined needs neither the address it joined through nor the members in its settings.
+        // Its own address can change while the others are a majority without it.
+        start(NodeOptions("n5", mapOf("n5" to addresses.getValue("n5")), directory.resolve("n5")))
         stop("n4")
-        start(NodeOptions("n4", mapOf("n4" to addresses.getValue("n4")), directory.resolve("n4")))
+        val moved = localAddresses(listOf("n4")).getValue("n4")
+        start(NodeOptions("n4", mapOf("n4" to moved), directory.resolve("n4")))
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+        while (newest.nodes.current["n4"]?.address?.port != moved.port) {
+            check(System.nanoTime() < deadline) { "the new address did not arrive" }
+            Thread.sleep(50)
+        }
+        stop("n5")
         assertEquals(bytes("value"), answer(running.getValue("n4").get(bytes("last"))))
     }
 
     private fun replace(dead: String, new: String, host: String) {
         running.remove(dead)?.close()
-        val address = addresses.getValue(new)
-        start(NodeOptions(new, mapOf(new to address), directory.resolve(new), joinThrough = addresses.getValue(host)))
+        start(NodeOptions(new, mapOf(new to addresses.getValue(new)), directory.resolve(new), joinThrough = addresses.getValue(host)))
 
-        running.getValue(host).replaceNode(dead, new, address).get(60, TimeUnit.SECONDS)
+        running.getValue(host).replaceNode(dead, new).get(60, TimeUnit.SECONDS)
     }
 
     private fun awaitFollower(hosts: Map<String, StoneforgeNode>): Map.Entry<String, StoneforgeNode> {

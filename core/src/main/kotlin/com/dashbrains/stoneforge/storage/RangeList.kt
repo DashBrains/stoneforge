@@ -15,7 +15,8 @@ internal data class LocalRange(val range: KeyRange, val isHalfReplaced: Boolean)
 
 /**
  * The ranges of a node, one record for each. Together they hold every key. Every change is a single
- * batch, so each snapshot of the database shows a complete list.
+ * batch, so each snapshot of the database shows a complete list. [KeyRange.CLUSTER] has a record as well,
+ * but [read] leaves it out, because it holds no key of the store.
  */
 internal object RangeList {
 
@@ -51,6 +52,7 @@ internal object RangeList {
             }
         }
 
+        ranges.removeAll { it.range.isCluster }
         return ranges.sortedBy { it.range.start }.also { requireComplete(it.map(LocalRange::range)) }
     }
 
