@@ -7,13 +7,14 @@ import com.google.common.util.concurrent.SettableFuture
 import io.grpc.Deadline
 import io.grpc.Status
 import java.util.concurrent.ExecutionException
-import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -21,7 +22,11 @@ import kotlin.test.assertSame
 
 class ReadBatcherTest {
 
-    private val timer = Executors.newSingleThreadScheduledExecutor()
+    private val ticker = TestTicker()
+    private val timer = object : ScheduledThreadPoolExecutor(1) {
+        // Run deadline watches explicitly so expiry has no dependency on the machine's clock.
+        override fun schedule(command: Runnable, delay: Long, unit: TimeUnit) = super.schedule(command, 1, TimeUnit.DAYS)
+    }.apply { removeOnCancelPolicy = true }
     private val sent = LinkedBlockingQueue<Request>()
     private val batcher = ReadBatcher(timer) { keys, deadline ->
         val request = Request(keys, deadline)
@@ -48,7 +53,7 @@ class ReadBatcherTest {
 
     @Test
     fun `pairs waiting reads with their values including duplicates absent and empty`() {
-        val active = occupy()
+        val active = fillSlots().first()
         val absent = Bytes.ofUtf8("absent")
         val keys = listOf(key, Bytes.EMPTY, absent, key)
         val values = listOf(key, Bytes.EMPTY, null, key)
@@ -65,32 +70,34 @@ class ReadBatcherTest {
 
     @Test
     fun `asks for the rest of large values in several requests at once`() {
-        val active = occupy()
+        val active = fillSlots()
         val keys = (0..6).map { Bytes.ofUtf8("key $it") }
         val reads = keys.map { read(it) }
-        active.answer(listOf(null))
+        active.first().answer(listOf(null))
 
         takeRequest().answer(keys.take(2))
         val parts = List(3) { takeRequest() }
-        val later = read(key)
-
         assertEquals(listOf(keys.subList(2, 4), keys.subList(4, 6), keys.subList(6, 7)), parts.map { it.keys })
-        for (part in parts.reversed()) {
-            assertNull(sent.poll())
-            part.answer(part.keys)
-        }
-        assertEquals(keys, reads.map { it.await() })
+
+        val later = read(key)
+        parts.take(2).forEach { it.answer(it.keys) }
+        assertNull(sent.poll(), "a new read left while four batches were running")
+
+        parts.last().answer(parts.last().keys)
         takeRequest().answer(listOf(key))
-        assertEquals(key, later.await())
+        assertEquals(keys + key, (reads + later).map { it.await() })
     }
 
     @Test
-    fun `a failed request lets the next one leave and fails all of its reads`() {
-        val active = occupy()
+    fun `a failed batch frees a slot and leaves the other batches running`() {
+        val independent = read(Bytes.EMPTY)
+        val other = takeRequest()
+        val active = List(3) { sendSingle() }
         val reads = List(3) { read(key) }
-        active.answer(listOf(null))
+        active.first().answer(listOf(null))
         val request = takeRequest()
         val later = read(key)
+        assertNull(sent.poll())
 
         val failure = Status.UNAVAILABLE.asException()
         request.answer.setException(failure)
@@ -99,17 +106,21 @@ class ReadBatcherTest {
 
         for (read in reads) assertSame(failure, failed(read))
         assertEquals(key, later.await())
+        assertFalse(independent.isDone)
+        other.answer(listOf(Bytes.EMPTY))
+        assertEquals(Bytes.EMPTY, independent.await())
     }
 
     @Test
-    fun `expires a queued attempt while another request is still running`() {
-        val active = occupy()
-        val waiting = read(key, Deadline.after(500, TimeUnit.MILLISECONDS))
+    fun `expires a queued attempt while all four batches are still running`() {
+        val active = fillSlots()
+        val waiting = read(key, deadline(1))
+        expireAfterOneSecond()
 
         assertEquals(Status.Code.DEADLINE_EXCEEDED, Status.fromThrowable(failed(waiting)).code)
         assertNull(sent.poll())
 
-        active.answer(listOf(null))
+        active.last().answer(listOf(null))
         assertNull(sent.poll())
         val later = read(key)
         takeRequest().answer(listOf(key))
@@ -117,8 +128,25 @@ class ReadBatcherTest {
     }
 
     @Test
+    fun `an expired read does not hold up the reads behind it`() {
+        val active = fillSlots()
+        val expired = read(key, deadline(1))
+        val next = read(Bytes.EMPTY)
+
+        // The slot becomes free before the timer that watches the deadline has run.
+        ticker.nanos += TimeUnit.SECONDS.toNanos(1)
+        active.first().answer(listOf(null))
+        val request = takeRequest()
+
+        assertEquals(Status.Code.DEADLINE_EXCEEDED, Status.fromThrowable(failed(expired)).code)
+        assertEquals(listOf(Bytes.EMPTY), request.keys)
+        request.answer(listOf(key))
+        assertEquals(key, next.await())
+    }
+
+    @Test
     fun `a batch keeps the deadline of its oldest read`() {
-        val active = occupy()
+        val active = fillSlots().first()
         val oldest = deadline(25)
         val newest = deadline(30)
         read(key, oldest)
@@ -133,7 +161,7 @@ class ReadBatcherTest {
 
     @Test
     fun `limits the number of keys in one request`() {
-        val active = occupy()
+        val active = fillSlots().first()
         repeat(MAX_READ_BATCH_KEYS + 1) { read(key) }
 
         active.answer(listOf(null))
@@ -145,7 +173,7 @@ class ReadBatcherTest {
 
     @Test
     fun `limits the total key bytes in one request`() {
-        val active = occupy()
+        val active = fillSlots().first()
         val large = Bytes.of(ByteArray(MAX_READ_BATCH_KEY_BYTES / 2))
         val keys = listOf(large, large, key)
         keys.forEach { read(it) }
@@ -160,17 +188,27 @@ class ReadBatcherTest {
 
     @Test
     fun `close fails queued and running reads and refuses new ones`() {
-        val running = read(key)
+        val running = List(4) { read(key) }
+        val active = List(4) { takeRequest() }
+        val partial = List(3) { read(key) }
+        active.first().answer(listOf(null))
+        takeRequest().answer(listOf(key))
+        val parts = List(2) { takeRequest() }
         val queued = read(key)
 
         batcher.close()
+        active.drop(1).forEach { it.answer(listOf(key)) }
+        parts.forEach { it.answer.setException(Status.UNAVAILABLE.asException()) }
 
-        for (read in listOf(running, queued)) assertIs<StoreException.Unavailable>(failed(read))
+        assertEquals(key, partial.first().await())
+        for (read in running.drop(1) + partial.drop(1) + queued) assertIs<StoreException.Unavailable>(failed(read))
         assertIs<StoreException.Unavailable>(failed(read(key)))
+        assertNull(sent.poll())
     }
 
-    /** The request that later reads wait for. */
-    private fun occupy(): Request {
+    private fun fillSlots(): List<Request> = List(4) { sendSingle() }
+
+    private fun sendSingle(): Request {
         read(key)
 
         return takeRequest()
@@ -180,12 +218,25 @@ class ReadBatcherTest {
 
     private fun read(key: Bytes, deadline: Deadline = deadline()) = batcher.read(key, deadline)
 
-    private fun deadline(seconds: Long = 30) = Deadline.after(seconds, TimeUnit.SECONDS)
+    private fun deadline(seconds: Long = 30) = Deadline.after(seconds, TimeUnit.SECONDS, ticker)
+
+    private fun expireAfterOneSecond() {
+        ticker.nanos += TimeUnit.SECONDS.toNanos(1)
+        val watch = timer.queue.element()
+        timer.queue.remove(watch)
+        watch.run()
+    }
 
     private fun <T> ListenableFuture<T>.await(): T = get(10, TimeUnit.SECONDS)
 
     private fun failed(read: ListenableFuture<*>): Throwable? =
         assertFailsWith<ExecutionException> { read.await() }.cause
+
+    private class TestTicker : Deadline.Ticker() {
+        var nanos = 0L
+
+        override fun nanoTime() = nanos
+    }
 
     private class Request(val keys: List<Bytes>, val deadline: Deadline) {
         val answer: SettableFuture<List<Bytes?>> = SettableFuture.create()

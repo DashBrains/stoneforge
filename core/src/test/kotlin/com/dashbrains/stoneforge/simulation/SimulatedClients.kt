@@ -16,6 +16,7 @@ private const val BEST_EFFORT_TIMEOUT_MILLIS = 1_100L
 private const val RETRY_DELAY_MILLIS = 100L
 private const val FILLER_COUNT = 20
 private const val MAX_THINK_TIME_MILLIS = 1_000L
+private const val SLOW_MESSAGE_MILLIS = 500L
 
 /** Clients that send random calls to random nodes and record what they observe. */
 internal class SimulatedClients(
@@ -39,10 +40,12 @@ internal class SimulatedClients(
     private val random = cluster.random
     private val requests = RandomRequests(random, splitKeys = splitKeys)
     private var stopping = false
+    private var readsOnSlowNode = 0
 
     init {
         storeFiller()
         repeat(clientCount) { issueNext() }
+        readTwiceOnSlowNode()
     }
 
     /**
@@ -76,6 +79,53 @@ internal class SimulatedClients(
             call.end = loop.historyStep()
             history += call
             start = page.nextKey
+        }
+    }
+
+    /**
+     * Reads one key twice on a node that gets its messages late. Another node acknowledges a write of
+     * the key in between. Only the first read may use the first answer from the leader, and the
+     * random calls are too far apart to notice when the second one does as well.
+     */
+    private fun readTwiceOnSlowNode() {
+        loop.after(1_000 + random.nextLong(5_000)) {
+            if (stopping || cluster.messageFaultRate == 0.0) return@after
+
+            val nodes = cluster.runningNodes.filter { it.started.isDone }
+            if (nodes.size >= 2) {
+                val slow = nodes.random()
+                val other = nodes.filter { it != slow }.random()
+                val key = requests.keys.random()
+                val value = Bytes.ofUtf8("slow ${readsOnSlowNode++}")
+
+                cluster.extraDelayMillis = { _, to -> if (to == slow.id) SLOW_MESSAGE_MILLIS else 0 }
+                loop.after(SLOW_MESSAGE_MILLIS + 100) { cluster.extraDelayMillis = { _, _ -> 0 } }
+
+                executeOnce(slow, Request.Get(key))
+                loop.after(30) {
+                    executeOnce(other, Request.Apply(Write(listOf(Mutation.Put(key, value))))) { executeOnce(slow, Request.Get(key)) }
+                }
+            }
+            readTwiceOnSlowNode()
+        }
+    }
+
+    /** Records one strong call on [node] and leaves out what had no effect. */
+    private fun executeOnce(node: SimulatedCluster.Node, request: Request, onAnswer: () -> Unit = {}) {
+        if (!node.isServing) return
+        val call = Call(request, start = loop.historyStep())
+        // A read that never gets an answer, because its node loses power, says nothing.
+        if (!request.isRead) history += call
+
+        node.store.execute(request, Consistency.STRONG).whenComplete { answer, failure ->
+            if (failure == null) {
+                if (request.isRead) history += call
+                call.response = answer
+                call.end = loop.historyStep()
+                onAnswer()
+            } else if (failure is StoreException.Unavailable) {
+                history -= call
+            }
         }
     }
 

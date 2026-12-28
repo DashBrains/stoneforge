@@ -54,10 +54,13 @@ class RangeSplitterTest {
     @Test
     fun `searches again at once after a split by a caller`() = runSplitter { replicas ->
         loop.runFor(5_000)
-        replicas.store.split(Bytes.ofUtf8("m")).get(10, TimeUnit.SECONDS)
-        loop.runFor(1_000)
+        val added = Bytes.ofUtf8("m")
+        replicas.store.split(added).get(10, TimeUnit.SECONDS)
+        // The new range elects its leader on a real thread. It takes part in the next check only once it has one.
+        replicas.store.get(added).get(10, TimeUnit.SECONDS)
+        loop.runFor(2_000)
 
-        assertEquals(listOf(Bytes.EMPTY to 1L, Bytes.EMPTY to 6L), searches.map { it.start to it.second })
+        assertEquals(listOf(Bytes.EMPTY to 1L, added to 6L, Bytes.EMPTY to 7L), searches.map { it.start to it.second })
     }
 
     @Test
