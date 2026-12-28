@@ -8,6 +8,7 @@ import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.history.Call
 import com.dashbrains.stoneforge.history.Request
+import com.dashbrains.stoneforge.network.PeerMessageCodec
 import com.dashbrains.stoneforge.raft.CallTime
 import com.dashbrains.stoneforge.raft.Replica
 import com.dashbrains.stoneforge.raft.ReplicaConfig
@@ -277,7 +278,10 @@ internal class SimulatedCluster(
         running.clear()
     }
 
-    /** Like a real connection, it notices at once that a node is down, but not that a message was lost on the way. */
+    /**
+     * Like a real connection, it notices at once that a node is down, but not that a message was lost on the way.
+     * It also encodes the messages, because a node stores log entries as the bytes that it received.
+     */
     private fun deliver(from: String, to: String, rangeId: Long, message: ReplicaMessage): Boolean {
         val raftMessage = (message as? ReplicaMessage.Raft)?.message
         if (raftMessage is TriggerLeaderElectionRequest) {
@@ -296,12 +300,13 @@ internal class SimulatedCluster(
         val extraDelay = extraDelayMillis(from, to)
         if (extraDelay == null || isUnlucky()) return true
 
+        val encoded = PeerMessageCodec.encode(rangeId, message)
         val isRepeated = message !is ReplicaMessage.ChangeRequest && isUnlucky()
         repeat(if (isRepeated) 2 else 1) {
             loop.after(extraDelay + messageDelayMillis()) {
                 val connected = (from in isolated) == (to in isolated)
                 if (connected && to in running) {
-                    running.getValue(to).replicas.receive(from, rangeId, message, onHandled = {})
+                    running.getValue(to).replicas.receive(from, rangeId, PeerMessageCodec.decode(from, encoded), onHandled = {})
                     if (message is ReplicaMessage.Data && message.part.nextKey == null) {
                         dataTransfers.merge(rangeId, 1, Int::plus)
                         if (message.part.rangeId != rangeId) missedSplitTransferCount++

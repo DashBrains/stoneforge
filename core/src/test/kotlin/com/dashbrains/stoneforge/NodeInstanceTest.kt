@@ -2,7 +2,7 @@ package com.dashbrains.stoneforge
 
 import com.dashbrains.stoneforge.network.deliverToPeer
 import com.dashbrains.stoneforge.network.localAddresses
-import com.dashbrains.stoneforge.network.proto.PeerMessage
+import com.dashbrains.stoneforge.network.proto.PeerEnvelope
 import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
@@ -28,7 +28,7 @@ class NodeInstanceTest {
             StoneforgeNode.start(NodeOptions("n3", addresses, directory.resolve("n3"))).use { n3 ->
                 StoneforgeNode.start(original).use {
                     for (peer in ids.drop(1)) {
-                        val probe = PeerMessage.newBuilder().setFrom("n1").setTo(peer).setInstanceId(identity.instanceId)
+                        val probe = PeerEnvelope.newBuilder().setFrom("n1").setTo(peer).setInstanceId(identity.instanceId)
                             .setSplitKeysHash(KeyRange.fingerprint(emptyList())).build()
                         assertEquals(Refusal.NONE, deliverToPeer(addresses.getValue(peer), probe))
                     }

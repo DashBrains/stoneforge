@@ -26,8 +26,7 @@ import com.dashbrains.stoneforge.storage.StatePart
 /** Converts what replicas send each other to and from the messages on the network. */
 internal object PeerMessageCodec {
 
-    /** The caller still has to add the sender, the receiver and the hash of the split keys. */
-    fun encode(rangeId: Long, message: ReplicaMessage): PeerMessage.Builder {
+    fun encode(rangeId: Long, message: ReplicaMessage): PeerMessage {
         val encoded = PeerMessage.newBuilder().setRangeId(rangeId)
 
         when (message) {
@@ -48,12 +47,12 @@ internal object PeerMessageCodec {
             )
         }
 
-        return encoded
+        return encoded.build()
     }
 
     /** Throws an [IllegalArgumentException] for a message this version does not know. */
-    fun decode(message: PeerMessage): ReplicaMessage = when (message.contentCase) {
-        PeerMessage.ContentCase.RAFT -> ReplicaMessage.Raft(RaftMessageCodec.decode(message.from, message.rangeId, message.raft))
+    fun decode(from: String, message: PeerMessage): ReplicaMessage = when (message.contentCase) {
+        PeerMessage.ContentCase.RAFT -> ReplicaMessage.Raft(RaftMessageCodec.decode(from, message.rangeId, message.raft))
         PeerMessage.ContentCase.DATA_REQUEST -> message.dataRequest.run {
             ReplicaMessage.DataRequest(transferId, start.toBytes(), if (hasEnd()) end.toBytes() else null, onlyFirstRange)
         }
@@ -70,7 +69,7 @@ internal object PeerMessageCodec {
         PeerMessage.ContentCase.READ_INDEX_REQUEST -> ReplicaMessage.ReadIndexRequest(message.readIndexRequest.callId)
         PeerMessage.ContentCase.READ_INDEX -> message.readIndex.run { ReplicaMessage.ReadIndex(callId, index) }
         PeerMessage.ContentCase.CALL_FAILED -> message.callFailed.run { ReplicaMessage.CallFailed(callId, hadNoEffect) }
-        PeerMessage.ContentCase.CONTENT_NOT_SET, null -> throw IllegalArgumentException("unknown message from ${message.from}")
+        PeerMessage.ContentCase.CONTENT_NOT_SET, null -> throw IllegalArgumentException("unknown message from $from")
     }
 
     private fun encode(request: ReplicaMessage.DataRequest): DataRequestMessage {

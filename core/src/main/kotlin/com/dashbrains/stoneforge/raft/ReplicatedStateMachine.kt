@@ -100,6 +100,7 @@ internal class ReplicatedStateMachine(
 
     /** Skips entries the data already holds. MicroRaft replays its log after a restart, and received data can be ahead of it. */
     private fun applyOnce(index: Long, operation: LogOperation): Any? {
+        if (operation is LogOperation.ApplyWrite) operation.record = null
         if (index <= state.appliedIndex) return null
 
         return stopOnFailure {

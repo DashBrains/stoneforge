@@ -124,6 +124,20 @@ class RocksRaftStoreTest {
         assertEquals(listOf(1, 1, 2), restoreAfterPowerLoss().logEntries.map { it.term })
     }
 
+    /** A node tries a write again after a leader change, and can then log the same object a second time. */
+    @Test
+    fun `a write that enters the log again is stored with its new term`() {
+        val write = LogOperation.ApplyWrite(Write(listOf(Mutation.Put(key, value))))
+        store.persistLogEntries(listOf(entry(1, term = 1, write)))
+
+        store.truncateLogEntriesFrom(1)
+        store.persistLogEntries(listOf(entry(1, term = 2, write)))
+        store.flush()
+
+        assertEquals(listOf(2), restoreAfterPowerLoss().logEntries.map { it.term })
+        assertEquals(2, LogRecordCodec.decode(LogRecordCodec.encode(2, write)).term)
+    }
+
     @Test
     fun `refuses to restore a log with a gap`() {
         store.persistLogEntries(listOf(entry(1, term = 1, LogOperation.NewTerm), entry(3, term = 1, LogOperation.NewTerm)))

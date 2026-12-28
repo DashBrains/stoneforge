@@ -1,7 +1,7 @@
 package com.dashbrains.stoneforge.network
 
+import com.dashbrains.stoneforge.network.proto.PeerEnvelope
 import com.dashbrains.stoneforge.network.proto.PeerGrpc
-import com.dashbrains.stoneforge.network.proto.PeerMessage
 import com.dashbrains.stoneforge.network.proto.SendResponse
 import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
 import com.dashbrains.stoneforge.raft.Replacement
@@ -26,7 +26,7 @@ internal class NewNodeCheck(private val nodeId: String, private val instanceId: 
         val result = CompletableFuture<String?>()
         val place = "${address.hostString}:${address.port}"
 
-        val requests = PeerGrpc.newStub(channel).withDeadlineAfter(ANSWER_TIMEOUT_SECONDS, TimeUnit.SECONDS).deliver(
+        val requests = PeerGrpc.newStub(channel).withDeadlineAfter(ANSWER_TIMEOUT_SECONDS, TimeUnit.SECONDS).deliverTogether(
             object : StreamObserver<SendResponse> {
                 override fun onNext(response: SendResponse) {
                     val hasJoined = response.refusal == Refusal.NONE
@@ -42,7 +42,7 @@ internal class NewNodeCheck(private val nodeId: String, private val instanceId: 
             },
         )
         requests.onNext(
-            PeerMessage.newBuilder().setFrom(nodeId).setTo(replacement.new).setSplitKeysHash(splitKeysHash).setInstanceId(instanceId).build(),
+            PeerEnvelope.newBuilder().setFrom(nodeId).setTo(replacement.new).setSplitKeysHash(splitKeysHash).setInstanceId(instanceId).build(),
         )
         requests.onCompleted()
 

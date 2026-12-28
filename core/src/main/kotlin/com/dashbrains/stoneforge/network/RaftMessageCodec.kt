@@ -16,6 +16,8 @@ import com.dashbrains.stoneforge.raft.nodeId
 import com.dashbrains.stoneforge.raft.raftGroupId
 import com.dashbrains.stoneforge.raft.toRecord
 import com.dashbrains.stoneforge.raft.toView
+import com.google.protobuf.InvalidProtocolBufferException
+import com.google.protobuf.UnsafeByteOperations
 import io.microraft.model.impl.DefaultRaftModelFactory
 import io.microraft.model.message.AppendEntriesFailureResponse
 import io.microraft.model.message.AppendEntriesRequest
@@ -150,13 +152,17 @@ internal object RaftMessageCodec {
         .setPreviousLogTerm(request.previousLogTerm)
         .setPreviousLogIndex(request.previousLogIndex)
         .setCommitIndex(request.commitIndex)
-        .addAllEntries(request.logEntries.map { LogRecordCodec.toRecord(it.term, it.operation as LogOperation) })
+        .addAllEntries(request.logEntries.map { UnsafeByteOperations.unsafeWrap(LogRecordCodec.encode(it.term, it.operation as LogOperation)) })
         .setQuerySequenceNumber(request.querySequenceNumber)
         .setFlowControlSequenceNumber(request.flowControlSequenceNumber)
 
     private fun decodeAppend(groupId: String, sender: NodeId, term: Int, request: AppendRequest): AppendEntriesRequest {
         val entries = request.entriesList.mapIndexed { position, record ->
-            val entry = LogRecordCodec.fromRecord(record)
+            val entry = try {
+                LogRecordCodec.decodeAndKeep(record.toByteArray())
+            } catch (damaged: InvalidProtocolBufferException) {
+                throw IllegalArgumentException("a log entry is not readable", damaged)
+            }
 
             models.createLogEntryBuilder()
                 .setIndex(request.previousLogIndex + 1 + position)

@@ -1,5 +1,7 @@
 package com.dashbrains.stoneforge.network
 
+import com.dashbrains.stoneforge.network.proto.PeerEnvelope
+import com.dashbrains.stoneforge.network.proto.PeerMessage
 import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.range.JoinedMembers
@@ -14,6 +16,7 @@ import org.junit.jupiter.api.io.TempDir
 import java.net.InetSocketAddress
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -23,6 +26,7 @@ import kotlin.concurrent.thread
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -104,6 +108,32 @@ class PeerConnectionsTest {
 
         assertEquals(listOf(1L, 2L, 3L), arrived.map { it.rangeId })
         assertEquals(listOf(101L, 102L, 103L), arrived.map { (it.message as ReplicaMessage.DataExpired).transferId })
+    }
+
+    /** They are sent faster than they leave, so many of them share a network message. */
+    @Test
+    fun `messages that wait together all arrive in order`() {
+        startServer("n2")
+        awaitMessage()
+
+        repeat(5_000) { sendAccepted(rangeId = it % 3L + 1, ReplicaMessage.DataExpired(100L + it)) }
+        val arrived = generateSequence { received.poll(5, TimeUnit.SECONDS) }
+            .filter { (it.message as ReplicaMessage.DataExpired).transferId >= 100 }.take(5_000).toList()
+
+        assertEquals(List(5_000) { 100L + it }, arrived.map { (it.message as ReplicaMessage.DataExpired).transferId })
+        assertEquals(List(5_000) { it % 3L + 1 }, arrived.map { it.rangeId })
+    }
+
+    @Test
+    fun `a message that cannot be read does not harm those before it`() {
+        startServer("n2")
+        val good = List(2) { PeerMessageCodec.encode(rangeId = 1, ReplicaMessage.DataExpired(it.toLong())) }
+        val envelope = PeerEnvelope.newBuilder().setFrom("n1").setTo("n2").setInstanceId(20).setSplitKeysHash(1)
+            .addAllMessages(good + PeerMessage.getDefaultInstance()).build()
+
+        assertFailsWith<ExecutionException> { deliverToPeer(addresses.getValue("n2"), envelope) }
+
+        assertEquals(listOf(0L, 1L), received.map { (it.message as ReplicaMessage.DataExpired).transferId })
     }
 
     @Test

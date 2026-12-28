@@ -17,6 +17,12 @@ internal sealed interface LogOperation {
     }
 
     data class ApplyWrite(val write: Write) : Change {
+        /**
+         * The encoded entry, from its way into the log until it is applied. The log keeps the operation for much
+         * longer, and would otherwise hold everything twice. It only saves work, so any thread may find it missing.
+         */
+        var record: EncodedRecord? = null
+
         override val keys: List<Bytes> get() = write.keys
     }
 

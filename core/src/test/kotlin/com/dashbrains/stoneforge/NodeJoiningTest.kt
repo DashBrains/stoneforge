@@ -8,8 +8,8 @@ import com.dashbrains.stoneforge.network.describeCluster
 import com.dashbrains.stoneforge.network.localAddresses
 import com.dashbrains.stoneforge.network.proto.DescribeRequest
 import com.dashbrains.stoneforge.network.proto.DescribeResponse
+import com.dashbrains.stoneforge.network.proto.PeerEnvelope
 import com.dashbrains.stoneforge.network.proto.PeerGrpc
-import com.dashbrains.stoneforge.network.proto.PeerMessage
 import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.range.JoinedMembers
@@ -182,9 +182,9 @@ class NodeJoiningTest {
     private fun joining(id: String, address: InetSocketAddress, seed: InetSocketAddress, data: Path) =
         NodeOptions(id, mapOf(id to address), data, joinThrough = seed)
 
-    private fun message(sender: String, target: String, instance: Long): PeerMessage =
-        PeerMessageCodec.encode(1, ReplicaMessage.DataExpired(1))
-            .setFrom(sender).setTo(target).setSplitKeysHash(splitKeysHash).setInstanceId(instance).build()
+    private fun message(sender: String, target: String, instance: Long): PeerEnvelope =
+        PeerEnvelope.newBuilder().setFrom(sender).setTo(target).setSplitKeysHash(splitKeysHash).setInstanceId(instance)
+            .addMessages(PeerMessageCodec.encode(1, ReplicaMessage.DataExpired(1))).build()
 
     private fun descriptionService(description: DescribeResponse) = object : PeerGrpc.PeerImplBase() {
         override fun describe(request: DescribeRequest, responses: StreamObserver<DescribeResponse>) {

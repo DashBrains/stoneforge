@@ -97,7 +97,7 @@ A search that leads to no split can have read a lot for nothing. The next one in
 
 ### Threads
 
-Each range runs its tasks in order on a virtual thread of its own. While one range waits for the disk, the others continue. Raft, all writes and all strong and best-effort reads of a range run on its thread. An eventual read runs on the thread of its caller. One more thread per node shares out the leaders and looks for ranges to split. It is a platform thread, because a long read on a virtual one can hold up the ranges of a node with few processors. While it reads a range, it hands over no leaders. One timer thread per node starts the delayed tasks.
+Each range runs its tasks in order on a virtual thread of its own. While one range waits for the disk, the others continue. Raft, all writes and all strong and best-effort reads of a range run on its thread. An eventual read runs on the thread of its caller. Another virtual thread writes the messages for each other node to the network while there are any, so a range does not wait for that. The server handles a client's write on the thread that received it, because the node only queues the write there. One more thread per node shares out the leaders and looks for ranges to split. It is a platform thread, because a long read on a virtual one can hold up the ranges of a node with few processors. While it reads a range, it hands over no leaders. One timer thread per node starts the delayed tasks.
 
 The ranges of a node start together, and the node is ready once all have recovered. If one range stops because its storage failed or it could not apply an entry, the node stops all of them. That includes ranges that a split has just added.
 
@@ -110,6 +110,8 @@ The ranges of a node start together, and the node is ready once all have recover
 5. The leader answers the node that sent the write, and that node completes the caller's future.
 
 A write is atomic. A node applies all mutations or none.
+
+The leader encodes an entry once. It stores these bytes and sends the same ones to every follower, and a follower stores what it received. A node keeps the bytes in memory only until it has applied the entry. A follower that asks for an older entry makes the leader encode it again.
 
 A node sends a write again only if the last attempt certainly had no effect. That is so if it knows no leader, if the message never left, or if the receiver answered that it did not log the write. It tries for eight seconds, which is long enough for a new leader to take over. If a write was sent and no answer came by then, its outcome is unknown.
 
@@ -239,7 +241,9 @@ Each node listens on its member address for the other nodes. A server also liste
 
 ### Between nodes
 
-A node opens one stream to each other node and sends all its messages there. It drops a message if the connection is down or if 16 MiB already wait to be sent. Raft, the data transfer and strong reads repeat what gets no answer. A write that another node passes on is never repeated, because the leader would apply it twice. A node that restarts gets messages again after about a second.
+A node opens one stream to each other node and sends all its messages there. A message that finds none before it leaves at once. Messages of any range that come while the node still writes the ones before wait and then leave together, about 1 MiB at a time. Under load, many writes and their answers thus share the cost of one network message, and no timer holds one back. They share nothing else. Each write has its own answer, and a failed one does not change the others. If the connection breaks, the outcome of every write in the message is unknown, as if each had been sent alone.
+
+The node drops a message if the connection is down or if 16 MiB already wait to be sent. Raft, the data transfer and strong reads repeat what gets no answer. A write that another node passes on is never repeated, because the leader would apply it twice. A node that restarts gets messages again after about a second.
 
 Each message names its range. A node takes more messages from a stream while fewer than 16 MiB of that stream wait for their ranges. Each message counts for 512 bytes more than its content. A range that is stuck therefore does not hold up the others until 16 MiB wait for it. After that, messages wait at the sender.
 
@@ -293,6 +297,8 @@ Servers and clients must run the same version.
 
 The test checks that the recorded writes and strong reads are linearizable. One order of operations must explain every answer. A read of several keys counts as one read for each key, because its values can come from different moments. Clients also split ranges, some of them twice at the same key. A split is a call in the recorded history like any other. A page must end where its range ends at that moment, and a write over a boundary must be refused and have no effect. The checker therefore accepts an old boundary only until the split has been answered, and a new one only after it has started. Some runs have no splits. In one of seven, ranges also split by themselves, and the test records each of these splits as a call. Best-effort reads must pass the same check once the faults are over. Before that, they and eventual reads must be answered in time and show data that some node held. The test also checks that the replicas of a range hold the same data whenever they reach the same log entry.
 
+The simulated nodes encode and decode their messages like real ones, because a follower stores the bytes that it received. They do not group them.
+
 The simulated cluster takes a snapshot every 20 entries and sends one key per message. Nodes therefore fetch data often. Other writes land while they do.
 
 `RangeSimulationTest` uses the same cluster for single cases with several ranges, such as a node that fell behind in only one of them. `AutomaticSplitTest` fills a range until it splits by itself. `SplitSimulationTest` does the same for splits that a caller asks for. It crashes a node that missed one or two splits at many moments while it catches up, and it loses the only node that had applied a split.
@@ -307,4 +313,4 @@ The simulation does not reliably catch every storage bug. It never cuts the powe
 
 It also rarely reaches the moment when a replaced leader still believes that it leads. `AnyNodeTest` creates that moment and checks that neither the old leader nor its last follower answers a strong read. The same test covers a read that starts while an older answer from the leader is on its way, which 20 seeds of the simulation did not catch.
 
-The simulation runs on one thread. Six tests therefore use real threads. `ConcurrentReadsTest` reads while entries are applied, while all data is replaced and while the database closes. `SharedSyncTest` decides when each sync ends. `NodeReplicasTest` writes to eight ranges at once and cuts the power while they share syncs. `SeveralRangesTest` runs three nodes and keeps one range busy while the others work. `SplitReplicasTest` splits the range of one node 99 times while clients use it, stops nodes during splits and cuts the power right after one. `SplitNodesTest` splits ranges of three nodes while one of them closes and comes back.
+The simulation runs on one thread. Seven tests therefore use real threads. `ConcurrentReadsTest` reads while entries are applied, while all data is replaced and while the database closes. `SharedSyncTest` decides when each sync ends. `NodeReplicasTest` writes to eight ranges at once and cuts the power while they share syncs. `SeveralRangesTest` runs three nodes and keeps one range busy while the others work. `SplitReplicasTest` splits the range of one node 99 times while clients use it, stops nodes during splits and cuts the power right after one. `GroupedWritesTest` sends hundreds of writes at once through three nodes, some of which must fail. It also cuts the power of all three under load and looks for every acknowledged write. `SplitNodesTest` splits ranges of three nodes while one of them closes and comes back.

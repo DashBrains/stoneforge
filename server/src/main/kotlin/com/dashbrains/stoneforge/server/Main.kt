@@ -1,13 +1,18 @@
 package com.dashbrains.stoneforge.server
 
 import com.dashbrains.stoneforge.StoneforgeNode
+import com.dashbrains.stoneforge.client.proto.StoreGrpc
 import com.dashbrains.stoneforge.network.MAX_MESSAGE_BYTES
+import io.grpc.Metadata
 import io.grpc.Server
+import io.grpc.ServerCall
+import io.grpc.ServerCallExecutorSupplier
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder
 import org.slf4j.LoggerFactory
 import org.slf4j.MDC
 import java.net.InetSocketAddress
 import java.nio.file.Path
+import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
@@ -72,9 +77,21 @@ private fun startListeners(config: ServerConfig, node: StoneforgeNode): Pair<Ser
 private fun serveClients(address: InetSocketAddress, node: StoneforgeNode): Server =
     NettyServerBuilder.forAddress(InetSocketAddress(address.hostString, address.port))
         .addService(StoreService(node))
+        .callExecutor(WritesOnNetworkThread)
         .maxInboundMessageSize(MAX_MESSAGE_BYTES)
         .build()
         .start()
+
+/**
+ * Handles writes on the thread that received them, because the node only queues them there. Other calls can
+ * read from the disk, so they keep the threads that gRPC gives them.
+ */
+private object WritesOnNetworkThread : ServerCallExecutorSupplier {
+    override fun <Q, R> getExecutor(call: ServerCall<Q, R>, metadata: Metadata): Executor? =
+        if (call.methodDescriptor.fullMethodName == StoreGrpc.getWriteMethod().fullMethodName) DIRECT else null
+}
+
+private val DIRECT = Executor(Runnable::run)
 
 private fun stop(clients: Server, admin: Server?, node: StoneforgeNode) {
     try {

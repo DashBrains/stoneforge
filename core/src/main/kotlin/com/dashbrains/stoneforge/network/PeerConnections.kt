@@ -2,6 +2,7 @@ package com.dashbrains.stoneforge.network
 
 import com.dashbrains.stoneforge.network.proto.DescribeRequest
 import com.dashbrains.stoneforge.network.proto.DescribeResponse
+import com.dashbrains.stoneforge.network.proto.PeerEnvelope
 import com.dashbrains.stoneforge.network.proto.PeerGrpc
 import com.dashbrains.stoneforge.network.proto.PeerMessage
 import com.dashbrains.stoneforge.network.proto.SendResponse
@@ -51,7 +52,7 @@ internal class PeerConnections(
     private val nodeId: String,
     private val instanceId: Long,
     private val directory: PeerDirectory,
-    /** See [PeerMessage.getSplitKeysHash]. */
+    /** See [PeerEnvelope.getSplitKeysHash]. */
     private val splitKeysHash: Long,
     private val nanoTime: () -> Long,
     private val knownInstance: (String) -> Long?,
@@ -143,7 +144,7 @@ internal class PeerConnections(
             .keepAliveTimeout(KEEP_ALIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .build()
 
-        /** gRPC request observers need one writer at a time. Response callbacks never take this monitor. */
+        /** Guards the choice of the stream. Response callbacks never take this monitor, and nothing is written under it but a probe. */
         private val sendLock = Any()
         private val stream = AtomicReference<OpenStream?>()
         private var lastReconnect = nanoTime()
@@ -161,16 +162,20 @@ internal class PeerConnections(
         }
 
         /** Asks whether the other node still accepts this one. It answers only if it does not. */
-        fun checkStanding() = synchronized(sendLock) {
-            val open = stream.get()
-            val isDue = nanoTime() - lastCheck >= TimeUnit.SECONDS.toNanos(STANDING_CHECK_SECONDS)
+        fun checkStanding() {
+            val due = synchronized(sendLock) {
+                val open = stream.get()
+                val isDue = nanoTime() - lastCheck >= TimeUnit.SECONDS.toNanos(STANDING_CHECK_SECONDS)
 
-            if (open == null) {
-                if (nextProbe || isDue) probe()
-            } else if (isDue && !open.probe && !open.isFinished && open.requests?.isReady == true) {
-                lastCheck = nanoTime()
-                open.requests?.onNext(envelope(PeerMessage.newBuilder()))
+                if (open == null) {
+                    if (nextProbe || isDue) probe()
+                    return
+                }
+
+                open.takeIf { isDue && !it.probe && !it.isFinished && it.requests?.isReady == true }?.also { lastCheck = nanoTime() }
             }
+
+            due?.write(emptyList())
         }
 
         private fun isReady(): Boolean = channel.getState(false) == ConnectivityState.READY
@@ -205,24 +210,26 @@ internal class PeerConnections(
             }
 
             val open = if (current == null) openStream(probe = false) else current.takeIf { !it.probe && it.requests?.isReady == true }
-            val requests = open?.requests ?: return false
-            if (open.isFinished) return false
+            if (open?.requests == null || open.isFinished) return false
 
-            requests.onNext(envelope(PeerMessageCodec.encode(rangeId, message)))
-
-            return true
+            return open.outgoing.add(PeerMessageCodec.encode(rangeId, message))
         }
 
         private fun probe() {
             val requests = openStream(probe = true)?.requests ?: return
 
             lastCheck = nanoTime()
-            requests.onNext(envelope(PeerMessage.newBuilder()))
+            requests.onNext(envelope(emptyList()))
             requests.onCompleted()
         }
 
-        private fun envelope(message: PeerMessage.Builder): PeerMessage =
-            message.setFrom(nodeId).setTo(peerId).setSplitKeysHash(splitKeysHash).setInstanceId(instanceId).build()
+        private fun envelope(messages: List<PeerMessage>): PeerEnvelope = PeerEnvelope.newBuilder()
+            .setFrom(nodeId)
+            .setTo(peerId)
+            .setSplitKeysHash(splitKeysHash)
+            .setInstanceId(instanceId)
+            .addAllMessages(messages)
+            .build()
 
         private fun openStream(probe: Boolean): OpenStream? {
             val lastRefusal = refusedAt
@@ -235,7 +242,7 @@ internal class PeerConnections(
             stream.set(opened)
             var stub = PeerGrpc.newStub(channel).withOnReadyThreshold(MAX_WAITING_BYTES)
             if (opened.probe) stub = stub.withDeadlineAfter(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            opened.requests = stub.deliver(opened) as ClientCallStreamObserver<PeerMessage>
+            opened.requests = stub.deliverTogether(opened) as ClientCallStreamObserver<PeerEnvelope>
             if (!opened.probe) logger.info("node {} connected to {}", nodeId, peerId)
 
             return opened.takeIf { stream.get() === it }
@@ -251,12 +258,26 @@ internal class PeerConnections(
         }
 
         private inner class OpenStream(val probe: Boolean) : StreamObserver<SendResponse> {
-            var requests: ClientCallStreamObserver<PeerMessage>? = null
+            var requests: ClientCallStreamObserver<PeerEnvelope>? = null
+            val outgoing = OutgoingMessages(MAX_WAITING_BYTES, ::write)
             private var response: SendResponse? = null
 
             @Volatile
             var isFinished = false
                 private set
+
+            /** Messages that still wait when the stream ends are lost, like those that are on their way. */
+            @Synchronized
+            fun write(messages: List<PeerMessage>) {
+                if (isFinished) return
+
+                val current = requests ?: return
+                try {
+                    current.onNext(envelope(messages))
+                } catch (failure: RuntimeException) {
+                    current.cancel("could not send a message", failure)
+                }
+            }
 
             override fun onNext(value: SendResponse) {
                 response = value

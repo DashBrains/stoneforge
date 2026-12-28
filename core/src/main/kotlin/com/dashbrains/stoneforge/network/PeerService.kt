@@ -2,8 +2,8 @@ package com.dashbrains.stoneforge.network
 
 import com.dashbrains.stoneforge.network.proto.DescribeRequest
 import com.dashbrains.stoneforge.network.proto.DescribeResponse
+import com.dashbrains.stoneforge.network.proto.PeerEnvelope
 import com.dashbrains.stoneforge.network.proto.PeerGrpc
-import com.dashbrains.stoneforge.network.proto.PeerMessage
 import com.dashbrains.stoneforge.network.proto.SendResponse
 import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
 import com.dashbrains.stoneforge.raft.ReplicaMessage
@@ -42,7 +42,7 @@ internal class PeerService(
     private val founders: Set<String>,
     private val directory: PeerDirectory,
     private val knownPeers: KnownPeers,
-    /** See [PeerMessage.getSplitKeysHash]. */
+    /** See [PeerEnvelope.getSplitKeysHash]. */
     private val splitKeysHash: Long,
     private val voters: () -> Map<String, InetSocketAddress?>,
     private val description: () -> DescribeResponse?,
@@ -59,7 +59,7 @@ internal class PeerService(
         responses.onCompleted()
     }
 
-    override fun deliver(responses: StreamObserver<SendResponse>): StreamObserver<PeerMessage> {
+    override fun deliverTogether(responses: StreamObserver<SendResponse>): StreamObserver<PeerEnvelope> {
         val stream = responses as ServerCallStreamObserver<SendResponse>
         stream.disableAutoRequest()
         stream.request(1)
@@ -67,39 +67,30 @@ internal class PeerService(
         return Receiver(stream)
     }
 
-    private inner class Receiver(private val stream: ServerCallStreamObserver<SendResponse>) : StreamObserver<PeerMessage> {
+    private inner class Receiver(private val stream: ServerCallStreamObserver<SendResponse>) : StreamObserver<PeerEnvelope> {
         private val window = ReceiveWindow(maxUnhandledBytes) { stream.request(1) }
         private var isClosed = false
 
-        override fun onNext(message: PeerMessage) {
+        override fun onNext(envelope: PeerEnvelope) {
             if (isClosed) return
 
-            if (message.to != nodeId) {
-                return reject("node $nodeId got a message from ${message.from} to ${message.to}, check the member addresses")
+            if (envelope.to != nodeId) {
+                return reject("node $nodeId got a message from ${envelope.from} to ${envelope.to}, check the member addresses")
             }
-            if (message.splitKeysHash != splitKeysHash) {
-                return reject("node $nodeId got a message from ${message.from}, which has other split keys in its settings")
+            if (envelope.splitKeysHash != splitKeysHash) {
+                return reject("node $nodeId got a message from ${envelope.from}, which has other split keys in its settings")
             }
-            if (message.instanceId == 0L) {
-                return reject("node $nodeId got a message from ${message.from} without an instance ID")
+            if (envelope.instanceId == 0L) {
+                return reject("node $nodeId got a message from ${envelope.from} without an instance ID")
             }
 
-            val knownInstance = knownPeers[message.from]
-            val standing = peerStanding(message.from, message.instanceId, directory.membersForTraffic(), founders, knownInstance)
-            if (standing == Refusal.UNKNOWN || standing == Refusal.REMOVED) directory.noteStranger(message.from)
+            val knownInstance = knownPeers[envelope.from]
+            val standing = peerStanding(envelope.from, envelope.instanceId, directory.membersForTraffic(), founders, knownInstance)
+            if (standing == Refusal.UNKNOWN || standing == Refusal.REMOVED) directory.noteStranger(envelope.from)
             if (standing != Refusal.NONE) return finish(standing)
 
-            val isProbe = message.rangeId == 0L && message.contentCase == PeerMessage.ContentCase.CONTENT_NOT_SET
-            val decoded = if (isProbe) null else {
-                try {
-                    PeerMessageCodec.decode(message)
-                } catch (failure: RuntimeException) {
-                    return reject("node $nodeId cannot read a message from ${message.from}")
-                }
-            }
-
             val instance = try {
-                knownInstance ?: knownPeers.remember(message.from, message.instanceId)
+                knownInstance ?: knownPeers.remember(envelope.from, envelope.instanceId)
             } catch (failure: Exception) {
                 if (failure !is RocksDBException && failure !is IOException) throw failure
 
@@ -107,12 +98,26 @@ internal class PeerService(
                 onStorageFailure(failure)
                 return stream.onError(Status.INTERNAL.withDescription("node $nodeId could not record a peer").asException())
             }
-            if (instance != message.instanceId) return finish(Refusal.OTHER_INSTANCE)
-            if (decoded == null) return stream.request(1)
+            if (instance != envelope.instanceId) return finish(Refusal.OTHER_INSTANCE)
+            if (envelope.messagesCount == 0) return stream.request(1)
 
-            val size = message.serializedSize + MESSAGE_OVERHEAD_BYTES
-            window.onReceived(size)
-            receiver.receive(message.from, message.rangeId, decoded) { window.onHandled(size) }
+            receiveAll(envelope)
+        }
+
+        /** Hands over the messages one by one. A message that this node cannot read ends the stream, but not those before it. */
+        private fun receiveAll(envelope: PeerEnvelope) {
+            val sizes = envelope.messagesList.map { it.serializedSize + MESSAGE_OVERHEAD_BYTES }
+            window.onReceived(sizes.sum())
+
+            for ((message, size) in envelope.messagesList.zip(sizes)) {
+                val decoded = try {
+                    PeerMessageCodec.decode(envelope.from, message)
+                } catch (failure: RuntimeException) {
+                    return reject("node $nodeId cannot read a message from ${envelope.from}")
+                }
+
+                receiver.receive(envelope.from, message.rangeId, decoded) { window.onHandled(size) }
+            }
         }
 
         override fun onError(cause: Throwable) = Unit
