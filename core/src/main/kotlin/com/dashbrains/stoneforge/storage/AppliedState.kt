@@ -225,7 +225,7 @@ internal class AppliedState(
     private fun find(key: Bytes): Bytes? {
         requireOwn(key)
 
-        return database.rocks.get(database.userData, key.toByteArray())?.let(Bytes::of)
+        return database.rocks.get(database.userData, key.shared)?.let(Bytes::owning)
     }
 
     private fun requireOwn(key: Bytes) {
@@ -275,8 +275,8 @@ internal class AppliedState(
         put(database.metadata, appliedIndexKeyOf(range), ByteBuffer.allocate(Long.SIZE_BYTES).putLong(index).array())
 
     private fun WriteBatch.add(mutation: Mutation) = when (mutation) {
-        is Mutation.Put -> put(database.userData, mutation.key.toByteArray(), mutation.value.toByteArray())
-        is Mutation.Delete -> delete(database.userData, mutation.key.toByteArray())
+        is Mutation.Put -> put(database.userData, mutation.key.shared, mutation.value.shared)
+        is Mutation.Delete -> delete(database.userData, mutation.key.shared)
     }
 
     companion object {

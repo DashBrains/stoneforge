@@ -45,7 +45,7 @@ private const val STOP_TIMEOUT_SECONDS = 30L
  * node leads. A store call ends within about eight seconds, even if the cluster has no leader.
  */
 class StoneforgeNode private constructor(
-    private val database: NodeDatabase,
+    internal val database: NodeDatabase,
     private val executors: RangeExecutors,
     private val connections: PeerConnections,
     private val knownPeers: KnownPeers,

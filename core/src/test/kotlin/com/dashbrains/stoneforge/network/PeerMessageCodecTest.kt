@@ -6,9 +6,12 @@ import com.dashbrains.stoneforge.Entry
 import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
+import com.dashbrains.stoneforge.network.proto.AppendRequest
 import com.dashbrains.stoneforge.network.proto.PeerMessage
+import com.dashbrains.stoneforge.network.proto.RaftContent
 import com.dashbrains.stoneforge.raft.ChangeResult
 import com.dashbrains.stoneforge.raft.LogOperation
+import com.dashbrains.stoneforge.raft.LogRecordCodec
 import com.dashbrains.stoneforge.raft.NodeId
 import com.dashbrains.stoneforge.raft.Replacement
 import com.dashbrains.stoneforge.raft.ReplacementStep
@@ -20,6 +23,7 @@ import com.dashbrains.stoneforge.raft.toGroupMembers
 import com.dashbrains.stoneforge.raft.toView
 import com.dashbrains.stoneforge.storage.GroupMembers
 import com.dashbrains.stoneforge.storage.StatePart
+import com.google.protobuf.ByteString
 import io.microraft.MembershipChangeMode
 import io.microraft.model.impl.DefaultRaftModelFactory
 import io.microraft.model.message.AppendEntriesRequest
@@ -27,6 +31,7 @@ import io.microraft.model.message.InstallSnapshotRequest
 import io.microraft.model.message.RaftMessage
 import java.net.InetSocketAddress
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
@@ -93,6 +98,18 @@ class PeerMessageCodecTest {
         assertEquals(request.toString(), received.toString())
         assertEquals(listOf(10L, 11L, 12L), received.logEntries.map { it.index })
         assertEquals(operations, received.logEntries.map { it.operation })
+        for ((sent, arrived) in request.logEntries.zip(received.logEntries)) {
+            val stored = LogRecordCodec.encodeAndKeep(sent.term, sent.operation as LogOperation)
+            assertContentEquals(stored, LogRecordCodec.encodeAndKeep(arrived.term, arrived.operation as LogOperation))
+        }
+    }
+
+    @Test
+    fun `refuses a log entry that is not readable`() {
+        val append = AppendRequest.newBuilder().addEntries(ByteString.copyFromUtf8("damaged"))
+        val message = PeerMessage.newBuilder().setRangeId(1).setRaft(RaftContent.newBuilder().setTerm(1).setAppendRequest(append)).build()
+
+        assertFailsWith<IllegalArgumentException> { PeerMessageCodec.decode("n1", message) }
     }
 
     @Test
@@ -193,7 +210,7 @@ class PeerMessageCodecTest {
         val almostFull = List(1024) { Entry(key, Bytes.of(ByteArray(1024 - 40))) }
         val part = StatePart(-1, Long.MAX_VALUE, almostFull + Entry(largest, Bytes.EMPTY), nextKey = largest)
 
-        val encoded = PeerMessageCodec.encode(1, ReplicaMessage.Data(-1, viewId = -1, largest, part)).build()
+        val encoded = PeerMessageCodec.encode(1, ReplicaMessage.Data(-1, viewId = -1, largest, part))
 
         assertTrue(encoded.serializedSize < MAX_MESSAGE_BYTES, "${encoded.serializedSize} bytes")
     }
@@ -201,19 +218,19 @@ class PeerMessageCodecTest {
     @Test
     fun `a Raft message belongs to the group of its range`() {
         val vote = models.createVoteResponseBuilder().setGroupId(raftGroupId(7)).setSender(sender).setTerm(3).setGranted(true).build()
-        val encoded = PeerMessageCodec.encode(7, ReplicaMessage.Raft(vote)).setFrom("n1").setTo("n2").build()
+        val encoded = PeerMessageCodec.encode(7, ReplicaMessage.Raft(vote))
 
         assertEquals(7, encoded.rangeId)
-        assertEquals(raftGroupId(7), (PeerMessageCodec.decode(encoded) as ReplicaMessage.Raft).message.groupId)
+        assertEquals(raftGroupId(7), (PeerMessageCodec.decode("n1", encoded) as ReplicaMessage.Raft).message.groupId)
     }
 
     @Test
     fun `refuses a message that this version does not know`() {
-        val unknown = PeerMessage.newBuilder().setFrom("n1").setTo("n2").build()
+        val unknown = PeerMessage.getDefaultInstance()
 
-        assertFailsWith<IllegalArgumentException> { PeerMessageCodec.decode(unknown) }
+        assertFailsWith<IllegalArgumentException> { PeerMessageCodec.decode("n1", unknown) }
     }
 
     private fun overTheNetwork(message: ReplicaMessage): ReplicaMessage =
-        PeerMessageCodec.decode(PeerMessage.parseFrom(PeerMessageCodec.encode(1, message).setFrom("n1").setTo("n2").build().toByteArray()))
+        PeerMessageCodec.decode("n1", PeerMessage.parseFrom(PeerMessageCodec.encode(1, message).toByteArray()))
 }

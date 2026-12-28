@@ -46,6 +46,21 @@ class ReplicatedStateMachineTest {
         }
     }
 
+    /** The log keeps applied entries in memory until the next snapshot. */
+    @Test
+    fun `an applied write no longer keeps its encoded form`() {
+        NodeDatabase.open(directory).use { database ->
+            val machine = stateMachine(database)
+            val writes = List(2) { put("value").also { LogRecordCodec.encodeAndKeep(term = 1, it) } }
+            assertEquals(true, writes.all { it.record != null })
+
+            machine.runOperation(2, writes[0])
+            machine.runOperation(1, writes[1])
+
+            assertEquals(listOf(null, null), writes.map { it.record })
+        }
+    }
+
     @Test
     fun `refuses all work after a failed apply and reports it once`() {
         NodeDatabase.open(directory).use { database ->

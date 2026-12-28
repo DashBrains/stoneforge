@@ -68,7 +68,7 @@ internal class RocksRaftStore(
         entries.forEach { entry ->
             val operation = entry.operation as? LogOperation
                 ?: throw IOException("cannot store a ${entry.operation.javaClass.name} in the log")
-            batch.put(database.raftLog, logKey(entry.index), LogRecordCodec.encode(entry.term, operation))
+            batch.put(database.raftLog, logKey(entry.index), LogRecordCodec.encodeAndKeep(entry.term, operation))
         }
     }
 

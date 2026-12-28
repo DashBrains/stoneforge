@@ -13,14 +13,27 @@ import com.dashbrains.stoneforge.raft.proto.SplitRecord
 import com.dashbrains.stoneforge.raft.proto.WriteRecord
 import com.dashbrains.stoneforge.storage.GroupMembers
 import com.google.protobuf.ByteString
+import com.google.protobuf.UnsafeByteOperations
 import io.microraft.MembershipChangeMode
 
 /** Converts log entries to and from the records that nodes store and send. */
 internal object LogRecordCodec {
 
-    fun encode(term: Int, operation: LogOperation): ByteArray = toRecord(term, operation).toByteArray()
+    /** Returns the bytes of a record. Nobody may change them, because the disk and the messages to other nodes share them. */
+    fun encode(term: Int, operation: LogOperation): ByteArray =
+        (operation as? LogOperation.ApplyWrite)?.record?.takeIf { it.term == term }?.bytes ?: toRecord(term, operation).toByteArray()
 
-    fun toRecord(term: Int, operation: LogOperation): LogRecord {
+    /** Like [encode], and keeps the bytes for the messages that carry the entry next. */
+    fun encodeAndKeep(term: Int, operation: LogOperation): ByteArray =
+        encode(term, operation).also {
+            if (operation is LogOperation.ApplyWrite && operation.record?.term != term) operation.record = EncodedRecord(term, it)
+        }
+
+    /** Decodes an entry that another node sent and keeps the bytes, because this node stores the same ones. */
+    fun decodeAndKeep(bytes: ByteArray): DecodedLogRecord =
+        decode(bytes).also { if (it.operation is LogOperation.ApplyWrite) it.operation.record = EncodedRecord(it.term, bytes) }
+
+    private fun toRecord(term: Int, operation: LogOperation): LogRecord {
         val record = LogRecord.newBuilder().setTerm(term)
 
         when (operation) {
@@ -35,7 +48,7 @@ internal object LogRecordCodec {
 
     fun decode(bytes: ByteArray): DecodedLogRecord = fromRecord(LogRecord.parseFrom(bytes))
 
-    fun fromRecord(record: LogRecord): DecodedLogRecord {
+    private fun fromRecord(record: LogRecord): DecodedLogRecord {
         val operation = when (record.operationCase) {
             LogRecord.OperationCase.WRITE -> LogOperation.ApplyWrite(fromRecord(record.write))
             LogRecord.OperationCase.SPLIT -> fromRecord(record.split)
@@ -105,8 +118,11 @@ internal object LogRecordCodec {
     )
 }
 
-internal fun Bytes.toByteString(): ByteString = ByteString.copyFrom(toByteArray())
+internal fun Bytes.toByteString(): ByteString = UnsafeByteOperations.unsafeWrap(shared)
 
-internal fun ByteString.toBytes(): Bytes = Bytes.of(toByteArray())
+internal fun ByteString.toBytes(): Bytes = Bytes.owning(toByteArray())
+
+/** The bytes of a log record with its [term]. The same write can enter the log again in a later one. */
+internal class EncodedRecord(val term: Int, val bytes: ByteArray)
 
 internal data class DecodedLogRecord(val term: Int, val operation: LogOperation)
