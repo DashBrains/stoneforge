@@ -33,8 +33,8 @@ class NodeJoiningTest {
     @TempDir
     lateinit var directory: Path
 
-    private val addresses = localAddresses(listOf("n1", "n2", "n3", "new"))
-    private val founders = addresses.filterKeys { it != "new" }
+    private val addresses = localAddresses(listOf("n1", "n2", "n3", "new", "later"))
+    private val founders = addresses.filterKeys { it.startsWith("n") && it != "new" }
     private val splitKeys = listOf(Bytes.ofUtf8("m"))
     private val running = mutableListOf<StoneforgeNode>()
 
@@ -62,6 +62,18 @@ class NodeJoiningTest {
         new.close()
         running -= new
         assertFalse(start(joining("new").copy(joinThrough = null)).stopped.isDone)
+    }
+
+    /** The member has to pass on the request, because it does not hold the list of nodes itself. */
+    @Test
+    fun `a node joins through a member that holds no range`() {
+        val members = startMajority()
+        val new = start(joining("new"))
+        val later = start(joining("later").copy(joinThrough = addresses.getValue("new")))
+
+        for (node in members + new + later) awaitNode(node, "later")
+        val key = Bytes.ofUtf8("a")
+        assertEquals(WriteResult.Applied, later.put(key, key).get(20, TimeUnit.SECONDS))
     }
 
     /** The member stores the node, but its answer never arrives. */

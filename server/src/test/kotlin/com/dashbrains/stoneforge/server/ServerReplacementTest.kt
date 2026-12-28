@@ -98,7 +98,7 @@ class ServerReplacementTest {
         val removed = founders.getValue("n1").launch().also(launched::add)
         assertTrue(removed.process.waitFor(30, TimeUnit.SECONDS), "removed node kept running:\n${removed.text()}")
         assertEquals(1, removed.process.exitValue(), removed.text())
-        assertContains(removed.text(), "node n1 is stopping: node n1 was removed from the cluster")
+        assertContains(removed.text(), "node n1 is stopping because node n1 was removed from the cluster")
         assertContains(removed.text(), "start it as a new node with an empty directory and a new ID")
     }
 }

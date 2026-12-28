@@ -25,9 +25,13 @@ internal class NewNodeCheck(
     private val addressOf: (String) -> InetSocketAddress?,
 ) {
 
-    /** Returns what is wrong, or `null` if the new node is ready. */
+    /** Returns what is wrong, or `null` if the new node is ready. Fails if it never can be. */
     fun problemWith(newNodeId: String): CompletableFuture<String?> {
         val list = nodes()
+        if (list[newNodeId]?.isRemoved == true) {
+            return CompletableFuture.failedFuture(IllegalArgumentException("node $newNodeId was removed from the cluster, so the new node needs another ID"))
+        }
+
         val address = addressOf(newNodeId)
         if (list[newNodeId] == null || address == null) {
             return CompletableFuture.completedFuture("$newNodeId has not joined this cluster, so start it with the address of a running member")

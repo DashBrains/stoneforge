@@ -76,7 +76,7 @@ class StoneforgeNode private constructor(
 
     /**
      * Replaces a dead node in all its ranges. Start the new node first with [NodeOptions.joinThrough].
-     * At the end, the dead node leaves the list of nodes for ever. If it comes back, it learns that and stops.
+     * At the end, the dead node leaves the list of nodes forever. If it comes back, it learns that and stops.
      * Run one replacement at a time in the cluster. Until it ends, the ranges of the dead node cannot tolerate
      * another failure. The call can be repeated on this node or another one. It waits as
      * long as the new node or a majority does not answer. Cancelling stops after the current step.
@@ -136,7 +136,7 @@ class StoneforgeNode private constructor(
                     val running = replicas ?: return
                     if (running.isStopping || !failed.compareAndSet(false, true)) return
 
-                    logger.error("node {} is stopping: {}", identity.nodeId, reason, failure)
+                    logger.error("node {} is stopping because {}", identity.nodeId, reason, failure)
                     running.stop()
                 }
 
@@ -196,7 +196,7 @@ class StoneforgeNode private constructor(
                     directory = directory,
                     nodes = nodes::current,
                     onJoin = registry::join,
-                    onStorageFailure = { failure -> stopBecause("it could not record a peer", failure) },
+                    onStorageFailure = { failure -> stopBecause("it could not store the list of nodes or a peer", failure) },
                     onNodeMessage = { sender, message ->
                         if (message is NodeMessage.Nodes) nodes.offer(message.list) else running.receive(sender, message)
                     },

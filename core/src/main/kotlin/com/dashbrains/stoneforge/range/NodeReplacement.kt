@@ -155,7 +155,7 @@ internal class NodeReplacement(
             return next == null
         }
 
-        private fun removeOld(): Unit = await("list of nodes", operation = { remove(replacement.old) }, repeat = ::removeOld) {
+        private fun removeOld(): Unit = await("cluster range", operation = { remove(replacement.old) }, repeat = ::removeOld) {
             progress("removed ${replacement.old} from the list of nodes")
             finish()
         }

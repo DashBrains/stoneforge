@@ -77,6 +77,6 @@ data class NodeOptions(
         val own = ClusterNode(nodeId, members.getValue(nodeId).unresolved(), instanceId)
         val cluster = join(own, joinThrough)
 
-        return cluster.identityOf(own).claim(database, cluster.nodes)
+        return cluster.identityOf(own).claim(database, cluster.nodes, cluster.metFounders)
     }
 }

@@ -128,9 +128,11 @@ internal class NodeReplicas private constructor(
 
     /**
      * Calls [onHandled] once the replica of the range has handled [message], or at once if there is
-     * none. That is normal right after a split, until this node has applied it as well.
+     * none. That is normal right after a split, until this node has applied it as well. A node that stops takes
+     * no more messages, because it can do so after it learned that it must not vote anymore.
      */
     fun receive(sender: String, rangeId: Long, message: ReplicaMessage, onHandled: () -> Unit) {
+        if (isStopping) return onHandled()
         if (message is ReplicaMessage.Call && routing.awaits(message)) return routing.receive(sender, rangeId, message, onHandled)
 
         val replica = table.find(rangeId)

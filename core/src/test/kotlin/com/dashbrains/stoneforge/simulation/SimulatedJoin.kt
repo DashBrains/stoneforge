@@ -49,7 +49,10 @@ internal class SimulatedJoin(private val cluster: SimulatedCluster, private val 
                 onAnswer()
 
                 try {
-                    return JoinAnswer.of(JoinAnswer(member.membership.directory.founderAddresses(), member.membership.identity.splitKeys, member.membership.identity.copies, answer.get()).toResponse())
+                    val (identity, directory) = member.membership.let { it.identity to it.directory }
+                    val met = directory.metFounders(answer.get())
+
+                    return JoinAnswer.of(JoinAnswer(directory.founderAddresses(), identity.splitKeys, identity.copies, answer.get(), met).toResponse())
                 } catch (failure: ExecutionException) {
                     if (failure.cause !is StoreException) throw failure.cause ?: failure
                 }

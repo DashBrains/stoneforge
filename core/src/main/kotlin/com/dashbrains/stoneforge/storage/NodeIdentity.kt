@@ -72,10 +72,11 @@ internal data class NodeIdentity(
     /**
      * Stores this identity and the first ranges durably if the database is new. Otherwise checks the
      * node, founders and split keys, then returns its existing identity. Call before opening any range.
-     * A new database also gets [nodes], which is the list that the cluster gave a node that joined.
+     * A new database also gets [nodes], which is the list that the cluster gave a node that joined,
+     * and [metFounders], which are the instances of the founders that this list lacks.
      */
-    fun claim(database: NodeDatabase, nodes: NodeList? = null): NodeIdentity {
-        val stored = read(database, nodeId) ?: return withInstanceId().also { it.store(database, nodes) }
+    fun claim(database: NodeDatabase, nodes: NodeList? = null, metFounders: Map<String, Long> = emptyMap()): NodeIdentity {
+        val stored = read(database, nodeId) ?: return withInstanceId().also { it.store(database, nodes, metFounders) }
 
         check(stored.members == members) { "this data belongs to a cluster of ${stored.members}, not $members" }
         check(stored.copies == copies) { "this data was created with ${stored.copies} copies, which cannot change" }
@@ -89,7 +90,7 @@ internal data class NodeIdentity(
 
     private fun withInstanceId(): NodeIdentity = if (instanceId != 0L) this else copy(instanceId = newInstanceId())
 
-    private fun store(database: NodeDatabase, nodes: NodeList?) {
+    private fun store(database: NodeDatabase, nodes: NodeList?, metFounders: Map<String, Long>) {
         val record = recordOf(nodeId, instanceId)
             .addAllMembers(members)
             .addAllSplitKeys(splitKeys.map { ByteString.copyFrom(it.toByteArray()) })
@@ -104,6 +105,7 @@ internal data class NodeIdentity(
                 if (nodeId in firstMembersOf(range)) RangeList.put(batch, database, range)
             }
             nodes?.let { StoredNodeList.put(batch, database, it) }
+            for ((id, instanceId) in metFounders) KnownPeers.put(batch, database, id, instanceId)
             database.write(batch)
         }
         database.sync()

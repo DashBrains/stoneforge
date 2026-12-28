@@ -77,7 +77,7 @@ internal class StoredNodeList(private val database: NodeDatabase, private val id
     }
 
     companion object {
-        private const val ADVICE = "Do not start it with this data again. If you still need the machine, start it as a new node with an empty directory and a new ID"
+        private const val ADVICE = "Do not start it with this data again. If you still need the machine, start it as a new node with an empty directory and a new ID."
 
         fun put(batch: WriteBatch, database: NodeDatabase, list: NodeList) = batch.put(database.metadata, LIST_KEY, list.toRecord().toByteArray())
     }

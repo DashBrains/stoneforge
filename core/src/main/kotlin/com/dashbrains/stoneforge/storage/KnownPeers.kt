@@ -9,7 +9,8 @@ private val PEER_PREFIX = "peers/v4/".encodeToByteArray()
 
 /**
  * The first instance that a node met of each founder that is not registered in the list of nodes yet. Until then,
- * nothing else shows that a founder has lost its data. An entry stays after the registration, but no longer counts.
+ * nothing else shows that a founder has lost its data. A node that joins gets the entries of the member it asks.
+ * An entry stays after the registration, but no longer counts.
  */
 internal class KnownPeers(private val database: NodeDatabase) : AutoCloseable {
     private val instances = ConcurrentHashMap<String, Long>()
@@ -37,7 +38,7 @@ internal class KnownPeers(private val database: NodeDatabase) : AutoCloseable {
 
         instances.getOrPut(id) {
             WriteBatch().use { batch ->
-                batch.put(database.metadata, PEER_PREFIX + id.encodeToByteArray(), KnownPeerRecord.newBuilder().setInstanceId(instanceId).build().toByteArray())
+                put(batch, database, id, instanceId)
                 database.write(batch)
             }
             database.sync()
@@ -50,5 +51,10 @@ internal class KnownPeers(private val database: NodeDatabase) : AutoCloseable {
     @Synchronized
     override fun close() {
         isClosed = true
+    }
+
+    companion object {
+        fun put(batch: WriteBatch, database: NodeDatabase, id: String, instanceId: Long) =
+            batch.put(database.metadata, PEER_PREFIX + id.encodeToByteArray(), KnownPeerRecord.newBuilder().setInstanceId(instanceId).build().toByteArray())
     }
 }

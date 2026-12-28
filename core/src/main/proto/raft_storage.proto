@@ -88,7 +88,7 @@ message ClusterNodeRecord {
   enum State {
     UNKNOWN = 0;
     ACTIVE = 1;
-    // Stays for ever, so that nobody uses the ID again.
+    // Stays forever, so that nobody uses the ID again.
     REMOVED = 2;
   }
 
