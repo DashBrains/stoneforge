@@ -148,6 +148,42 @@ public class LeadershipTransferTest extends BaseTest {
     }
 
     @Test(timeout = 300_000)
+    public void when_membershipChangeTriggeredDuringLeadershipTransfer_then_membershipChangeFails() {
+        RaftConfig config = RaftConfig.newBuilder().setLeaderHeartbeatPeriodSecs(1).setLeaderHeartbeatTimeoutSecs(30)
+                .build();
+        group = LocalRaftGroup.start(3, config);
+        RaftNodeImpl leader = group.waitUntilLeaderElected();
+
+        leader.replicate(applyValue("val1")).join();
+
+        List<RaftNodeImpl> followers = group.getNodesExcept(leader.getLocalEndpoint());
+        RaftEndpoint target = followers.get(0).getLocalEndpoint();
+        for (RaftNodeImpl follower : followers) {
+            group.dropMessagesTo(leader.getLocalEndpoint(), follower.getLocalEndpoint(), AppendEntriesRequest.class);
+        }
+
+        // The transfer waits until this operation is committed.
+        CompletableFuture<Ordered<Object>> operation = leader.replicate(applyValue("val2"));
+        CompletableFuture<Ordered<Object>> transfer = leader.transferLeadership(target);
+        CompletableFuture<?> removal = leader.changeMembership(target, REMOVE_MEMBER, 0);
+
+        for (RaftNodeImpl follower : followers) {
+            group.allowAllMessagesTo(leader.getLocalEndpoint(), follower.getLocalEndpoint());
+        }
+
+        try {
+            removal.join();
+            fail();
+        } catch (CompletionException e) {
+            assertThat(e).hasCauseInstanceOf(CannotReplicateException.class);
+        }
+
+        operation.join();
+        transfer.join();
+        assertThat(group.waitUntilLeaderElected().getLocalEndpoint()).isEqualTo(target);
+    }
+
+    @Test(timeout = 300_000)
     public void when_leadershipTransferTriggeredDuringNoOperationCommitted_then_leadershipTransferSucceeds() {
         group = LocalRaftGroup.start(3);
         RaftNodeImpl leader = group.waitUntilLeaderElected();
