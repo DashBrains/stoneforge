@@ -138,11 +138,11 @@ class PeerConnectionsTest {
     }
 
     @Test
-    fun `a message that cannot be read does not harm those before it`() {
+    fun `a message that cannot be read does not harm those before it and drops those behind it`() {
         startServer("n2")
         val good = List(2) { PeerMessageCodec.encode(rangeId = 1, ReplicaMessage.DataExpired(it.toLong())) }
         val envelope = PeerEnvelope.newBuilder().setFrom("n1").setTo("n2").setInstanceId(20).setSplitKeysHash(1)
-            .addAllMessages(good + PeerMessage.getDefaultInstance()).build()
+            .addAllMessages(good + PeerMessage.getDefaultInstance() + good).build()
 
         assertFailsWith<ExecutionException> { deliverToPeer(addresses.getValue("n2"), envelope) }
 

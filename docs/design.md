@@ -245,9 +245,9 @@ Each node listens on its member address for the other nodes. A server also liste
 
 ### Between nodes
 
-A node opens one stream to each other node and sends all its messages there. A message that finds none before it leaves at once. Messages of any range that come while the node still writes the ones before wait and then leave together, about 1 MiB at a time. Under load, many writes and their answers thus share the cost of one network message, and no timer holds one back. They share nothing else. Each write has its own answer, and a failed one does not change the others. If the connection breaks, the outcome of every write in the message is unknown, as if each had been sent alone.
+A node opens one stream to each other node and sends all its messages there. A message that finds none before it leaves at once. Messages of any range that come while the node still writes the ones before wait and then leave together, up to 1 MiB at a time. A larger message leaves alone. Under load, many writes and their answers thus share the cost of one network message, and no timer holds one back. They share nothing else. Each write has its own answer, and a failed one does not change the others. If the connection breaks, the outcome of every write in the message is unknown, as if each had been sent alone.
 
-The node drops a message if the connection is down or if 16 MiB already wait to be sent. Raft, the data transfer and strong reads repeat what gets no answer. A write that another node passes on is never repeated, because the leader would apply it twice. A node that restarts gets messages again after about a second.
+The node drops a message if the connection is down or if too much already waits to be sent. Up to 8 MiB can wait in the queue of the node and 8 MiB more in gRPC. Raft, the data transfer and strong reads repeat what gets no answer. A write that another node passes on is never repeated, because the leader would apply it twice. A node that restarts gets messages again after about a second.
 
 Each message names its range. A node takes more messages from a stream while fewer than 16 MiB of that stream wait for their ranges. Each message counts for 512 bytes more than its content. A range that is stuck therefore does not hold up the others until 16 MiB wait for it. After that, messages wait at the sender.
 

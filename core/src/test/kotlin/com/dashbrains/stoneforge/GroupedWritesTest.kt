@@ -81,17 +81,28 @@ class GroupedWritesTest {
             }
         }
 
-        awaitTrue("the clients wrote too little") { acknowledged.size > 2_000 }
-        val expected = acknowledged.toList()
-        for ((id, node) in ids.zip(running)) node.database.copyAfterPowerLoss(directory.resolve("first/$id"), directory.resolve("second-$id"))
-        isOver.set(true)
-        clients.forEach(Thread::join)
+        val expected = try {
+            awaitTrue("the clients wrote too little") { acknowledged.size > 2_000 }
+
+            acknowledged.toList().also {
+                for ((id, node) in ids.zip(running)) node.database.copyAfterPowerLoss(directory.resolve("first/$id"), directory.resolve("second-$id"))
+            }
+        } finally {
+            isOver.set(true)
+            clients.forEach(Thread::join)
+        }
         close()
 
         start("second") { "second-$it" }
-        val stored = expected.chunked(500).flatMap { keys -> eventually { running[1].getMany(keys) } }
+        val stored = expected.groupBy { it.toByteArray().first() }.values.flatMap { it.chunked(500) }.flatMap { keys ->
+            // A chunk lies in one range, so its answer is not cut short by the other one.
+            val values = eventually { running[1].getMany(keys) }
+            assertEquals(keys.size, values.size)
+            keys.zip(values)
+        }
 
-        assertEquals(emptyList(), expected.zip(stored).filter { it.second == null }.map { it.first })
+        assertEquals(expected.size, stored.size)
+        assertEquals(emptyList(), stored.filter { it.second == null }.map { it.first })
     }
 
     private fun start(name: String, directoryOf: (String) -> String = { "$name/$it" }) {

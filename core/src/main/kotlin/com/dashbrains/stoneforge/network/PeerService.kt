@@ -22,9 +22,6 @@ private val logger = LoggerFactory.getLogger(PeerService::class.java)
 /** Enough that a range which waits for its disk does not hold up the messages for the others. */
 private const val MAX_UNHANDLED_BYTES = 16 * 1024 * 1024
 
-/** About what a small message takes up in memory beyond its content. */
-private const val MESSAGE_OVERHEAD_BYTES = 512
-
 internal fun interface PeerMessageReceiver {
     /** Must call [onHandled] once the message no longer takes up memory, also if it drops the message. */
     fun receive(sender: String, rangeId: Long, message: ReplicaMessage, onHandled: () -> Unit)

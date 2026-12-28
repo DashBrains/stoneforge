@@ -25,7 +25,9 @@ internal object LogRecordCodec {
 
     /** Like [encode], and keeps the bytes for the messages that carry the entry next. */
     fun encodeAndKeep(term: Int, operation: LogOperation): ByteArray =
-        encode(term, operation).also { if (operation is LogOperation.ApplyWrite) operation.record = EncodedRecord(term, it) }
+        encode(term, operation).also {
+            if (operation is LogOperation.ApplyWrite && operation.record?.term != term) operation.record = EncodedRecord(term, it)
+        }
 
     /** Decodes an entry that another node sent and keeps the bytes, because this node stores the same ones. */
     fun decodeAndKeep(bytes: ByteArray): DecodedLogRecord =

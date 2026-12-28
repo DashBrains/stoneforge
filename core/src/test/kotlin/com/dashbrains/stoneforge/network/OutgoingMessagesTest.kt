@@ -48,15 +48,29 @@ class OutgoingMessagesTest {
     }
 
     @Test
-    fun `a group ends with the message that brings it to its limit`() {
-        val large = List(5) { message(it, valueBytes = 600 * 1024) }
+    fun `a group stays within its limit and a larger message leaves alone`() {
+        val messages = listOf(400, 400, 400, 0, 1_500, 0, 0).mapIndexed { number, kibibytes -> message(number, valueBytes = kibibytes * 1024) }
 
         outgoing.add(message(9))
         nextGroup()
-        for (message in large) assertEquals(true, outgoing.add(message))
-        ready.release(4)
+        for (message in messages) assertEquals(true, outgoing.add(message))
+        ready.release(5)
 
-        assertEquals(large.chunked(2), List(3) { nextGroup() })
+        val expected = listOf(messages.subList(0, 2), messages.subList(2, 4), messages.subList(4, 5), messages.subList(5, 7))
+        assertEquals(expected, List(4) { nextGroup() })
+    }
+
+    /** The receiver counts them the same way before it takes more. */
+    @Test
+    fun `many small messages do not leave as one group`() {
+        val count = 3_000
+        outgoing.add(message(9))
+        nextGroup()
+        repeat(count) { assertEquals(true, outgoing.add(message(it))) }
+        ready.release(9)
+
+        val sizes = generateSequence { nextGroup().size }.runningReduce(Int::plus).takeWhile { it < count }.toList() + count
+        assertEquals(2, sizes.size)
     }
 
     @Test

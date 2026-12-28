@@ -31,7 +31,7 @@ private val logger = LoggerFactory.getLogger(PeerConnections::class.java)
  */
 const val MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 
-private const val MAX_WAITING_BYTES = 16 * 1024 * 1024
+private const val MAX_WAITING_BYTES = 8 * 1024 * 1024
 private const val RECONNECT_SECONDS = 1L
 private const val PROBE_TIMEOUT_SECONDS = 5L
 
