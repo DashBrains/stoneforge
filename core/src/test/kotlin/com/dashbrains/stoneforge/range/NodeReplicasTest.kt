@@ -107,7 +107,7 @@ class NodeReplicasTest {
 
         NodeDatabase.open(directory.resolve("data")).use { database ->
             val other = identity.copy(splitKeys = identity.splitKeys.drop(1))
-            val runtime = RangeRuntime(RangeExecutors("test").forUpkeep(), System::nanoTime, Random())
+            val runtime = RangeRuntime(RangeExecutors("test").forRouting(), System::nanoTime, Random())
             assertFailsWith<IllegalStateException> { NodeReplicas.open(other, database, runtime) { range, _ -> error("it opened range ${range.id}") } }
         }
     }
