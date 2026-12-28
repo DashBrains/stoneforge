@@ -99,6 +99,19 @@ class NodeRemovalTest {
         assertEquals("waiting for the leaders of the ranges to confirm that old has none", messages.last())
     }
 
+    /** The planner does nothing then, because it could be cut off itself. */
+    @Test
+    fun `the progress says if most of the nodes do not run`() {
+        val messages = mutableListOf<String>()
+        ranges = listOf(holding(KeyRange.CLUSTER, "local", "b", "old"), holding(KeyRange.ALL, "local", "b", "old"))
+        removal.start(old.id, messages::add)
+        val dead = listOf("x", "y", "z").map { ClusterNode(it, null, 3) }
+        list = NodeList(list.version + 1, list.nodes + dead.associateBy(ClusterNode::id))
+        loop.runFor(1_000)
+
+        assertEquals("only 3 of 6 nodes run. Start or remove the others to go on", messages.last())
+    }
+
     @Test
     fun `a request with an unknown outcome ends the wait`() {
         leaveFailure = StoreException.OutcomeUnknown()

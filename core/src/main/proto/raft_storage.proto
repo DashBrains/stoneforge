@@ -101,7 +101,7 @@ message ClusterNodeRecord {
   // An empty host and zero port mean the address is unknown.
   string host = 2;
   uint32 port = 3;
-  // 0 if the node was removed before it registered itself.
+  // 0 if an operator removed the node before it had registered itself.
   fixed64 instance_id = 4;
   State state = 5;
 }

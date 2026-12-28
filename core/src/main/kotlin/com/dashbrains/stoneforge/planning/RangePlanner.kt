@@ -21,7 +21,6 @@ private val LEAVING_NODE_LOST_AFTER = Duration.ofSeconds(30)
 private val LEARNER_ABANDONED_AFTER = Duration.ofSeconds(30)
 private val PAUSE_AFTER_FAILURE = Duration.ofSeconds(5)
 private val PAUSE_AFTER_SLOW_CHANGE = Duration.ofMinutes(1)
-private val SLOW_NODE_AVOIDED_FOR = Duration.ofHours(1)
 
 private val logger = LoggerFactory.getLogger(RangePlanner::class.java)
 
@@ -42,7 +41,8 @@ internal class RangePlanner(
     private val nodes: () -> NodeList,
     /** The nodes that belong to the cluster, those without a record in the list included. */
     private val memberIds: () -> Set<String>,
-    private val contacts: NodeContacts,
+    /** The nodes that accept messages from this one. */
+    private val reachable: () -> Set<String>,
     private val locations: RangeLocations,
     private val change: (Long, MembersPlan) -> CompletableFuture<MembersStep.Done>,
     private val lostAfter: Duration,
@@ -58,8 +58,14 @@ internal class RangePlanner(
     /** By range, until when it is left alone. */
     private val pausedUntil = mutableMapOf<Long, Long>()
 
-    /** By range and node, until when the node gets no copy of the range if another one can. */
-    private val avoidedUntil = mutableMapOf<Pair<Long, String>, Long>()
+    /**
+     * By range, the nodes that took too long to copy it. They stay here until another node has the copy. If the note ended earlier, two
+     * slow nodes could take turns and lose what they have each time.
+     */
+    private val tooSlow = mutableMapOf<Long, Set<String>>()
+
+    /** A node that this one reaches but that never reports is of no use either. The others refuse its messages if it has lost its data. */
+    private val contacts = NodeContacts({ memberIds() - nodeId }, { reachable().filterTo(mutableSetOf(), locations::hasReportOf) }, nanoTime)
 
     /** The nodes whose loss is in the log already. */
     private var lostNodes = emptySet<String>()
@@ -95,7 +101,7 @@ internal class RangePlanner(
         running.clear()
         learnersSince.clear()
         pausedUntil.clear()
-        avoidedUntil.clear()
+        tooSlow.clear()
         lostNodes = emptySet()
     }
 
@@ -104,7 +110,6 @@ internal class RangePlanner(
         endChanges(now)
         noteLearners(now)
         pausedUntil.values.removeIf { now - it >= 0 }
-        avoidedUntil.values.removeIf { now - it >= 0 }
 
         val view = currentView(now)
         logLostNodes(view)
@@ -131,12 +136,13 @@ internal class RangePlanner(
                 }
                 change.result.isDone -> if (change.isOver(range, now)) {
                     logger.info("node {} finished {}", nodeId, change.describe(rangeId))
+                    if (change.plan.newNode != null) tooSlow -= rangeId
                     running -= rangeId
                 }
                 else -> change.reasonToGiveUp(view, range, now)?.let { end ->
                     logger.info("node {} gives up {}, because {}", nodeId, change.describe(rangeId), end.reason)
                     change.result.cancel(false)
-                    if (end.isTooSlow) change.plan.newNode?.let { avoidedUntil[rangeId to it] = now + SLOW_NODE_AVOIDED_FOR.toNanos() }
+                    if (end.isTooSlow) change.plan.newNode?.let { tooSlow.merge(rangeId, setOf(it), Set<String>::plus) }
                     leaveAlone(rangeId, now + (if (end.isTooSlow) PAUSE_AFTER_SLOW_CHANGE else PAUSE_AFTER_FAILURE).toNanos())
                 }
             }
@@ -181,9 +187,7 @@ internal class RangePlanner(
                     since != null && now - since >= LEARNER_ABANDONED_AFTER.toNanos()
                 }
 
-                val tooSlow = avoidedUntil.keys.filter { it.first == id }.map { it.second }.toSet()
-
-                RangeView(id, voters, learners, locations.sizeOf(id), abandoned, tooSlow, isSetAside = id in pausedUntil)
+                RangeView(id, voters, learners, locations.sizeOf(id), abandoned, tooSlow[id].orEmpty(), isSetAside = id in pausedUntil)
             },
             running = running.mapValues { it.value.plan },
         )
@@ -195,8 +199,8 @@ internal class RangePlanner(
 
         return when {
             outOfReach >= limit -> NodeHealth.LOST
-            // Without its report, the node would look empty and get data that it does not need. A founder without a record gets none either.
-            outOfReach > Duration.ZERO || !locations.hasReportOf(id) || list[id] == null -> NodeHealth.DOWN
+            // A founder without a record gets no data. A node that has not reported yet is out of reach, or it would look empty here.
+            outOfReach > Duration.ZERO || list[id] == null -> NodeHealth.DOWN
             else -> NodeHealth.UP
         }
     }

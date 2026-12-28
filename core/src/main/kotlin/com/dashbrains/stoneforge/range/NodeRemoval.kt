@@ -88,12 +88,17 @@ internal class NodeRemoval(
         private fun obstacle(): String {
             val known = ranges()
             val remaining = known.count { !it.isCompleteWithout(nodeId, copies) }
-            val running = nodes().nodes.values.count { it.state == NodeState.ACTIVE && (it.id == ownId || it.id in reachable()) }
+            val running = reachable() + ownId
+            val list = nodes().nodes.values
+            val staying = list.count { it.state == NodeState.ACTIVE && it.id in running }
+            // The planner needs more than half of these.
+            val counted = list.filter { it.state == NodeState.ACTIVE || it.state == NodeState.LEAVING && it.id in running }.map { it.id }
 
             return when {
                 !coversCluster(known.map(RangeHolding::range)) -> "waiting for reports about all ranges"
                 remaining == 0 -> "waiting for the leaders of the ranges to confirm that $nodeId has none"
-                running < copies -> "each range needs $copies running nodes, but only $running remain. Start another node to go on"
+                staying < copies -> "each range needs $copies running nodes, but only $staying remain. Start another node to go on"
+                counted.count(running::contains) <= counted.size / 2 -> "only ${counted.count(running::contains)} of ${counted.size} nodes run. Start or remove the others to go on"
                 else -> "ranges that still have to give up $nodeId or complete their copies: $remaining"
             }
         }

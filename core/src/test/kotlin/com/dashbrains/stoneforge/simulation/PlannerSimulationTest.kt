@@ -187,6 +187,31 @@ class PlannerSimulationTest {
         assertTrue(cluster.loop.runUntil(20_000) { cluster.runningNodes.all { it.membership.nodes["n3"]?.isRemoved == true } })
     }
 
+    /** It accepts messages, but the others refuse its own, and those that have restarted have never seen a report of it. */
+    @Test
+    fun `a founder that lost its data before it had registered can be removed while it runs`() = SimulatedCluster(
+        seed = 1, directory, nodeCount = 5, splitKeys, balanceLeaders = true, copies = 3, replaceLostNodesAfter = Duration.ofMinutes(30),
+    ).use { cluster ->
+        cluster.isRegistrationPaused = true
+        cluster.loop.runFor(10_000)
+        cluster.lose("n3")
+        cluster.isRegistrationPaused = false
+        assertTrue(cluster.loop.runUntil(30_000) { cluster.runningNodes.all { it.membership.nodes.nodes.size == 4 } })
+        for (key in keys) cluster.store(key)
+        for (id in cluster.nodeIds.toList()) {
+            cluster.crash(id)
+            cluster.start(id)
+            cluster.loop.runFor(15_000)
+        }
+        cluster.startOutside("n3")
+        cluster.loop.runFor(10_000)
+
+        cluster.awaitCall { it.membership.registry.leave("n3") }
+
+        assertTrue(cluster.loop.runUntil(300_000) { cluster.runningNodes.all { it.membership.nodes["n3"]?.isRemoved == true } })
+        cluster.awaitSpread(cluster.nodeIds.toSet())
+    }
+
     @Test
     fun `a split in the middle of a move leaves no member behind`() = withCluster(nodeCount = 3) { cluster ->
         cluster.network.dropMessage = { from, to, _, _ -> from == "n4" || to == "n4" }

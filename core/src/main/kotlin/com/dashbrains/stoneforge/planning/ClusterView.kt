@@ -36,7 +36,7 @@ internal data class RangeView(
     val sizeBytes: Long? = 0,
     /** Those of the [learners] that have waited so long that no other node can still be adding them. */
     val abandoned: Set<String> = emptySet(),
-    /** The nodes that took too long to copy the range a while ago. Another node comes first. */
+    /** The nodes that took too long to copy the range. Another node comes first. */
     val tooSlow: Set<String> = emptySet(),
     /** Whether the last change of the range failed a moment ago. */
     val isSetAside: Boolean = false,

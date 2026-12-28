@@ -41,7 +41,7 @@ class RangePlannerTest {
         isLeading = { isLeading },
         nodes = { NodeList(1, ids.associateWith { ClusterNode(it, null, 1, state = if (it in leaving) NodeState.LEAVING else NodeState.ACTIVE) }) },
         memberIds = { ids },
-        contacts = NodeContacts({ ids - "a" }, { reachable }, loop.nanoTime),
+        reachable = { reachable },
         locations = locations,
         change = { _, plan -> CompletableFuture<MembersStep.Done>().also { started += plan to it } },
         lostAfter = Duration.ofMinutes(5),
@@ -166,6 +166,29 @@ class RangePlannerTest {
         report(voters = setOf("a", "b", "c"))
         loop.runFor(2 * SECOND)
         assertEquals(Move("c", "e"), started.last().first)
+
+        // The second one goes on although it is slow as well. A change of nodes would throw away what it has.
+        report(voters = setOf("a", "b", "c"), learners = setOf("e"))
+        loop.runFor(60 * MINUTE)
+        assertTrue(started.size > 5)
+        assertEquals(setOf<MembersPlan>(Move("c", "e")), started.drop(2).map { it.first }.toSet())
+    }
+
+    /** The others refuse the messages of a node that has lost its data, but it still accepts theirs. */
+    @Test
+    fun `a node that accepts messages but never reports is lost in the end`() {
+        val silent = RangeLocations()
+        val plans = mutableListOf<MembersPlan>()
+        for (id in listOf("a", "b", "d")) silent.update(id, if (id == "d") emptyList() else listOf(holding(setOf("a", "b", "c"), emptySet(), 0)), emptySet(), full = true)
+        RangePlanner(
+            "a", 3, { true }, { NodeList(1, ids.associateWith { ClusterNode(it, null, 1) }) }, { ids }, { ids - "a" }, silent,
+            { _, plan -> CompletableFuture<MembersStep.Done>().also { plans += plan } }, Duration.ofMinutes(5), loop.executor, loop.nanoTime,
+        ).start()
+
+        loop.runFor(5 * MINUTE - SECOND)
+        assertEquals(emptyList(), plans)
+        loop.runFor(2 * SECOND)
+        assertEquals(listOf<MembersPlan>(Replacement("c", "d")), plans)
     }
 
     @Test
@@ -212,7 +235,7 @@ class RangePlannerTest {
         val plans = mutableListOf<MembersPlan>()
         RangePlanner(
             "a", 3, { true }, { NodeList(1, listOf("a", "b", "c").associateWith { ClusterNode(it, null, 1) }) }, { setOf("a", "b", "c") },
-            NodeContacts({ setOf("b", "c") }, { setOf("b", "c") }, loop.nanoTime), silent,
+            { setOf("b", "c") }, silent,
             { _, plan -> CompletableFuture<MembersStep.Done>().also { plans += plan } }, Duration.ofMinutes(5), loop.executor, loop.nanoTime,
         ).start()
         silent.update("b", emptyList(), emptySet(), full = true)

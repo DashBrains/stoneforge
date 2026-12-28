@@ -231,6 +231,17 @@ class PlannedChangesTest {
     }
 
     @Test
+    fun `a range does not move for the balance to a node that was too slow`() {
+        val nodes = nodes("a", "b", "c", "d")
+        val ranges = (1L..4L).map { range(it, "a", "b", "c", size = 100 * MIB) }
+        val slow = ranges.map { it.copy(tooSlow = setOf("d")) }
+
+        assertEquals("d", (plansFor(nodes, ranges).single().second as Move).to)
+        assertEquals(emptyList(), plansFor(nodes, slow))
+        assertEquals(4L, plansFor(nodes, slow.dropLast(1) + ranges.last()).single().first)
+    }
+
+    @Test
     fun `a busy leaving node does not hold up another one`() {
         val nodes = nodes("a", "b", "c", "d") + mapOf("x" to leaving, "y" to leaving)
         val ranges = listOf(range(1, "a", "x", "b"), range(2, "x", "y", "a"))

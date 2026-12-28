@@ -320,9 +320,9 @@ The planner looks at these cases in this order. A later case gets its turn only 
 5. The ranges of a node that leaves move away.
 6. A range moves from a node with much data to one with little.
 
-Every new copy goes to the node with the least data, including what is on its way there. The node must be up, must not be leaving, and must not have the range yet. If there is none, the range waits. A node that took too long to copy the range gets it only if there is no other one, for an hour. A cluster with as many nodes as copies therefore never moves anything.
+Every new copy goes to the node with the least data, including what is on its way there. The node must be up, must not be leaving, and must not have the range yet. If there is none, the range waits. A node that took too long to copy the range gets it only if there is no other one. A cluster with as many nodes as copies therefore never moves anything.
 
-A node has one of three states of health. It is up if it answers, is in the list of the nodes and has reported its ranges. Otherwise it is down. It is lost once it has not answered and that has lasted for `NodeOptions.replaceLostNodesAfter`, 30 minutes by default. For a node that leaves, 30 seconds are enough, because an operator has said that it will not stay. Every node counts the time for all others, so a new leader does not start again from zero. It counts from its own start at the earliest. If the process stood still, no more than five seconds of that time count, because nobody could reach it.
+A node has one of three states of health. It is up if it answers, is in the list of the nodes and has reported its ranges. Otherwise it is down. It is lost once it has not answered or not reported anything, and that has lasted for `NodeOptions.replaceLostNodesAfter`, 30 minutes by default. For a node that leaves, 30 seconds are enough, because an operator has said that it will not stay. Every node counts the time for all others, so a new leader does not start again from zero. It counts from its own start at the earliest. If the process stood still, no more than five seconds of that time count, because nobody could reach it.
 
 A lost node stays in the list of the nodes. If it comes back, it deletes the copies that it no longer needs and gets data again like a new node. A node that is down but not lost causes no change. The planner also evens out nothing while a node is down. A restart would otherwise set off moves that have to be undone, and would copy ranges that have a copy less at that moment.
 
@@ -379,7 +379,7 @@ The version of the list is the index of the last entry that the cluster range ha
 - Every answer to a stream or to a joining node contains the list of the node that answers.
 - A member that changes the list reads it afterwards.
 
-A node ignores a list that is not newer than its own. It also ignores one that lacks a node it knows, names another instance of it or moves a state backwards. That cannot happen in one cluster, so the node logs that the list comes from another one.
+A node ignores a list that is not newer than its own. It also ignores one that lacks a node it knows, names another instance of a registered one or moves a state backwards. That cannot happen in one cluster, so the node logs that the list comes from another one.
 
 The list decides from whom a node takes messages.
 
@@ -389,6 +389,7 @@ The list decides from whom a node takes messages.
 | Is active or leaving and has another instance ID | The node refuses. The sender has lost its data. |
 | Is removed | The node refuses. |
 | Does not exist | The node takes the messages only if the sender is a founder, as [below](#founders). It otherwise refuses, because one of the two is behind. |
+| Is leaving and has no instance ID | An operator removes a founder that has not registered. It counts like a founder without a record. |
 
 A node that lost its data must not vote. It has forgotten which entries it acknowledged, and it could elect a leader that lacks them.
 
@@ -402,7 +403,7 @@ A node looks for the address of another node in its own settings first, then in 
 
 The founders are the nodes that create the cluster. All of them have the same members in their settings. The list is empty at first, and the cluster range needs a leader before anyone can write to it. A founder without a record therefore belongs to the cluster as well.
 
-Each founder stores the instance ID of every other founder that it meets before it handles the first message. As long as that founder has no record, the node refuses any other instance of it and logs that. This cannot stop the refused node, because no committed list proves that it lost its data. Replace it by a new node.
+Each founder stores the instance ID of every other founder that it meets before it handles the first message. As long as that founder has not registered, the node refuses any other instance of it and logs that. This cannot stop the refused node, because no committed list proves that it lost its data. Replace it by a new node.
 
 Once the cluster range has a leader, each founder writes its own record. `OwnRegistration` on each node compares the record with the node every second and repeats the write until they match. If the record has another instance ID, this founder has lost its data and stops.
 

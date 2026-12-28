@@ -7,7 +7,6 @@ import com.dashbrains.stoneforge.network.PeerConnections
 import com.dashbrains.stoneforge.network.PeerDirectory
 import com.dashbrains.stoneforge.network.PeerService
 import com.dashbrains.stoneforge.network.updateAddress
-import com.dashbrains.stoneforge.planning.NodeContacts
 import com.dashbrains.stoneforge.planning.RangePlanner
 import com.dashbrains.stoneforge.raft.Replica
 import com.dashbrains.stoneforge.raft.ReplicaConfig
@@ -280,7 +279,7 @@ class StoneforgeNode private constructor(
                     isLeading = { !running.isStopping && running.cluster?.isLeading == true },
                     nodes = nodes::current,
                     memberIds = directory::members,
-                    contacts = NodeContacts({ directory.members() - identity.nodeId }, { transportConnections.streams().keys }, System::nanoTime),
+                    reachable = { transportConnections.streams().keys },
                     locations = running.locations,
                     change = changes::start,
                     lostAfter = options.replaceLostNodesAfter,

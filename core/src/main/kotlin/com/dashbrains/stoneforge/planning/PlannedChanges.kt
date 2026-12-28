@@ -162,7 +162,7 @@ private class Planning(private val view: ClusterView) {
             .sortedByDescending { (from, to) -> loads.getValue(from) - loads.getValue(to) }
 
         for ((from, to) in pairs) {
-            val candidates = ranges.filter { from in it.voters && to !in it.voters }
+            val candidates = ranges.filter { from in it.voters && to !in it.voters && to !in it.tooSlow }
             val range = bestToMove(candidates, loads.getValue(from), loads.getValue(to)) ?: continue
 
             return range to Move(from, to)

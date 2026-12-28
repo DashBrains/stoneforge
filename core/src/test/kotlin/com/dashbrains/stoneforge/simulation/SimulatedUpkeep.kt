@@ -7,7 +7,6 @@ import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.history.Call
 import com.dashbrains.stoneforge.history.Request
-import com.dashbrains.stoneforge.planning.NodeContacts
 import com.dashbrains.stoneforge.planning.RANGE_OVERHEAD_BYTES
 import com.dashbrains.stoneforge.planning.RangePlanner
 import com.dashbrains.stoneforge.raft.CallTime
@@ -69,7 +68,7 @@ internal class SimulatedUpkeep(
             isLeading = { !node.replicas.isStopping && node.replicas.cluster?.isLeading == true },
             nodes = { node.membership.nodes },
             memberIds = directory::members,
-            contacts = NodeContacts({ directory.members() - node.id }, { cluster.network.reachableFrom(node) }, loop.nanoTime),
+            reachable = { cluster.network.reachableFrom(node) },
             locations = node.replicas.locations,
             change = { rangeId, plan -> node.changes.start(rangeId, plan).also { plannedChanges += ChangeOfPlanner(node.id, loop.nowMillis, rangeId, plan, it) } },
             lostAfter = lostAfter,
