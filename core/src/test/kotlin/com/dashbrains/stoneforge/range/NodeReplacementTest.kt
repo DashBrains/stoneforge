@@ -7,6 +7,7 @@ import com.dashbrains.stoneforge.simulation.EventLoop
 import com.dashbrains.stoneforge.storage.ClusterNode
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeList
+import com.dashbrains.stoneforge.storage.NodeState
 import io.microraft.executor.RaftNodeExecutor
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.RejectedExecutionException
@@ -334,7 +335,7 @@ class NodeReplacementTest {
     }
 
     private fun nodeList(active: Set<String>, removed: Set<String>) =
-        NodeList(1, (active + removed).associateWith { ClusterNode(it, address = null, instanceId = 1, isRemoved = it in removed) })
+        NodeList(1, (active + removed).associateWith { ClusterNode(it, address = null, instanceId = 1, state = if (it in removed) NodeState.REMOVED else NodeState.ACTIVE) })
 
     private fun failureOf(result: CompletableFuture<Unit>): Throwable? = result.handle { _, failure -> failure }.getNow(null)
 

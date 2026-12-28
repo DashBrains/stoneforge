@@ -152,7 +152,7 @@ internal class RandomRun(
                 movesDuringFaults = movesDuringFaults,
                 replacement = replacement?.let { done ->
                     val ledRanges = nodes.first { it.id == NEW_NODE }.replicas.ranges.count { cluster.lastLeadOf(it.id)?.first == NEW_NODE }
-                    ReplacedNode(done.replacement.old, done.steps.toList(), wasReplacedDuringFaults, ledRanges, returned != null)
+                    ReplacedNode(done.old, done.steps.toList(), wasReplacedDuringFaults, ledRanges, returned != null)
                 },
             )
         }

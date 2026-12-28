@@ -22,7 +22,7 @@ class StoredNodeListTest {
     fun `a list is on the disk before anyone can see it`() {
         val original = directory.resolve("original")
         val copy = directory.resolve("copy")
-        val list = listOf(5, own, other.copy(isRemoved = true))
+        val list = listOf(5, own, other.copy(state = NodeState.REMOVED))
         NodeDatabase.open(original).use { database ->
             StoredNodeList(database, identity).use { nodes ->
                 nodes.onChange = {
@@ -59,10 +59,10 @@ class StoredNodeListTest {
 
     @Test
     fun `a list that takes back what is known comes from another cluster`() = withNodes { nodes ->
-        val known = listOf(5, own, other.copy(isRemoved = true))
+        val known = listOf(5, own, other.copy(state = NodeState.REMOVED))
         nodes.offer(known)
 
-        for (foreign in listOf(listOf(9, own), listOf(9, own, other), listOf(9, own.copy(instanceId = 8), other.copy(isRemoved = true)))) nodes.offer(foreign)
+        for (foreign in listOf(listOf(9, own), listOf(9, own, other), listOf(9, own.copy(instanceId = 8), other.copy(state = NodeState.REMOVED)))) nodes.offer(foreign)
 
         assertEquals(known, nodes.current)
         assertNull(nodes.exclusion)
@@ -75,7 +75,7 @@ class StoredNodeListTest {
             assertNull(nodes.exclusion, "the node is not registered yet")
             nodes.offer(listOf(5, own, other))
             assertNull(nodes.exclusion)
-            nodes.offer(listOf(6, own.copy(isRemoved = true), other))
+            nodes.offer(listOf(6, own.copy(state = NodeState.REMOVED), other))
             assertContains(checkNotNull(nodes.exclusion), "was removed from the cluster")
         }
         withNodes { nodes ->

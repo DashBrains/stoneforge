@@ -74,7 +74,7 @@ internal class NodeReplacement(
             }
             if (refusal != null) return CompletableFuture.failedFuture(IllegalArgumentException(refusal))
 
-            val new = Run(Replacement(deadNodeId, newNodeId), caller)
+            val new = Run(deadNodeId, newNodeId, caller)
             active = new
             new to new::begin
         }
@@ -98,7 +98,8 @@ internal class NodeReplacement(
         val result = CompletableFuture<Unit>()
     }
 
-    private inner class Run(val replacement: Replacement, first: Caller) {
+    private inner class Run(val old: String, val new: String, first: Caller) {
+        private val replacement = Replacement(old, new)
         val callers = CopyOnWriteArrayList(listOf(first))
         val driver = MembersChangeDriver(executor, clock, hasEnded = ::hasEnded, fail = ::finish, progress = ::progress)
 
@@ -106,9 +107,9 @@ internal class NodeReplacement(
         private val done = mutableMapOf<Long, KeyRange>()
         private var lastProgress: String? = null
 
-        fun matches(old: String, new: String): Boolean = replacement.old == old && replacement.new == new
+        fun matches(old: String, new: String): Boolean = this.old == old && this.new == new
 
-        fun begin() = driver.whenReady(check = { problemWith(replacement.new) }, ready = ::next)
+        fun begin() = driver.whenReady(check = { problemWith(new) }, ready = ::next)
 
         /** A new range can take its place in the list at any time, so this looks at the whole list after each one. */
         private fun next() {
@@ -140,8 +141,8 @@ internal class NodeReplacement(
             return next == null
         }
 
-        private fun removeOld(): Unit = driver.await("cluster range", operation = { remove(replacement.old) }, repeat = ::removeOld) {
-            progress("removed ${replacement.old} from the list of nodes")
+        private fun removeOld(): Unit = driver.await("cluster range", operation = { remove(old) }, repeat = ::removeOld) {
+            progress("removed $old from the list of nodes")
             finish()
         }
 
@@ -177,7 +178,7 @@ internal class NodeReplacement(
             if (message == lastProgress) return
 
             lastProgress = message
-            logger.info("node {} replaces {}: {}", nodeId, replacement.old, message)
+            logger.info("node {} replaces {}: {}", nodeId, old, message)
             for (caller in callers) tell(caller, message)
         }
 

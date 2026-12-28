@@ -93,6 +93,8 @@ message ClusterNodeRecord {
     ACTIVE = 1;
     // Stays forever, so that nobody uses the ID again.
     REMOVED = 2;
+    // The ranges of the node move to others. Then it is removed.
+    LEAVING = 3;
   }
 
   string node_id = 1;

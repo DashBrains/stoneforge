@@ -3,6 +3,7 @@ package com.dashbrains.stoneforge.network
 import com.dashbrains.stoneforge.storage.ClusterNode
 import com.dashbrains.stoneforge.storage.NodeIdentity
 import com.dashbrains.stoneforge.storage.NodeList
+import com.dashbrains.stoneforge.storage.NodeState
 import java.net.InetSocketAddress
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
@@ -16,7 +17,7 @@ class NewNodeCheckTest {
     /** Someone can remove it after the replacement started. Asking again would never end. */
     @Test
     fun `a new node that was removed fails the check for good`() {
-        val removed = ClusterNode("n4", InetSocketAddress.createUnresolved("localhost", 7400), instanceId = 4, isRemoved = true)
+        val removed = ClusterNode("n4", InetSocketAddress.createUnresolved("localhost", 7400), instanceId = 4, state = NodeState.REMOVED)
         val check = NewNodeCheck(
             NodeIdentity("n1", setOf("n1"), emptyList(), instanceId = 1),
             nodes = { NodeList(5, mapOf("n4" to removed)) },

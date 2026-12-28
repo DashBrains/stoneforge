@@ -52,7 +52,7 @@ internal class OwnRegistration(
         if (isClosed) return
 
         val list = nodes()
-        if (!isWaiting && list[own.id] != own) update(list)
+        if (!isWaiting && list[own.id]?.copy(state = own.state) != own) update(list)
 
         schedule()
     }

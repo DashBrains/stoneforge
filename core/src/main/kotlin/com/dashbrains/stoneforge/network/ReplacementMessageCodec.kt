@@ -1,11 +1,13 @@
 package com.dashbrains.stoneforge.network
 
 import com.dashbrains.stoneforge.network.proto.MoveRequestMessage
+import com.dashbrains.stoneforge.network.proto.RemovalRequestMessage
 import com.dashbrains.stoneforge.network.proto.ReplacementAnswerMessage
 import com.dashbrains.stoneforge.network.proto.ReplacementDoneMessage
 import com.dashbrains.stoneforge.network.proto.ReplacementRequestMessage
 import com.dashbrains.stoneforge.raft.MembersStep
 import com.dashbrains.stoneforge.raft.Move
+import com.dashbrains.stoneforge.raft.Removal
 import com.dashbrains.stoneforge.raft.Replacement
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.raft.toByteString
@@ -14,8 +16,15 @@ import com.dashbrains.stoneforge.raft.toBytes
 internal object ReplacementMessageCodec {
     fun encode(request: ReplicaMessage.MembersRequest, plan: Replacement): ReplacementRequestMessage = ReplacementRequestMessage.newBuilder()
         .setCallId(request.callId)
-        .setOldNodeId(plan.old)
         .setNewNodeId(plan.new)
+        .setMembersIndex(request.membersIndex)
+        .apply { plan.old?.let(::setOldNodeId) }
+        .build()
+
+    fun encode(request: ReplicaMessage.MembersRequest, plan: Removal): RemovalRequestMessage = RemovalRequestMessage.newBuilder()
+        .setCallId(request.callId)
+        .setNodeId(plan.node)
+        .setIsLost(plan.isLost)
         .setMembersIndex(request.membersIndex)
         .build()
 
@@ -27,7 +36,11 @@ internal object ReplacementMessageCodec {
         .build()
 
     fun decode(request: ReplacementRequestMessage): ReplicaMessage.MembersRequest = with(request) {
-        ReplicaMessage.MembersRequest(callId, Replacement(oldNodeId, newNodeId), membersIndex)
+        ReplicaMessage.MembersRequest(callId, Replacement(if (hasOldNodeId()) oldNodeId else null, newNodeId), membersIndex)
+    }
+
+    fun decode(request: RemovalRequestMessage): ReplicaMessage.MembersRequest = with(request) {
+        ReplicaMessage.MembersRequest(callId, Removal(nodeId, isLost), membersIndex)
     }
 
     fun decode(request: MoveRequestMessage): ReplicaMessage.MembersRequest = with(request) {

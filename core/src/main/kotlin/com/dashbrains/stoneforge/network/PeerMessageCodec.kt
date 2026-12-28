@@ -18,6 +18,7 @@ import com.dashbrains.stoneforge.raft.ChangeResult
 import com.dashbrains.stoneforge.raft.LogOperation
 import com.dashbrains.stoneforge.raft.LogRecordCodec
 import com.dashbrains.stoneforge.raft.Move
+import com.dashbrains.stoneforge.raft.Removal
 import com.dashbrains.stoneforge.raft.Replacement
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.raft.toByteString
@@ -45,6 +46,7 @@ internal object PeerMessageCodec {
             is ReplicaMessage.MembersRequest -> when (val plan = message.plan) {
                 is Replacement -> encoded.setReplacementRequest(ReplacementMessageCodec.encode(message, plan))
                 is Move -> encoded.setMoveRequest(ReplacementMessageCodec.encode(message, plan))
+                is Removal -> encoded.setRemovalRequest(ReplacementMessageCodec.encode(message, plan))
             }
             is ReplicaMessage.MembersAnswer -> encoded.setReplacementAnswer(ReplacementMessageCodec.encode(message))
             is ReplicaMessage.ReadIndexRequest -> encoded.setReadIndexRequest(ReadIndexRequestMessage.newBuilder().setCallId(message.callId))
@@ -80,6 +82,7 @@ internal object PeerMessageCodec {
         PeerMessage.ContentCase.REPLACEMENT_REQUEST -> ReplacementMessageCodec.decode(message.replacementRequest)
         PeerMessage.ContentCase.REPLACEMENT_ANSWER -> ReplacementMessageCodec.decode(message.replacementAnswer)
         PeerMessage.ContentCase.MOVE_REQUEST -> ReplacementMessageCodec.decode(message.moveRequest)
+        PeerMessage.ContentCase.REMOVAL_REQUEST -> ReplacementMessageCodec.decode(message.removalRequest)
         PeerMessage.ContentCase.READ_INDEX_REQUEST -> ReplicaMessage.ReadIndexRequest(message.readIndexRequest.callId)
         PeerMessage.ContentCase.READ_INDEX -> message.readIndex.run { ReplicaMessage.ReadIndex(callId, index) }
         PeerMessage.ContentCase.CALL_FAILED -> message.callFailed.run { ReplicaMessage.CallFailed(callId, hadNoEffect) }

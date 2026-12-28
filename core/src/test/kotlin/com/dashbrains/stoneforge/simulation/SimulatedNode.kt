@@ -6,7 +6,7 @@ import com.dashbrains.stoneforge.raft.PeerStream
 import com.dashbrains.stoneforge.raft.Replica
 import com.dashbrains.stoneforge.range.LeaderBalancer
 import com.dashbrains.stoneforge.range.NodeReplicas
-import com.dashbrains.stoneforge.range.RangeMoves
+import com.dashbrains.stoneforge.range.RangeChanges
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import io.microraft.executor.RaftNodeExecutor
@@ -51,7 +51,7 @@ internal class SimulatedNode(
         override fun schedule(task: Runnable, delay: Long, timeUnit: TimeUnit) = runLater(timeUnit.toMillis(delay), task)
     }
 
-    val moves = RangeMoves(
+    val changes = RangeChanges(
         nodes = { membership.nodes },
         advance = { rangeId, plan -> replicas.advance(rangeId, plan) },
         problemWith = { target ->
@@ -76,7 +76,7 @@ internal class SimulatedNode(
     fun stop() {
         balancer?.close()
         alive = false
-        moves.close()
+        changes.close()
         disk?.close()
     }
 

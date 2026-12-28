@@ -16,9 +16,9 @@ import com.dashbrains.stoneforge.range.NodeRegistry
 import com.dashbrains.stoneforge.range.NodeReplacement
 import com.dashbrains.stoneforge.range.NodeReplicas
 import com.dashbrains.stoneforge.range.OwnRegistration
+import com.dashbrains.stoneforge.range.RangeChanges
 import com.dashbrains.stoneforge.range.RangeExecutors
 import com.dashbrains.stoneforge.range.RangeHolding
-import com.dashbrains.stoneforge.range.RangeMoves
 import com.dashbrains.stoneforge.range.RangeRuntime
 import com.dashbrains.stoneforge.range.RangeSplitter
 import com.dashbrains.stoneforge.range.SplitData
@@ -62,7 +62,7 @@ class StoneforgeNode private constructor(
     internal val nodes: StoredNodeList,
     internal val replicas: NodeReplicas,
     private val replacement: NodeReplacement,
-    private val moves: RangeMoves,
+    private val changes: RangeChanges,
     /** What runs from time to time. It ends together with the replicas. */
     private val upkeep: List<AutoCloseable>,
     private val server: Server,
@@ -92,8 +92,6 @@ class StoneforgeNode private constructor(
         onProgress: (String) -> Unit = {},
     ): CompletableFuture<Unit> = replacement.start(deadNodeId, newNodeId, onProgress)
 
-    internal fun moveRange(rangeId: Long, from: String, to: String): CompletableFuture<Unit> = moves.move(rangeId, from, to)
-
     /**
      * Stops the node and waits until its data is safe to open again. A callback of a call or of
      * [stopped] can run on a thread of the node, which cannot wait for itself. Close the node on
@@ -106,7 +104,7 @@ class StoneforgeNode private constructor(
         check(!executors.isCurrentThread) { "a callback cannot close the node it runs on, use another thread" }
 
         replacement.close()
-        moves.close()
+        changes.close()
         closeOnce(timeoutSeconds)
     }
 
@@ -233,7 +231,7 @@ class StoneforgeNode private constructor(
                     executor = upkeep,
                     clock = clock,
                 )
-                val moves = RangeMoves(
+                val changes = RangeChanges(
                     nodes = nodes::current,
                     advance = running::advance,
                     problemWith = newNodeCheck::problemWith,
@@ -263,7 +261,7 @@ class StoneforgeNode private constructor(
                 val upkeepTasks = listOf(balancer, registration)
                 running.stopped.thenRun {
                     replacement.close()
-                    moves.close()
+                    changes.close()
                     upkeepTasks.forEach(AutoCloseable::close)
                     transportConnections.close()
                     peerServer.shutdownNow()
@@ -284,7 +282,7 @@ class StoneforgeNode private constructor(
                     ).start()
                 }
 
-                return StoneforgeNode(database, executors, transportConnections, peers, nodes, running, replacement, moves, upkeepTasks, peerServer)
+                return StoneforgeNode(database, executors, transportConnections, peers, nodes, running, replacement, changes, upkeepTasks, peerServer)
             } catch (failure: Throwable) {
                 try {
                     server?.let { stopServer(it, STOP_TIMEOUT_SECONDS) }

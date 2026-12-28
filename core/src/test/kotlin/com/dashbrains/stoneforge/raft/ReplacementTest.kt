@@ -18,10 +18,11 @@ class ReplacementTest {
         caughtUp: String = "n1 n2 n4",
         answering: String = "n1 n2 n4",
         voterCount: Int = 3,
+        plan: MembersPlan = replacement,
     ): MembersStep {
         val voters = ids(voting)
 
-        return replacement.nextStep(LeaderView(voters + ids(learners), voters, voterCount, ids(caughtUp), ids(answering), splitsApplied = emptySet(), END))
+        return plan.nextStep(LeaderView(voters + ids(learners), voters, voterCount, ids(caughtUp), ids(answering), splitsApplied = emptySet(), END))
     }
 
     private fun ids(text: String): Set<String> = text.split(" ").filter { it.isNotEmpty() }.toSet()
@@ -56,6 +57,13 @@ class ReplacementTest {
     @Test
     fun `a range that was split while a voter was missing gets the new node`() {
         assertEquals(MembersStep.AddLearner("n4"), nextStep("n1 n2"))
+    }
+
+    @Test
+    fun `a range with a voter too few gets one without an old node`() {
+        val steps = listOf("n1 n2" to "", "n1 n2" to "n4", "n1 n2 n4" to "", "n1 n2 n3" to "").map { (voters, learners) -> nextStep(voters, learners, plan = Replacement(null, "n4")) }
+
+        assertEquals(listOf(MembersStep.AddLearner("n4"), MembersStep.Promote("n4"), MembersStep.Done(END), MembersStep.Done(END)), steps)
     }
 
     /** With more nodes than copies, most ranges never had the old node. */

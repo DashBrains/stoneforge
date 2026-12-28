@@ -2,6 +2,7 @@ package com.dashbrains.stoneforge.network
 
 import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
 import com.dashbrains.stoneforge.storage.ClusterNode
+import com.dashbrains.stoneforge.storage.NodeState
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
@@ -39,6 +40,6 @@ class PeerStandingTest {
 
     @Test
     fun `a removed node cannot send, whatever its data directory is`() {
-        for (instance in listOf(19L, 20L)) assertEquals(Refusal.REMOVED, peerStanding(instance, active.copy(isRemoved = true), firstMet = 19))
+        for (instance in listOf(19L, 20L)) assertEquals(Refusal.REMOVED, peerStanding(instance, active.copy(state = NodeState.REMOVED), firstMet = 19))
     }
 }

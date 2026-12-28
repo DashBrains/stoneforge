@@ -5,6 +5,7 @@ import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.storage.ClusterNode
 import com.dashbrains.stoneforge.storage.NodeList
 import com.dashbrains.stoneforge.storage.NodeRecords
+import com.dashbrains.stoneforge.storage.NodeState
 import java.util.concurrent.CompletableFuture
 
 /** The cluster will never accept the node that asked to join. The message says why. */
@@ -31,7 +32,7 @@ internal class NodeRegistry(
     fun register(node: ClusterNode): CompletableFuture<NodeList> = change { list ->
         val before = list[node.id]
 
-        node.takeIf { before == null || (!before.isRemoved && before.instanceId == node.instanceId && before != node) }
+        if (before == null) node else before.copy(address = node.address).takeIf { !before.isRemoved && before.instanceId == node.instanceId && it != before }
     }
 
     /** Like [register], for a node that asks from outside. Fails with a [JoinRefused] if it cannot have this ID. */
@@ -46,14 +47,20 @@ internal class NodeRegistry(
         }
         if (refusal != null) throw JoinRefused(refusal)
 
-        node.takeIf { it != before }
+        if (before == null) node else before.copy(address = node.address).takeIf { it != before }
     }
 
+    /** From now on, the ranges of the node move to others. A founder can leave before it was registered. */
+    fun leave(nodeId: String): CompletableFuture<NodeList> = advance(nodeId, NodeState.LEAVING)
+
     /** A founder can be lost before it was registered. It gets a record as well, so that it cannot register later. */
-    fun remove(nodeId: String): CompletableFuture<NodeList> = change { list ->
+    fun remove(nodeId: String): CompletableFuture<NodeList> = advance(nodeId, NodeState.REMOVED)
+
+    /** Leaves the record alone if it is as far already. */
+    private fun advance(nodeId: String, state: NodeState): CompletableFuture<NodeList> = change { list ->
         val before = list[nodeId] ?: ClusterNode(nodeId, address = null, instanceId = 0)
 
-        before.copy(isRemoved = true).takeIf { it != before }
+        before.copy(state = state).takeIf { state > before.state || list[nodeId] == null }
     }
 
     /** [decide] returns the new record, or `null` if the list is right. */

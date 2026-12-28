@@ -16,6 +16,7 @@ import com.dashbrains.stoneforge.storage.KnownPeers
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.NodeIdentity
 import com.dashbrains.stoneforge.storage.NodeList
+import com.dashbrains.stoneforge.storage.NodeState
 import com.dashbrains.stoneforge.storage.StoredNodeList
 import io.grpc.Attributes
 import io.grpc.Server
@@ -406,7 +407,7 @@ class PeerConnectionsTest {
             PeerDirectory(identity.copy(members = founders), settings, nodes, KnownPeers(database))
 
         fun learn(version: Long, vararg known: Pair<String, InetSocketAddress?>, removed: Set<String> = emptySet()) =
-            nodes.offer(NodeList(version, known.associate { (id, address) -> id to ClusterNode(id, address, if (id == "n1") 20 else 21, id in removed) }))
+            nodes.offer(NodeList(version, known.associate { (id, address) -> id to ClusterNode(id, address, if (id == "n1") 20 else 21, if (id in removed) NodeState.REMOVED else NodeState.ACTIVE) }))
     }
 
     private fun awaitCondition(what: String, condition: () -> Boolean) {

@@ -8,6 +8,7 @@ import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.raft.proto.ClusterNodeRecord
 import com.dashbrains.stoneforge.storage.ClusterNode
 import com.dashbrains.stoneforge.storage.NodeList
+import com.dashbrains.stoneforge.storage.NodeState
 import org.junit.jupiter.api.Assertions.assertSame
 import java.net.InetSocketAddress
 import java.util.concurrent.CompletableFuture
@@ -86,6 +87,24 @@ class NodeRegistryTest {
 
         assertContains(assertIs<JoinRefused>(failure).message.orEmpty(), "another data directory")
         assertEquals(5, list()["n4"]?.instanceId)
+    }
+
+    @Test
+    fun `a node that leaves can still change its address, and only its removal follows`() {
+        registry.join(node("n4", 4)).join()
+        assertEquals(NodeState.LEAVING, registry.leave("n4").join()["n4"]?.state)
+
+        val moved = registry.register(node("n4", 4, port = 7001)).join()["n4"]
+        assertEquals(node("n4", 4, port = 7001).copy(state = NodeState.LEAVING), moved)
+        assertEquals(moved, registry.join(node("n4", 4, port = 7001)).join()["n4"])
+
+        assertEquals(NodeState.REMOVED, registry.remove("n4").join()["n4"]?.state)
+        assertEquals(NodeState.REMOVED, registry.leave("n4").join()["n4"]?.state)
+    }
+
+    @Test
+    fun `a founder that never registered can leave`() {
+        assertEquals(NodeState.LEAVING, registry.leave("n2").join()["n2"]?.state)
     }
 
     @Test

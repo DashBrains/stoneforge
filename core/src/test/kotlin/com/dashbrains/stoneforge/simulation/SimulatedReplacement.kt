@@ -17,7 +17,7 @@ private const val HOST_LIMIT_MILLIS = 20_000L
  * so, another node that is up goes on. It remembers nothing of the steps before, as if the node that ran the
  * replacement had died and an operator had started it again elsewhere.
  */
-internal class SimulatedReplacement(private val cluster: SimulatedCluster, old: String, new: String) {
+internal class SimulatedReplacement(private val cluster: SimulatedCluster, val old: String, new: String) {
 
     val replacement = Replacement(old, new)
 
@@ -88,7 +88,7 @@ internal class SimulatedReplacement(private val cluster: SimulatedCluster, old: 
         val canGoOn: Boolean get() = host.alive && host.isRunning && cluster.loop.nowMillis < end
 
         init {
-            driver.start(replacement.old, replacement.new) { progress += host.id to it }.whenComplete { _, failure ->
+            driver.start(old, replacement.new) { progress += host.id to it }.whenComplete { _, failure ->
                 if (run === this) run = null
                 when (failure) {
                     null -> isDone = true

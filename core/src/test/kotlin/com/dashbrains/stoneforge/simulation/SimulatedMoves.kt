@@ -75,7 +75,7 @@ internal class SimulatedMoves(private val cluster: SimulatedCluster) {
 
     private inner class Run(private val rangeId: Long, private val plan: Move) {
         private var host: SimulatedNode? = null
-        private var result: CompletableFuture<Unit>? = null
+        private var result: CompletableFuture<*>? = null
         private var hostEnd = 0L
 
         fun goOn() {
@@ -92,7 +92,7 @@ internal class SimulatedMoves(private val cluster: SimulatedCluster) {
         private fun start(next: SimulatedNode) {
             host = next
             hostEnd = cluster.loop.nowMillis + HOST_LIMIT_MILLIS
-            val attempt = next.moves.move(rangeId, plan.from, plan.to)
+            val attempt = next.changes.start(rangeId, plan)
             result = attempt
 
             attempt.whenComplete { _, failure ->

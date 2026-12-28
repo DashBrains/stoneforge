@@ -285,7 +285,7 @@ A node can also lack a range that it should have from the start. This happens if
 
 ### Moving a range
 
-A move takes one range from a node that works to another one, while clients use the range. `RangeMoves` runs it on any node, and it can run for several ranges at once. Like a replacement, it asks the leader for one step at a time, and each step follows from the members of the range alone. The same move can therefore go on after a crash, on another node or with another leader.
+A move takes one range from a node that works to another one, while clients use the range. `RangeChanges` runs it on any node, and it can run for several ranges at once. Like a replacement, it asks the leader for one step at a time, and each step follows from the members of the range alone. The same move can therefore go on after a crash, on another node or with another leader.
 
 1. The leader adds the new node as a learner, which gets the data [as above](#how-the-new-node-gets-a-range).
 2. Once the new node has about the whole log and enough voters answer, the leader makes it a voter.

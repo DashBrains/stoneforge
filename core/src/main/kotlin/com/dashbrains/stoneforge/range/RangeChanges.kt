@@ -1,8 +1,8 @@
 package com.dashbrains.stoneforge.range
 
 import com.dashbrains.stoneforge.StoreException
+import com.dashbrains.stoneforge.raft.MembersPlan
 import com.dashbrains.stoneforge.raft.MembersStep
-import com.dashbrains.stoneforge.raft.Move
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeList
 import io.microraft.executor.RaftNodeExecutor
@@ -10,12 +10,12 @@ import org.slf4j.LoggerFactory
 import java.time.Clock
 import java.util.concurrent.CompletableFuture
 
-private val logger = LoggerFactory.getLogger(RangeMoves::class.java)
+private val logger = LoggerFactory.getLogger(RangeChanges::class.java)
 
-/** Asks the leader to take one step at a time for each range being moved. */
-internal class RangeMoves(
+/** Carries out plans for the members of ranges, one for each range at a time. It asks the leader of the range for one step after the other. */
+internal class RangeChanges(
     private val nodes: () -> NodeList,
-    private val advance: (Long, Move) -> CompletableFuture<MembersStep>,
+    private val advance: (Long, MembersPlan) -> CompletableFuture<MembersStep>,
     private val problemWith: (String) -> CompletableFuture<String?>,
     private val isStopping: () -> Boolean,
     private val executor: RaftNodeExecutor,
@@ -25,26 +25,30 @@ internal class RangeMoves(
     private val active = mutableMapOf<Long, Run>()
     private var closed = false
 
-    fun move(rangeId: Long, from: String, to: String): CompletableFuture<Unit> {
-        val caller = CompletableFuture<Unit>()
+    /**
+     * The result is the last step. It fails with an [IllegalArgumentException] if the leader refuses the plan or the new node cannot get
+     * the range. Cancelling stops after the current step. A call with the plan that already runs joins it.
+     */
+    fun start(rangeId: Long, plan: MembersPlan): CompletableFuture<MembersStep.Done> {
+        val caller = CompletableFuture<MembersStep.Done>()
         val run = synchronized(lock) {
             if (closed || isStopping()) return CompletableFuture.failedFuture(StoreException.Unavailable())
 
             active[rangeId]?.let {
-                if (it.plan.from != from || it.plan.to != to) {
-                    return CompletableFuture.failedFuture(IllegalArgumentException("range ${KeyRange.labelOf(rangeId)} is already moving"))
+                if (it.plan != plan) {
+                    return CompletableFuture.failedFuture(IllegalArgumentException("another change of range ${KeyRange.labelOf(rangeId)} is running"))
                 }
 
                 it.callers += caller
                 return caller
             }
 
-            if (from == to) return CompletableFuture.failedFuture(IllegalArgumentException("the source and destination must differ"))
-            if (nodes()[to]?.isRemoved != false) {
-                return CompletableFuture.failedFuture(IllegalArgumentException("node $to is not an active member of the cluster"))
+            val newNode = plan.newNode
+            if (newNode != null && nodes()[newNode]?.isRemoved != false) {
+                return CompletableFuture.failedFuture(IllegalArgumentException("node $newNode is not an active member of the cluster"))
             }
 
-            Run(rangeId, Move(from, to), caller).also { active[rangeId] = it }
+            Run(rangeId, plan, caller).also { active[rangeId] = it }
         }
 
         run.driver.dispatch(run::next)
@@ -60,28 +64,28 @@ internal class RangeMoves(
         for (caller in callers) caller.completeExceptionally(StoreException.Unavailable())
     }
 
-    private inner class Run(val rangeId: Long, val plan: Move, first: CompletableFuture<Unit>) {
+    private inner class Run(val rangeId: Long, val plan: MembersPlan, first: CompletableFuture<MembersStep.Done>) {
         val callers = mutableListOf(first)
-        val driver = MembersChangeDriver(executor, clock, hasEnded = ::hasEnded, fail = ::finish, progress = ::progress)
+        val driver = MembersChangeDriver(executor, clock, hasEnded = ::hasEnded, fail = { finish(failure = it) }, progress = ::progress)
         private var lastProgress: String? = null
 
         /**
-         * Looks at the new node before every step. It can be lost and removed from the cluster meanwhile, and the move would then add it
+         * Looks at the new node before every step. It can be lost and removed from the cluster meanwhile, and a move would then add it
          * to the range again.
          */
-        fun next(): Unit = driver.whenReady(check = { problemWith(plan.to) }) {
-            driver.advance("range ${KeyRange.labelOf(rangeId)}", operation = { advance(rangeId, plan) }, next = ::next) { finish() }
+        fun next(): Unit = driver.whenReady(check = { plan.newNode?.let(problemWith) ?: CompletableFuture.completedFuture(null) }) {
+            driver.advance("range ${KeyRange.labelOf(rangeId)}", operation = { advance(rangeId, plan) }, next = ::next) { finish(it) }
         }
 
         private fun progress(message: String) {
             if (message == lastProgress) return
 
             lastProgress = message
-            logger.info("moving a range from {} to {}, {}", plan.from, plan.to, message)
+            logger.info("{}: {}", plan, message)
         }
 
         private fun hasEnded(): Boolean {
-            if (isStopping()) finish(StoreException.Unavailable())
+            if (isStopping()) finish(failure = StoreException.Unavailable())
 
             return synchronized(lock) {
                 // Keep the range reserved until the answer to any outstanding step comes back.
@@ -90,7 +94,7 @@ internal class RangeMoves(
             }
         }
 
-        private fun finish(failure: Throwable? = null) {
+        private fun finish(done: MembersStep.Done? = null, failure: Throwable? = null) {
             val cause = synchronized(lock) {
                 if (active[rangeId] !== this) return
 
@@ -99,7 +103,7 @@ internal class RangeMoves(
             }
 
             for (caller in callers) {
-                if (cause == null) caller.complete(Unit) else caller.completeExceptionally(cause)
+                if (cause == null) caller.complete(done) else caller.completeExceptionally(cause)
             }
         }
     }

@@ -14,6 +14,7 @@ import com.dashbrains.stoneforge.raft.LogOperation
 import com.dashbrains.stoneforge.raft.LogRecordCodec
 import com.dashbrains.stoneforge.raft.MembersStep
 import com.dashbrains.stoneforge.raft.Move
+import com.dashbrains.stoneforge.raft.Removal
 import com.dashbrains.stoneforge.raft.Replacement
 import com.dashbrains.stoneforge.raft.ReplicaId
 import com.dashbrains.stoneforge.raft.ReplicaMessage
@@ -28,6 +29,7 @@ import com.dashbrains.stoneforge.storage.ClusterNode
 import com.dashbrains.stoneforge.storage.GroupMembers
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeList
+import com.dashbrains.stoneforge.storage.NodeState
 import com.dashbrains.stoneforge.storage.StatePart
 import com.google.protobuf.ByteString
 import io.microraft.MembershipChangeMode
@@ -203,6 +205,14 @@ class PeerMessageCodecTest {
     }
 
     @Test
+    fun `keeps every other plan for the members of a range`() {
+        for (plan in listOf(Removal("n1", isLost = true), Removal("n1", isLost = false), Replacement(old = null, "n4"))) {
+            val request = ReplicaMessage.MembersRequest(19, plan, membersIndex = 78)
+            assertEquals<ReplicaMessage>(request, overTheNetwork(request))
+        }
+    }
+
+    @Test
     fun `keeps the request and every possible answer to a replacement step`() {
         val request = ReplicaMessage.MembersRequest(27, Replacement("n3", "n4"), membersIndex = 60)
         val steps = listOf(
@@ -265,7 +275,7 @@ class PeerMessageCodecTest {
     fun `keeps every field of a list of nodes and tells it from the messages of replicas`() {
         val nodes = listOf(
             ClusterNode("n1", InetSocketAddress.createUnresolved("2001:db8::4", 7_000), instanceId = -1),
-            ClusterNode("n2", address = null, instanceId = 0, isRemoved = true),
+            ClusterNode("n2", address = null, instanceId = 0, state = NodeState.REMOVED),
         )
         val message = NodeMessage.Nodes(NodeList(Long.MAX_VALUE, nodes.associateBy { it.id }))
         val encoded = PeerMessage.parseFrom(NodeMessageCodec.encode(message).toByteArray())

@@ -4,6 +4,7 @@ import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.simulation.EventLoop
 import com.dashbrains.stoneforge.storage.ClusterNode
 import com.dashbrains.stoneforge.storage.NodeList
+import com.dashbrains.stoneforge.storage.NodeState
 import io.microraft.executor.RaftNodeExecutor
 import java.net.InetSocketAddress
 import java.util.concurrent.CompletableFuture
@@ -47,7 +48,7 @@ class OwnRegistrationTest {
     /** The leader still answers to the old address, so the node cannot store the new one alone. */
     @Test
     fun `a node with a new address asks the others in turn and then itself`() {
-        list = listOf(3, node("n1", 7000), node("n2", 7002), node("n3", 7003), node("gone", 7004).copy(isRemoved = true))
+        list = listOf(3, node("n1", 7000), node("n2", 7002), node("n3", 7003), node("gone", 7004).copy(state = NodeState.REMOVED))
         repeat(4) { answers += CompletableFuture.failedFuture<NodeList>(StoreException.Unavailable()) }
         registration.start()
         loop.runFor(10_000)
