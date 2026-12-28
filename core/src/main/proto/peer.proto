@@ -326,6 +326,8 @@ message RangeHoldingMessage {
   uint32 term = 7;
   // Who kept the range before the first entry of its log. A node that becomes a member needs it to open the range.
   com.dashbrains.stoneforge.raft.MembersRecord first_members = 8;
+  // About how many bytes the range takes on the node that reports. Absent until the node has measured it.
+  optional uint64 size_bytes = 9;
 }
 
 message RangeHoldingsAckMessage {

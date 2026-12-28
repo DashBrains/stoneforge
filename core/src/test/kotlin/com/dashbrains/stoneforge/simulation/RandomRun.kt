@@ -11,6 +11,7 @@ import com.dashbrains.stoneforge.raft.Move
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeList
 import java.nio.file.Path
+import java.time.Duration
 
 private const val FAULT_PHASE_MILLIS = 60_000L
 
@@ -23,6 +24,13 @@ private const val REPLACEMENT_MILLIS = 30_000L
  */
 private const val MAX_REPLACEMENT_MILLIS = 300_000L
 internal const val NEW_NODE = "new"
+
+/** Short enough that nodes which are only cut off or restart often also count as lost at times. */
+private val LOST_AFTER = Duration.ofSeconds(10)
+private const val PLANNED_MILLIS = 40_000L
+
+/** The faults go on until the nodes were lost and left, but no longer than this. */
+private const val MAX_PLANNED_MILLIS = 180_000L
 
 /** What clients saw in one simulated history, and what it left on the nodes. The same seed always gives the same run. */
 internal class RandomRun(
@@ -48,6 +56,8 @@ internal class RandomRun(
     /** The finished moves with their ranges, or `null` if the nodes of the ranges change only by a replacement. */
     val moves: List<Pair<Long, Move>>?,
     val movesDuringFaults: Int,
+    /** What the cluster did by itself, or `null` if nothing planned changes. */
+    val planned: PlannedByCluster?,
     val finalReplicas: Map<KeyRange, List<FinalReplica>>,
     val traffic: RangeTraffic,
 ) {
@@ -64,6 +74,11 @@ internal class RandomRun(
         val returned: Boolean,
     )
 
+    /** The [done] changes, some of them [duringFaults]. The ranges should end on the nodes [on], whose loads are even. The [lost] node is still in the list. */
+    class PlannedByCluster(val done: List<ChangeOfPlanner>, val duringFaults: Int, val hosts: Int, val lost: String, val leaving: String, val on: Set<String>) {
+        val fingerprint: List<String> = done.map { "${it.startMillis} ${it.host} ${it.rangeId} ${it.plan}" }
+    }
+
     companion object {
         /**
          * Every fourth seed runs five nodes, where a minority of two can agree on writes that are later
@@ -72,7 +87,10 @@ internal class RandomRun(
          * In every fifth seed, the clients split no ranges. In every seventh, the ranges split by themselves.
          * In the odd seeds and in every eighth, one node is lost and a new one replaces it. The new node joins with
          * power failures and moves to another address later in half of these runs. The old node comes back with an empty disk in a third of
-         * these runs, and with its own disk in another third. With fewer copies than nodes, random ranges move in all other runs.
+         * these runs, and with its own disk in another third.
+         *
+         * With fewer copies than nodes, random ranges move in all other runs. In every fourth of the seeds, the cluster plans its
+         * changes itself instead, while a node joins, one is lost for good and one is removed.
          */
         fun of(seed: Long, directory: Path, partialPlacement: Boolean = false): RandomRun {
             val splitKeys = when (if (partialPlacement) 2L else seed % 3) {
@@ -86,32 +104,40 @@ internal class RandomRun(
             return SimulatedCluster(
                 seed, directory, nodeCount, splitKeys,
                 balanceLeaders = true, autoSplit = autoSplit, copies = if (partialPlacement) 3 else nodeCount,
+                replaceLostNodesAfter = LOST_AFTER.takeIf { partialPlacement && seed % 4 == 0L },
             )
-                .use { run(seed, splitKeys, it) }
+                .use { run(seed, splitKeys, it, isPlanned = partialPlacement && seed % 4 == 0L) }
         }
 
-        private fun run(seed: Long, splitKeys: List<Bytes>, cluster: SimulatedCluster): RandomRun {
+        private fun run(seed: Long, splitKeys: List<Bytes>, cluster: SimulatedCluster, isPlanned: Boolean): RandomRun {
             val laterSplitKeys = if (seed % 5 == 0L) emptyList() else listOf("110", "a", "aa", "ab", "b", "ba", "bb", "c", "ca", "cb")
             cluster.awaitRegistration()
             val clients = SimulatedClients(cluster, clientCount = 4, laterSplitKeys.map(Bytes::ofUtf8))
             val faults = SimulatedFaults(cluster)
             cluster.messageFaultRate = 0.02
             cluster.streamFaultRate = 0.01
-            val replaces = seed % 2 == 1L || seed % 8 == 0L
-            val end = cluster.loop.nowMillis + FAULT_PHASE_MILLIS + if (replaces) REPLACEMENT_MILLIS else 0
+            val replaces = !isPlanned && (seed % 2 == 1L || seed % 8 == 0L)
+            val end = cluster.loop.nowMillis + FAULT_PHASE_MILLIS + if (replaces) REPLACEMENT_MILLIS else if (isPlanned) PLANNED_MILLIS else 0
+            val planned = if (isPlanned) PlannedNodes(cluster) else null
             val replacement = if (replaces) replaceRandomNode(cluster, end) else null
             // With as many copies as nodes, a range has nowhere to go.
-            val moves = if (!replaces && cluster.copies < cluster.nodeIds.size) SimulatedMoves(cluster) else null
+            val moves = if (!replaces && !isPlanned && cluster.copies < cluster.nodeIds.size) SimulatedMoves(cluster) else null
             cluster.loop.runFor((end - cluster.loop.nowMillis).coerceAtLeast(0))
             replacement?.let { cluster.loop.runUntil(MAX_REPLACEMENT_MILLIS) { it.isDone } }
             val leadershipTransfersDuringFaults = cluster.network.leaders.transferCount
             val wasReplacedDuringFaults = replacement?.isDone == true
             val movesDuringFaults = moves?.done?.size ?: 0
+            planned?.let {
+                val isDone = cluster.loop.runUntil(MAX_PLANNED_MILLIS) { it.hasLeft && it.lost !in cluster.nodeIds }
+                check(isDone) { "no moment came to lose ${it.lost}, or ${it.leaving} could not leave" }
+            }
+            val plannedDuringFaults = cluster.upkeep.plannedChanges.count { it.isDone }
 
             faults.stopAndRepair()
             cluster.messageFaultRate = 0.0
             cluster.streamFaultRate = 0.0
             replacement?.let(cluster::finish)
+            planned?.let { check(cluster.loop.runUntil(MAX_PLANNED_MILLIS) { it.isRemoved }) { "${it.leaving} was not removed" } }
             moves?.let {
                 it.stop()
                 check(cluster.loop.runUntil(120_000) { it.isSettled }) { "the ranges did not settle after ${it.done}" }
@@ -122,8 +148,9 @@ internal class RandomRun(
             clients.stop()
             cluster.loop.runFor(10_000)
             clients.readEverything()
+            planned?.let { cluster.awaitSpread(it.remaining) }
 
-            val old = replacement?.replacement?.old
+            val old = replacement?.replacement?.old ?: planned?.leaving
             val returned = old?.let(cluster::node)
             check(returned == null || returned.replicas.stopped.isDone) { "$old came back and goes on after its removal" }
             check(cluster.leadershipRequests.all { it.isVoter }) { "a node that does not vote was asked to lead" }
@@ -150,6 +177,10 @@ internal class RandomRun(
                 traffic = cluster.traffic,
                 moves = moves?.done?.toList(),
                 movesDuringFaults = movesDuringFaults,
+                planned = planned?.let { nodes ->
+                    val done = cluster.upkeep.plannedChanges.filter { it.isDone }
+                    PlannedByCluster(done, plannedDuringFaults, done.map { it.host }.toSet().size, nodes.lost, nodes.leaving, nodes.remaining)
+                },
                 replacement = replacement?.let { done ->
                     val ledRanges = nodes.first { it.id == NEW_NODE }.replicas.ranges.count { cluster.lastLeadOf(it.id)?.first == NEW_NODE }
                     ReplacedNode(done.old, done.steps.toList(), wasReplacedDuringFaults, ledRanges, returned != null)

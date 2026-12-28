@@ -19,6 +19,7 @@ import io.microraft.RaftConfig
 import org.rocksdb.Statistics
 import java.net.InetSocketAddress
 import java.nio.file.Path
+import java.time.Duration
 import java.util.Random
 
 /**
@@ -41,12 +42,14 @@ internal class SimulatedCluster(
     val copies: Int = nodeCount or 1,
     /** How long each sync of a disk takes. */
     private val syncMillis: Long = 0,
+    /** How long a node can be out of reach until the others replace its copies. Without it, nothing plans changes. */
+    replaceLostNodesAfter: Duration? = null,
 ) : AutoCloseable {
 
     val loop = EventLoop()
     val random = Random(seed)
     val network = SimulatedNetwork(this)
-    val upkeep = SimulatedUpkeep(this, balanceLeaders, autoSplit)
+    val upkeep = SimulatedUpkeep(this, balanceLeaders, autoSplit, replaceLostNodesAfter)
 
     /** The nodes that created the cluster. */
     val founders = (1..nodeCount).map { "n$it" }
@@ -164,6 +167,7 @@ internal class SimulatedCluster(
             streams = { network.streamsOf(node) },
             send = { target, rangeId, message -> network.send(node, target, rangeId, message) },
             sendToNode = { target, message -> network.send(node, target, message) },
+            sizeOf = { range -> node.sizes?.get(range) },
         )
 
         return NodeReplicas.open(identity, node.database, routing) { range, onRangesAdded, holdersUpToEndOf ->

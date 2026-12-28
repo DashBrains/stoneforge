@@ -7,6 +7,8 @@ import com.dashbrains.stoneforge.network.PeerConnections
 import com.dashbrains.stoneforge.network.PeerDirectory
 import com.dashbrains.stoneforge.network.PeerService
 import com.dashbrains.stoneforge.network.updateAddress
+import com.dashbrains.stoneforge.planning.NodeContacts
+import com.dashbrains.stoneforge.planning.RangePlanner
 import com.dashbrains.stoneforge.raft.Replica
 import com.dashbrains.stoneforge.raft.ReplicaConfig
 import com.dashbrains.stoneforge.raft.ReplicaRuntime
@@ -20,6 +22,7 @@ import com.dashbrains.stoneforge.range.OwnRegistration
 import com.dashbrains.stoneforge.range.RangeChanges
 import com.dashbrains.stoneforge.range.RangeExecutors
 import com.dashbrains.stoneforge.range.RangeRuntime
+import com.dashbrains.stoneforge.range.RangeSizes
 import com.dashbrains.stoneforge.range.RangeSplitter
 import com.dashbrains.stoneforge.range.SplitData
 import com.dashbrains.stoneforge.storage.ClusterNode
@@ -161,9 +164,16 @@ class StoneforgeNode private constructor(
                 val raft = raftConfig(options)
                 val random = SecureRandom()
                 val clock = Clock.systemUTC()
+                val splitData = SplitData(database)
+                val sizes = RangeSizes(
+                    ranges = { replicas?.activeReplicas().orEmpty().filter(Replica::canServe).map(Replica::range) },
+                    estimate = splitData::estimate,
+                    executor = upkeep,
+                )
                 val routing = RangeRuntime(
                     executors.forRouting(), System::nanoTime, random,
                     streams = transportConnections::streams, send = transportConnections::send, sendToNode = transportConnections::send,
+                    sizeOf = sizes::get,
                 )
                 val running = NodeReplicas.open(identity, database, routing) { range, onRangesAdded, holdersUpToEndOf ->
                     val transport = ReplicaTransport { target, message -> transportConnections.send(target, range.id, message) }
@@ -263,7 +273,20 @@ class StoneforgeNode private constructor(
                     onNodeList = ::learn,
                     executor = upkeep,
                 )
-                val upkeepTasks = listOf(balancer, registration, leaving)
+                val planner = RangePlanner(
+                    nodeId = identity.nodeId,
+                    voterCount = identity.votersPerRange,
+                    isLeading = { !running.isStopping && running.cluster?.isLeading == true },
+                    nodes = nodes::current,
+                    memberIds = directory::members,
+                    contacts = NodeContacts({ directory.members() - identity.nodeId }, { transportConnections.streams().keys }, System::nanoTime),
+                    locations = running.locations,
+                    change = changes::start,
+                    lostAfter = options.replaceLostNodesAfter,
+                    executor = upkeep,
+                    nanoTime = System::nanoTime,
+                )
+                val upkeepTasks = listOf(balancer, registration, leaving, sizes, planner)
                 running.stopped.thenRun {
                     removal.close()
                     changes.close()
@@ -275,16 +298,17 @@ class StoneforgeNode private constructor(
                 registration.start()
                 balancer.start()
                 leaving.start()
+                sizes.start()
+                planner.start()
 
                 options.autoSplit?.let { settings ->
-                    val data = SplitData(database)
                     RangeSplitter(
                         maxRangeBytes = settings.maxRangeBytes,
                         replicas = running,
                         executor = upkeep,
                         clock = clock,
-                        estimate = data::estimate,
-                        findSplit = { range, isWorthwhile -> data.findSplit(range, settings, isWorthwhile) },
+                        estimate = splitData::estimate,
+                        findSplit = { range, isWorthwhile -> splitData.findSplit(range, settings, isWorthwhile) },
                     ).start()
                 }
 

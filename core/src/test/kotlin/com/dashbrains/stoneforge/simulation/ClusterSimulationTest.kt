@@ -10,6 +10,9 @@ import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.history.Call
 import com.dashbrains.stoneforge.history.LinearizabilityChecker
 import com.dashbrains.stoneforge.history.Request
+import com.dashbrains.stoneforge.raft.Move
+import com.dashbrains.stoneforge.raft.Removal
+import com.dashbrains.stoneforge.raft.Replacement
 import com.dashbrains.stoneforge.raft.delete
 import com.dashbrains.stoneforge.raft.put
 import com.dashbrains.stoneforge.storage.KeyRange
@@ -117,6 +120,14 @@ class ClusterSimulationTest {
         val moves = movedRuns.sumOf { it.size }
         val movesDuringFaults = runs.sumOf { it.movesDuringFaults }
         val comebacks = movedRuns.sumOf { done -> done.withIndex().count { (index, move) -> done.take(index).any { it.first == move.first && it.second.from == move.second.to } } }
+        val plannedRuns = runs.mapNotNull { it.planned }
+        val planned = plannedRuns.flatMap { it.done }.map { it.plan }
+        val plannedMoves = planned.count { it is Move }
+        val plannedReplacements = planned.count { it is Replacement }
+        val plannedRemovals = planned.count { it is Removal }
+        val plannedDuringFaults = plannedRuns.sumOf { it.duringFaults }
+        val planningNodes = plannedRuns.sumOf { it.hosts }
+        println("planned by the cluster: $plannedMoves moves, $plannedReplacements replacements and $plannedRemovals removals in ${plannedRuns.size} runs ($plannedDuringFaults of them during faults) by $planningNodes nodes")
         println("partial placement: $moves moves in ${movedRuns.size} runs ($movesDuringFaults of them during faults, $comebacks back to a former node), ${replacements.size} replaced nodes ($replacementsDuringFaults of them during faults), $weakReads remote weak reads after the faults, $reads remote read answers, $writes remote write answers, $moved moved answers, $refused missing holders, $lost lost reports, $transfers leadership transfers, $splits automatic splits")
         assertTrue(reads > seedCount, "too few remote reads")
         assertTrue(writes > seedCount, "too few remote writes")
@@ -127,7 +138,12 @@ class ClusterSimulationTest {
         if (seedCount >= 20) {
             assertTrue(replacementsDuringFaults * 5 >= seedCount, "too few nodes were replaced during faults to prove anything: $replacementsDuringFaults")
             assertTrue(movesDuringFaults >= seedCount, "too few ranges moved during faults to prove anything: $movesDuringFaults")
-            assertTrue(comebacks * 2 >= seedCount, "too few ranges came back to a node to prove anything: $comebacks")
+            assertTrue(comebacks * 3 >= movedRuns.size * 4, "too few ranges came back to a node to prove anything: $comebacks")
+            assertTrue(plannedMoves >= seedCount, "the cluster planned too few moves to prove anything: $plannedMoves")
+            assertTrue(plannedReplacements * 2 >= seedCount, "the cluster replaced too few copies to prove anything: $plannedReplacements")
+            assertTrue(plannedRemovals * 5 >= seedCount, "the cluster removed too few surplus copies to prove anything: $plannedRemovals")
+            assertTrue(plannedDuringFaults >= seedCount, "the cluster planned too few changes during faults to prove anything: $plannedDuringFaults")
+            assertTrue(planningNodes >= 2 * plannedRuns.size, "too few nodes took over the planning to prove anything: $planningNodes")
             assertTrue(moved > 0, "no remote call learned its key moved")
             assertTrue(transfers > 0, "no leadership transferred during faults")
             assertTrue(splits > 0, "no range split by size")
@@ -136,11 +152,12 @@ class ClusterSimulationTest {
 
     /**
      * Every range has to be on the nodes that the placement of the first ranges gives, with the new node in the place of the lost one.
-     * After random moves, it can be on any nodes, but on no more than it needs.
+     * After random moves, it can be on any nodes, but on no more than it needs. If the cluster plans the changes itself, no range may be on
+     * a node that is lost or leaves. That the loads are even was checked at the end of the run.
      */
     private fun requireComplete(run: RandomRun, copies: Int) {
         assertEquals(false, run.hasStoppedNode, "seed ${run.seed}: a node stopped by itself")
-        assertEquals(run.nodeIds, run.finalLists.single().activeIds, "seed ${run.seed}: the list has other nodes")
+        assertEquals(run.nodeIds + setOfNotNull(run.planned?.lost), run.finalLists.single().activeIds, "seed ${run.seed}: the list has other nodes")
         val ranges = (run.finalReplicas.keys - KeyRange.CLUSTER).sortedBy { it.start }
         assertEquals(listOf<Bytes?>(Bytes.EMPTY) + ranges.map { it.end }, ranges.map { it.start } + null, "seed ${run.seed}: the final ranges have a gap or overlap")
 
@@ -148,7 +165,8 @@ class ClusterSimulationTest {
         for ((range, replicas) in run.finalReplicas) {
             val index = if (range.isCluster) 0 else first.indexOfFirst { range.start in it }
             val expected = firstRangeMembers(run.founders, copies, index).map { if (it == run.replacement?.old) NEW_NODE else it }.toSet()
-            if (run.moves == null) assertEquals(expected, replicas.map { it.nodeId }.toSet(), "seed ${run.seed}: holders of ${range.label}")
+            if (run.planned != null) assertTrue(run.planned.on.containsAll(replicas.map { it.nodeId }), "seed ${run.seed}: holders of ${range.label}")
+            else if (run.moves == null) assertEquals(expected, replicas.map { it.nodeId }.toSet(), "seed ${run.seed}: holders of ${range.label}")
             assertTrue(replicas.isComplete(copies), "seed ${run.seed}: ${range.label} is not complete: $replicas")
             assertEquals(1, replicas.map { it.entries }.toSet().size, "seed ${run.seed}: replicas of ${range.label} hold different data")
         }
@@ -165,6 +183,15 @@ class ClusterSimulationTest {
         assertEquals(checkNotNull(first.replacement).steps, second.replacement?.steps)
         assertEquals(first.history.map(Call::toString), second.history.map(Call::toString))
         assertEquals(first.finalStates, second.finalStates)
+        assertEquals(first.finalReplicas.withoutInstanceIds(), second.finalReplicas.withoutInstanceIds())
+    }
+
+    @Test
+    fun `replays the changes that the cluster plans exactly`() {
+        val (first, second) = listOf(1, 2).parallelStream().map { RandomRun.of(4, Files.createTempDirectory(directory, "planned$it-"), partialPlacement = true) }.toList()
+
+        assertEquals(checkNotNull(first.planned).fingerprint, second.planned?.fingerprint)
+        assertEquals(first.history.map(Call::toString), second.history.map(Call::toString))
         assertEquals(first.finalReplicas.withoutInstanceIds(), second.finalReplicas.withoutInstanceIds())
     }
 

@@ -38,6 +38,7 @@ internal object HoldingsCodec {
             .setTerm(report.term)
         report.range.end?.let { encoded.setEnd(it.toByteString()) }
         report.leader?.let(encoded::setLeader)
+        report.sizeBytes?.let(encoded::setSizeBytes)
 
         return encoded.build()
     }
@@ -54,5 +55,6 @@ internal object HoldingsCodec {
         membersIndex = report.membersIndex,
         leader = if (report.hasLeader()) report.leader else null,
         term = report.term,
+        sizeBytes = if (report.hasSizeBytes()) report.sizeBytes else null,
     )
 }

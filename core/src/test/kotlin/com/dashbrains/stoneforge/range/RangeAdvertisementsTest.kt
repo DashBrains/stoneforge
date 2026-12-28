@@ -98,6 +98,21 @@ class RangeAdvertisementsTest {
         assertFalse(sent.last().full)
     }
 
+    @Test
+    fun `a new size reaches the other nodes, and a node that holds nothing says so`() {
+        val received = RangeLocations()
+        val (source, _) = connected(received)
+        assertFalse(received.hasReportOf("n1"))
+
+        source.publish(emptyList())
+        assertTrue(received.hasReportOf("n1"))
+        source.publish(listOf(holding(KeyRange.ALL)))
+        assertNull(received.sizeOf(1))
+        // The confirmation of the report before arrives while that is still being sent, so the source waits a moment for another one.
+        repeat(6) { source.publish(listOf(holding(KeyRange.ALL).copy(sizeBytes = 7))) }
+        assertEquals(7, received.sizeOf(1))
+    }
+
     /** Returns a sender and a receiver whose messages arrive at once. */
     private fun connected(received: RangeLocations): Pair<RangeAdvertisements, RangeAdvertisements> {
         val stream = PeerStream()

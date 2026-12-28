@@ -12,6 +12,9 @@ import com.dashbrains.stoneforge.storage.unresolved
 import io.opentelemetry.api.OpenTelemetry
 import java.net.InetSocketAddress
 import java.nio.file.Path
+import java.time.Duration
+
+private val SHORTEST_TIME_UNTIL_LOST = Duration.ofMinutes(1)
 
 /** The settings of one node. The nodes that create a cluster need the same [members], [splitKeys], [copies] and [autoSplit]. */
 data class NodeOptions(
@@ -39,8 +42,8 @@ data class NodeOptions(
     /**
      * The address of any running member, for a new node. The member adds the node to the list of nodes when the
      * node starts with an empty [dataDirectory], and is not asked again later. That needs a majority of the
-     * nodes that keep the list. The node accepts calls as soon as it joins and passes on calls for ranges held
-     * elsewhere. The node takes [splitKeys] and [copies] from the cluster.
+     * nodes that keep the list. The cluster then moves some ranges to the node until each node has about the same amount of data. The
+     * node accepts every call from the start and passes on those for other ranges. It takes [splitKeys] and [copies] from the cluster.
      */
     val joinThrough: InetSocketAddress? = null,
     /**
@@ -48,12 +51,19 @@ data class NodeOptions(
      * A cluster with more [members] spreads the ranges over them. With fewer, each node keeps everything.
      */
     val copies: Int = DEFAULT_COPIES,
+    /**
+     * How long a node can be out of reach before the cluster gives its ranges to other nodes. The node does not lose its place in the
+     * cluster. If it comes back, it gets data again. A restart or an upgrade should take less than this, because every range of the
+     * node is copied. The setting of the node that leads the list of nodes counts, so give all nodes the same one.
+     */
+    val replaceLostNodesAfter: Duration = Duration.ofMinutes(30),
 ) {
     init {
         require(members.keys.none(String::isBlank)) { "a node ID cannot be blank" }
         require(nodeId in members) { "node $nodeId is not one of the members ${members.keys}" }
         require(snapshotEntryCount > 0) { "a snapshot needs at least one entry, got $snapshotEntryCount" }
         requireValidCopies(copies)
+        require(replaceLostNodesAfter >= SHORTEST_TIME_UNTIL_LOST) { "a node can be lost after one minute at the earliest, got $replaceLostNodesAfter" }
         require(joinThrough == null || splitKeys.isEmpty()) { "a node that joins a cluster gets the first split keys from it" }
         require(joinThrough == null || copies == DEFAULT_COPIES) { "a node that joins a cluster gets the number of copies from it" }
         KeyRange.requireValid(splitKeys)
