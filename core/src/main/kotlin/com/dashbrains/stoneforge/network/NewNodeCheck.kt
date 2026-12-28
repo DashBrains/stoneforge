@@ -6,6 +6,7 @@ import com.dashbrains.stoneforge.network.proto.SendResponse
 import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
 import com.dashbrains.stoneforge.storage.NodeIdentity
 import com.dashbrains.stoneforge.storage.NodeList
+import com.dashbrains.stoneforge.storage.NodeState
 import io.grpc.Status
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder
 import io.grpc.stub.StreamObserver
@@ -30,6 +31,9 @@ internal class NewNodeCheck(
         val list = nodes()
         if (list[newNodeId]?.isRemoved == true) {
             return CompletableFuture.failedFuture(IllegalArgumentException("node $newNodeId was removed from the cluster, so the new node needs another ID"))
+        }
+        if (list[newNodeId]?.state == NodeState.LEAVING) {
+            return CompletableFuture.failedFuture(IllegalArgumentException("node $newNodeId is leaving the cluster"))
         }
 
         val address = addressOf(newNodeId)

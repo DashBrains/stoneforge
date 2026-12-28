@@ -156,11 +156,13 @@ An ID in the settings cannot tell an empty disk from the old one. Every data dir
 
 The new node first receives the data without a vote. Then the old one leaves, and then the new one votes. etcd recommends [to remove the old member first](https://etcd.io/docs/v3.5/faq/), because adding a voter raises the majority. Here the data is copied before that, so the time in which every voter has to answer is short. The alternative of changing both in one step needs joint consensus, which MicroRaft does not have.
 
-Nothing stores that a replacement is running. Any node can repeat the call, and each step follows from the members of the range. The list of the nodes only changes at the end, when it marks the old node as removed. The price is that nothing stops two operators from replacing two nodes at the same time. An operator starts the call. The cluster never decides by itself that a node is lost, because it cannot tell that from a node that is slow or cut off.
+The cluster records an operator's request as a change from active to leaving. That state prevents it from giving new ranges to the node. The cluster range leader confirms that every range has given up the node before marking it removed. Each range change follows from its committed members, so neither the caller nor a particular leader has to stay up. [`NodeRegistry`](../core/src/main/kotlin/com/dashbrains/stoneforge/range/NodeRegistry.kt), [`LeavingNodes`](../core/src/main/kotlin/com/dashbrains/stoneforge/range/LeavingNodes.kt)
+
+The cluster never decides by itself that a node is lost, because it cannot tell that from a node that is slow or cut off.
 
 The members in the settings keep their first meaning, the nodes that created the cluster. Changing them on every node after a replacement would need a restart of all of them, and a mistake there would be hard to notice.
 
-A server has no users or passwords, so the call has an address of its own that is off by default. Whoever can reach the client address cannot replace nodes.
+A server has no users or passwords, so the call has an address of its own that is off by default. Only the admin address accepts removal requests.
 
 ## 19. The cluster keeps a list of its nodes in a range of its own
 

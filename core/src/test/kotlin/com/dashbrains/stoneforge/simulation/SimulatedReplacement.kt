@@ -1,10 +1,14 @@
 package com.dashbrains.stoneforge.simulation
 
 import com.dashbrains.stoneforge.StoreException
+import com.dashbrains.stoneforge.raft.MembersPlan
 import com.dashbrains.stoneforge.raft.MembersStep
 import com.dashbrains.stoneforge.raft.Replacement
-import com.dashbrains.stoneforge.range.NodeReplacement
-import com.dashbrains.stoneforge.range.RangeHolding
+import com.dashbrains.stoneforge.range.RangeChanges
+import com.dashbrains.stoneforge.range.coversCluster
+import com.dashbrains.stoneforge.range.description
+import com.dashbrains.stoneforge.storage.KeyRange
+import com.dashbrains.stoneforge.storage.NodeState
 import java.util.concurrent.CompletableFuture
 
 private const val TICK_MILLIS = 100L
@@ -13,9 +17,9 @@ private const val TICK_MILLIS = 100L
 private const val HOST_LIMIT_MILLIS = 20_000L
 
 /**
- * Replaces a node on the simulated cluster with the code that a real node runs. After every third committed step or
- * so, another node that is up goes on. It remembers nothing of the steps before, as if the node that ran the
- * replacement had died and an operator had started it again elsewhere.
+ * Drives a replacement one range at a time so crash tests can choose a step and preserve its order.
+ * After about one in three committed steps, another host goes on without remembering earlier steps.
+ * Once every range is done, the cluster's upkeep finalizes the removal.
  */
 internal class SimulatedReplacement(private val cluster: SimulatedCluster, val old: String, new: String) {
 
@@ -57,6 +61,8 @@ internal class SimulatedReplacement(private val cluster: SimulatedCluster, val o
             run = nextHost()?.takeUnless { isPaused }?.let(::Run)
         } else if (!current.canGoOn) {
             current.end()
+        } else {
+            current.next()
         }
         cluster.loop.after(TICK_MILLIS, ::tick)
     }
@@ -72,40 +78,64 @@ internal class SimulatedReplacement(private val cluster: SimulatedCluster, val o
 
     private inner class Run(private val host: SimulatedNode) {
         private val end = cluster.loop.nowMillis + HOST_LIMIT_MILLIS
-        private val driver = NodeReplacement(
-            nodeId = host.id,
-            founders = cluster.founders.toSet(),
+        private val changes = RangeChanges(
             nodes = { host.membership.nodes },
-            ranges = { host.replicas.locations.all.map(RangeHolding::range) },
             advance = ::advance,
             problemWith = { CompletableFuture.completedFuture(null) },
-            remove = host.membership.registry::remove,
-            isStopping = { host.replicas.isStopping },
+            isStopping = { !host.alive || host.replicas.isStopping },
             executor = host.executor,
             clock = cluster.loop.clock,
         )
+        private val done = mutableMapOf<Long, KeyRange>()
+        private var waiting = false
 
         val canGoOn: Boolean get() = host.alive && host.isRunning && cluster.loop.nowMillis < end
 
-        init {
-            driver.start(old, replacement.new) { progress += host.id to it }.whenComplete { _, failure ->
-                if (run === this) run = null
-                when (failure) {
-                    null -> isDone = true
-                    is StoreException -> Unit
-                    else -> cluster.loop.after(0) { throw AssertionError("${host.id} gave up on $replacement", failure) }
+        fun next() {
+            val record = host.membership.nodes[old]
+            if (record?.isRemoved == true) {
+                isDone = true
+                end()
+                return
+            }
+            if (waiting || record?.state == NodeState.LEAVING) return
+
+            val range = host.replicas.locations.all.firstOrNull { it.range.id !in done }?.range
+            if (range == null && !coversCluster(done.values)) return
+
+            waiting = true
+            if (range != null) {
+                changes.start(range.id, replacement).whenComplete { step, failure ->
+                    if (failure == null) done[range.id] = range.copy(end = step.end)
+                    finishAttempt(failure)
                 }
+            } else {
+                host.membership.registry.leave(old).whenComplete { _, failure -> finishAttempt(failure) }
+            }
+        }
+
+        private fun finishAttempt(failure: Throwable?) {
+            if (run !== this) return
+
+            waiting = false
+            when (failure) {
+                null -> Unit
+                is StoreException.Unavailable, is StoreException.OutcomeUnknown -> reportFailure("cluster range", failure)
+                else -> cluster.loop.after(0) { throw AssertionError("${host.id} gave up on $replacement", failure) }
             }
         }
 
         fun end() {
             if (run === this) run = null
-            driver.close()
+            changes.close()
         }
 
-        private fun advance(rangeId: Long, replacement: Replacement): CompletableFuture<MembersStep> {
-            val answer = host.replicas.advance(rangeId, replacement)
+        private fun advance(rangeId: Long, plan: MembersPlan): CompletableFuture<MembersStep> {
+            val answer = host.replicas.advance(rangeId, plan)
+            val part = "range ${KeyRange.labelOf(rangeId)}"
+            answer.whenComplete { _, failure -> reportFailure(part, failure) }
             answer.thenAccept { step ->
+                report("$part: ${step.description()}")
                 val isChange = step is MembersStep.AddLearner || step is MembersStep.Remove || step is MembersStep.Promote
                 if (!isChange) return@thenAccept
 
@@ -118,6 +148,18 @@ internal class SimulatedReplacement(private val cluster: SimulatedCluster, val o
             }
 
             return answer
+        }
+
+        private fun reportFailure(part: String, failure: Throwable?) {
+            when (failure) {
+                is StoreException.Unavailable -> report("$part: waiting for the range to be available")
+                is StoreException.OutcomeUnknown -> report("$part: waiting to confirm the last step")
+            }
+        }
+
+        private fun report(message: String) {
+            val update = host.id to message
+            if (progress.lastOrNull() != update) progress += update
         }
     }
 }

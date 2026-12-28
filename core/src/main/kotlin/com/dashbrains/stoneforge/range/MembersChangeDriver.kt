@@ -52,7 +52,12 @@ internal class MembersChangeDriver(
         }
     }
 
-    fun <T> await(part: String, operation: () -> CompletableFuture<out T>, repeat: () -> Unit, accept: (T) -> Unit) {
+    private fun await(
+        part: String,
+        operation: () -> CompletableFuture<MembersStep>,
+        repeat: () -> Unit,
+        accept: (MembersStep) -> Unit,
+    ) {
         if (hasEnded()) return
 
         operation().whenComplete { answer, failure ->
@@ -97,7 +102,7 @@ internal class MembersChangeDriver(
     }
 }
 
-private fun MembersStep.description(): String = when (this) {
+internal fun MembersStep.description(): String = when (this) {
     is MembersStep.AddLearner -> "added $nodeId as a learner"
     is MembersStep.Remove -> "removed $nodeId"
     is MembersStep.Promote -> "promoted $nodeId to voter"

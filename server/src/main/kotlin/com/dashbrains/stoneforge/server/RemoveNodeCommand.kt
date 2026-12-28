@@ -1,7 +1,7 @@
 package com.dashbrains.stoneforge.server
 
 import com.dashbrains.stoneforge.server.admin.proto.AdminGrpc
-import com.dashbrains.stoneforge.server.admin.proto.ReplaceNodeRequest
+import com.dashbrains.stoneforge.server.admin.proto.RemoveNodeRequest
 import io.grpc.Context
 import io.grpc.StatusRuntimeException
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder
@@ -11,18 +11,18 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 
-private const val USAGE = "Usage: server replace-node <admin host:port> <dead id> <new id>"
+private const val USAGE = "Usage: server remove-node <admin host:port> <id>"
 private const val KEEP_ALIVE_SECONDS = 10L
 private const val KEEP_ALIVE_TIMEOUT_SECONDS = 5L
 private const val ANSWER_TIMEOUT_SECONDS = 15L
 
-internal fun runReplaceNode(args: List<String>, stdout: PrintStream, stderr: PrintStream): Int {
-    if (args.size != 3) {
+internal fun runRemoveNode(args: List<String>, stdout: PrintStream, stderr: PrintStream): Int {
+    if (args.size != 2) {
         stderr.println(USAGE)
         return 2
     }
 
-    val (admin, deadId, newId) = args
+    val (admin, nodeId) = args
     val adminAddress = try {
         parseHostPort("admin address", admin)
     } catch (failure: IllegalArgumentException) {
@@ -30,17 +30,16 @@ internal fun runReplaceNode(args: List<String>, stdout: PrintStream, stderr: Pri
         stderr.println(USAGE)
         return 2
     }
-    if (deadId.isBlank() || newId.isBlank()) {
-        stderr.println("the IDs of the nodes cannot be blank")
+    if (nodeId.isBlank()) {
+        stderr.println("the node ID cannot be blank")
         stderr.println(USAGE)
         return 2
     }
-    val request = ReplaceNodeRequest.newBuilder()
-        .setDeadNodeId(deadId)
-        .setNewNodeId(newId)
+    val request = RemoveNodeRequest.newBuilder()
+        .setNodeId(nodeId)
         .build()
 
-    stdout.println("Replacing $deadId with $newId. If this command stops early, run it again to continue.")
+    stdout.println("Removing $nodeId. Once accepted, the removal continues if this command stops early.")
     try {
         val channel = NettyChannelBuilder.forAddress(adminAddress.hostString, adminAddress.port)
             .usePlaintext()
@@ -55,7 +54,7 @@ internal fun runReplaceNode(args: List<String>, stdout: PrintStream, stderr: Pri
                 if (!hasAnswered.get()) call.cancel(TimeoutException())
             }
             call.run {
-                AdminGrpc.newBlockingStub(channel).replaceNode(request).forEachRemaining {
+                AdminGrpc.newBlockingStub(channel).removeNode(request).forEachRemaining {
                     hasAnswered.set(true)
                     if (it.message.isNotEmpty()) stdout.println(it.message)
                 }
@@ -69,11 +68,11 @@ internal fun runReplaceNode(args: List<String>, stdout: PrintStream, stderr: Pri
             failure.status.cause is TimeoutException -> "the server did not answer within $ANSWER_TIMEOUT_SECONDS seconds"
             else -> failure.status.description ?: failure.status.code.name
         }
-        val detail = (message ?: "the replacement could not continue").lineSequence().joinToString(" ")
-        stderr.println("Replacement failed: $detail")
+        val detail = (message ?: "could not confirm removal").lineSequence().joinToString(" ")
+        stderr.println("Removal failed: $detail")
         return 1
     }
 
-    stdout.println("Replacement complete.")
+    stdout.println("Removal complete.")
     return 0
 }

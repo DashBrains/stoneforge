@@ -39,8 +39,8 @@ data class NodeOptions(
     /**
      * The address of any running member, for a new node. The member adds the node to the list of nodes when the
      * node starts with an empty [dataDirectory], and is not asked again later. That needs a majority of the
-     * nodes that keep the list. The node holds no data until [StoneforgeNode.replaceNode] gives it the place of a dead one. It
-     * accepts every call meanwhile and passes it on. The node takes [splitKeys] and [copies] from the cluster.
+     * nodes that keep the list. The node accepts calls as soon as it joins and passes on calls for ranges held
+     * elsewhere. The node takes [splitKeys] and [copies] from the cluster.
      */
     val joinThrough: InetSocketAddress? = null,
     /**

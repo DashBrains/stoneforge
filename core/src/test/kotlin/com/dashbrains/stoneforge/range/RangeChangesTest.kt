@@ -28,7 +28,7 @@ class RangeChangesTest {
     private var checks = 0
     private var stopping = false
     private var rejectSchedule = false
-    private val nodes = NodeList(
+    private var nodes = NodeList(
         1,
         listOf(ClusterNode("to", null, 1), ClusterNode("other", null, 2), ClusterNode("removed", null, 3, state = NodeState.REMOVED))
             .associateBy(ClusterNode::id),
@@ -206,6 +206,37 @@ class RangeChangesTest {
         loop.runFor(0)
         assertEquals(MembersStep.Done(end = null), result.join())
         assertEquals(2, checks)
+    }
+
+    @Test
+    fun `a leaving node cannot be the target of another change`() {
+        markTargetLeaving()
+
+        assertIs<IllegalArgumentException>(failureOf(changes.start(1, Move("from", "to"))))
+        loop.runFor(0)
+
+        assertEquals(0, checks)
+        assertTrue(calls.isEmpty())
+    }
+
+    @Test
+    fun `a change stops before its next step if the target starts leaving`() {
+        val move = Move("from", "to")
+        val result = changes.start(1, move)
+        loop.runFor(0)
+        markTargetLeaving()
+
+        assertIs<IllegalArgumentException>(failureOf(changes.start(1, move)))
+        calls.single().answer.complete(MembersStep.AddLearner("to"))
+        loop.runFor(1_000)
+
+        assertIs<IllegalArgumentException>(failureOf(result))
+        assertEquals(1, calls.size)
+    }
+
+    private fun markTargetLeaving() {
+        val target = nodes.nodes.getValue("to").copy(state = NodeState.LEAVING)
+        nodes = NodeList(2, nodes.nodes + ("to" to target))
     }
 
     /** Another call can replace it while the move runs. The move would otherwise add it to the range again and again. */

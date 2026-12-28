@@ -20,9 +20,9 @@ private val logger = LoggerFactory.getLogger("com.dashbrains.stoneforge.server.S
 
 private const val CLIENT_STOP_SECONDS = 5L
 
-/** Runs a server or asks a running server to replace a node. */
+/** Runs a server or asks a running server to remove a node. */
 fun main(args: Array<String>) {
-    if (args.firstOrNull() == "replace-node") exitProcess(runReplaceNode(args.drop(1), System.out, System.err))
+    if (args.firstOrNull() == "remove-node") exitProcess(runRemoveNode(args.drop(1), System.out, System.err))
 
     try {
         run(ServerConfig.load(configPath(args)))
@@ -65,7 +65,7 @@ private fun run(config: ServerConfig) {
 private fun startListeners(config: ServerConfig, node: StoneforgeNode): Pair<Server, Server?> {
     val clients = serveClients(config.clientAddress, node)
     val admin = try {
-        config.adminAddress?.let { serveAdmin(it, node::replaceNode) }
+        config.adminAddress?.let { serveAdmin(it, node::removeNode) }
     } catch (failure: Exception) {
         clients.shutdownNow()
         throw failure

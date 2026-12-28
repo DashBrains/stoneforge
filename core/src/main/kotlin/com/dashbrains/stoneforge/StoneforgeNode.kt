@@ -12,13 +12,13 @@ import com.dashbrains.stoneforge.raft.ReplicaConfig
 import com.dashbrains.stoneforge.raft.ReplicaRuntime
 import com.dashbrains.stoneforge.raft.ReplicaTransport
 import com.dashbrains.stoneforge.range.LeaderBalancer
+import com.dashbrains.stoneforge.range.LeavingNodes
 import com.dashbrains.stoneforge.range.NodeRegistry
-import com.dashbrains.stoneforge.range.NodeReplacement
+import com.dashbrains.stoneforge.range.NodeRemoval
 import com.dashbrains.stoneforge.range.NodeReplicas
 import com.dashbrains.stoneforge.range.OwnRegistration
 import com.dashbrains.stoneforge.range.RangeChanges
 import com.dashbrains.stoneforge.range.RangeExecutors
-import com.dashbrains.stoneforge.range.RangeHolding
 import com.dashbrains.stoneforge.range.RangeRuntime
 import com.dashbrains.stoneforge.range.RangeSplitter
 import com.dashbrains.stoneforge.range.SplitData
@@ -61,8 +61,8 @@ class StoneforgeNode private constructor(
     private val knownPeers: KnownPeers,
     internal val nodes: StoredNodeList,
     internal val replicas: NodeReplicas,
-    private val replacement: NodeReplacement,
-    private val changes: RangeChanges,
+    private val removal: NodeRemoval,
+    internal val changes: RangeChanges,
     /** What runs from time to time. It ends together with the replicas. */
     private val upkeep: List<AutoCloseable>,
     private val server: Server,
@@ -77,20 +77,17 @@ class StoneforgeNode private constructor(
     val stopped: CompletableFuture<Unit> get() = replicas.stopped.copy()
 
     /**
-     * Replaces a dead node in all its ranges. Start the new node first with [NodeOptions.joinThrough].
-     * At the end, the dead node leaves the list of nodes forever. If it comes back, it learns that and stops.
-     * Run one replacement at a time in the cluster. Until it ends, the ranges of the dead node cannot tolerate
-     * another failure. The call can be repeated on this node or another one. It waits as
-     * long as the new node or a majority does not answer. Cancelling stops after the current step.
-     * It fails if the new node already keeps a range together with the dead one, so use a node that holds nothing yet.
-     * [onProgress] receives a sentence when a step or the reason for waiting changes. It runs on a thread that
-     * the node needs, so it must return quickly.
+     * Marks a node as leaving and waits until the cluster removes it for good. Ask a different node from the one
+     * being removed. If too few active nodes would remain, start a new one first with [NodeOptions.joinThrough].
+     *
+     * Once the cluster records the request, it goes on if the call is cancelled or this node stops.
+     * Repeating the call waits for the same removal. [onProgress] receives each change in the reported progress.
+     * It runs on a thread that the node needs, so it must return quickly.
      */
-    fun replaceNode(
-        deadNodeId: String,
-        newNodeId: String,
+    fun removeNode(
+        nodeId: String,
         onProgress: (String) -> Unit = {},
-    ): CompletableFuture<Unit> = replacement.start(deadNodeId, newNodeId, onProgress)
+    ): CompletableFuture<Unit> = removal.start(nodeId, onProgress)
 
     /**
      * Stops the node and waits until its data is safe to open again. A callback of a call or of
@@ -103,7 +100,7 @@ class StoneforgeNode private constructor(
         // Before taking the lock, because another thread can hold it while it waits for this callback to end.
         check(!executors.isCurrentThread) { "a callback cannot close the node it runs on, use another thread" }
 
-        replacement.close()
+        removal.close()
         changes.close()
         closeOnce(timeoutSeconds)
     }
@@ -192,6 +189,7 @@ class StoneforgeNode private constructor(
 
                 val registry = NodeRegistry(
                     identity.members,
+                    copies = identity.votersPerRange,
                     read = running::readNodes,
                     write = running::writeNodes,
                     onRead = ::learn,
@@ -219,17 +217,24 @@ class StoneforgeNode private constructor(
                 logger.info("node {} listens for other nodes on {}", options.nodeId, address)
 
                 val newNodeCheck = NewNodeCheck(identity, nodes::current, directory::reachableAddress)
-                val replacement = NodeReplacement(
-                    nodeId = identity.nodeId,
-                    founders = identity.members,
+                val removal = NodeRemoval(
+                    ownId = identity.nodeId,
+                    copies = identity.votersPerRange,
                     nodes = nodes::current,
-                    ranges = { running.locations.all.map(RangeHolding::range) },
-                    advance = running::advance,
-                    problemWith = newNodeCheck::problemWith,
-                    remove = registry::remove,
+                    ranges = { running.locations.all },
+                    leave = registry::leave,
                     isStopping = { running.isStopping },
                     executor = upkeep,
                     clock = clock,
+                )
+                val leaving = LeavingNodes(
+                    copies = identity.votersPerRange,
+                    leadingTerm = { running.cluster?.takeIf(Replica::isLeading)?.holding()?.term },
+                    nodes = nodes::current,
+                    ranges = { running.locations.all },
+                    advance = running::advance,
+                    remove = registry::remove,
+                    executor = upkeep,
                 )
                 val changes = RangeChanges(
                     nodes = nodes::current,
@@ -258,9 +263,9 @@ class StoneforgeNode private constructor(
                     onNodeList = ::learn,
                     executor = upkeep,
                 )
-                val upkeepTasks = listOf(balancer, registration)
+                val upkeepTasks = listOf(balancer, registration, leaving)
                 running.stopped.thenRun {
-                    replacement.close()
+                    removal.close()
                     changes.close()
                     upkeepTasks.forEach(AutoCloseable::close)
                     transportConnections.close()
@@ -269,6 +274,7 @@ class StoneforgeNode private constructor(
                 transportConnections.start(upkeep)
                 registration.start()
                 balancer.start()
+                leaving.start()
 
                 options.autoSplit?.let { settings ->
                     val data = SplitData(database)
@@ -282,7 +288,7 @@ class StoneforgeNode private constructor(
                     ).start()
                 }
 
-                return StoneforgeNode(database, executors, transportConnections, peers, nodes, running, replacement, changes, upkeepTasks, peerServer)
+                return StoneforgeNode(database, executors, transportConnections, peers, nodes, running, removal, changes, upkeepTasks, peerServer)
             } catch (failure: Throwable) {
                 try {
                     server?.let { stopServer(it, STOP_TIMEOUT_SECONDS) }

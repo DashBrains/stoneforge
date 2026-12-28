@@ -23,12 +23,15 @@ internal object NodeRecords {
         return NodeList(state.appliedIndex, nodes.associateBy(ClusterNode::id))
     }
 
-    /** A write of [node] that has no effect unless its record still is [before]. */
-    fun replace(before: ClusterNode?, node: ClusterNode): Write {
-        val key = Bytes.ofUtf8(PREFIX + node.id)
+    /** A write of [node] conditional on its old record and the records it counts on. */
+    fun replace(before: ClusterNode?, node: ClusterNode, keep: List<ClusterNode> = emptyList()): Write {
+        val key = keyOf(node.id)
+        val conditions = listOf(Condition(key, before?.toBytes())) + keep.map { Condition(keyOf(it.id), it.toBytes()) }
 
-        return Write(listOf(Mutation.Put(key, node.toBytes())), listOf(Condition(key, before?.toBytes())))
+        return Write(listOf(Mutation.Put(key, node.toBytes())), conditions)
     }
+
+    private fun keyOf(id: String) = Bytes.ofUtf8(PREFIX + id)
 
     private fun ClusterNode.toBytes() = Bytes.of(toRecord().toByteArray())
 }

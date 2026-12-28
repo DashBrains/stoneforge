@@ -5,8 +5,6 @@ import com.dashbrains.stoneforge.Consistency
 import com.dashbrains.stoneforge.raft.MembersStep
 import com.dashbrains.stoneforge.raft.Replacement
 import com.dashbrains.stoneforge.raft.ReplicaMessage
-import com.dashbrains.stoneforge.range.NodeReplacement
-import com.dashbrains.stoneforge.range.RangeHolding
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Files
 import java.nio.file.Path
@@ -68,34 +66,20 @@ class ReplacementSimulationTest {
                     0
                 }
             }
-            val progress = mutableListOf<String>()
-            NodeReplacement(
-                nodeId = host.id,
-                founders = cluster.founders.toSet(),
-                nodes = { host.membership.nodes },
-                ranges = { host.replicas.locations.all.map(RangeHolding::range) },
-                advance = host.replicas::advance,
-                problemWith = { CompletableFuture.completedFuture(null) },
-                remove = host.membership.registry::remove,
-                isStopping = { host.replicas.isStopping },
-                executor = host.executor,
-                clock = cluster.loop.clock,
-            ).use { driver ->
-                val result = driver.start(dead, new) { progress += it }
-                assertTrue(cluster.loop.runUntil(20_000) { "range 0: added $new as a learner" in progress }, "$progress")
+            val replacement = SimulatedReplacement(cluster, dead, new).apply { hostIds = { listOf(host.id) } }
+            replacement.start()
+            assertTrue(cluster.loop.runUntil(20_000) { "range 0: added $new as a learner" in replacement.progress.map { it.second } }, "${replacement.progress}")
 
-                val crashed = cluster.runningNodes.first { it != host && it != leader && it.id != new }.id
-                cluster.crash(crashed)
-                cluster.awaitCall { it.store.split(bytes("c")) }
-                assertFalse(result.isDone)
-                assertTrue(dropped > 0, "the network dropped no messages")
-                cluster.start(crashed)
-                cluster.extraDelayMillis = { _, _ -> 0 }
-                cluster.messageFaultRate = 0.05
+            val crashed = cluster.runningNodes.first { it != host && it != leader && it.id != new }.id
+            cluster.crash(crashed)
+            cluster.awaitCall { it.store.split(bytes("c")) }
+            assertFalse(replacement.isDone)
+            assertTrue(dropped > 0, "the network dropped no messages")
+            cluster.start(crashed)
+            cluster.extraDelayMillis = { _, _ -> 0 }
+            cluster.messageFaultRate = 0.05
 
-                assertTrue(cluster.loop.runUntil(120_000, result::isDone), "$progress")
-                result.join()
-            }
+            assertTrue(cluster.loop.runUntil(120_000, replacement::isDone), "${replacement.progress}")
 
             cluster.messageFaultRate = 0.0
             cluster.requireFullCopies(keys)

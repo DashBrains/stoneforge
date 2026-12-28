@@ -5,7 +5,7 @@ import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.client.RemoteStore
 import com.dashbrains.stoneforge.cluster.NodeProcess
 import com.dashbrains.stoneforge.network.localAddresses
-import com.dashbrains.stoneforge.server.admin.proto.ReplaceNodeRequest
+import com.dashbrains.stoneforge.server.admin.proto.RemoveNodeRequest
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import io.grpc.Status
 import io.grpc.StatusRuntimeException
@@ -56,11 +56,11 @@ class ServerProcessTest {
     @Test
     fun `leaves admin off when there is no admin address`() {
         launch("a").awaitLine("server ready")
-        val request = ReplaceNodeRequest.getDefaultInstance()
+        val request = RemoveNodeRequest.getDefaultInstance()
 
         for (address in listOf(clientAddress, peerAddress)) {
             withStub(address) { stub ->
-                val failure = assertFailsWith<StatusRuntimeException> { stub.replaceNode(request).hasNext() }
+                val failure = assertFailsWith<StatusRuntimeException> { stub.removeNode(request).hasNext() }
 
                 assertEquals(Status.Code.UNIMPLEMENTED, failure.status.code)
             }
@@ -79,20 +79,20 @@ class ServerProcessTest {
             adminAddress = adminAddress,
         ).launch().also(launched::add)
         server.awaitLine("server ready")
-        val request = ReplaceNodeRequest.getDefaultInstance()
+        val request = RemoveNodeRequest.getDefaultInstance()
 
         withStub(adminAddress) { stub ->
-            val failure = assertFailsWith<StatusRuntimeException> { stub.replaceNode(request).hasNext() }
+            val failure = assertFailsWith<StatusRuntimeException> { stub.removeNode(request).hasNext() }
             assertEquals(Status.Code.INVALID_ARGUMENT, failure.status.code)
         }
         withStub(addresses.getValue("client")) { stub ->
-            val failure = assertFailsWith<StatusRuntimeException> { stub.replaceNode(request).hasNext() }
+            val failure = assertFailsWith<StatusRuntimeException> { stub.removeNode(request).hasNext() }
             assertEquals(Status.Code.UNIMPLEMENTED, failure.status.code)
         }
 
         server.stop(lastLine = "server stopped")
         withStub(adminAddress) { stub ->
-            val failure = assertFailsWith<StatusRuntimeException> { stub.replaceNode(request).hasNext() }
+            val failure = assertFailsWith<StatusRuntimeException> { stub.removeNode(request).hasNext() }
             assertEquals(Status.Code.UNAVAILABLE, failure.status.code)
         }
     }

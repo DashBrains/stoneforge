@@ -4,6 +4,7 @@ import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.storage.ClusterNode
 import com.dashbrains.stoneforge.storage.NodeIdentity
 import com.dashbrains.stoneforge.storage.NodeList
+import com.dashbrains.stoneforge.storage.NodeState
 import io.microraft.model.message.AppendEntriesSuccessResponse
 import io.microraft.model.message.PreVoteResponse
 import io.microraft.model.message.VoteResponse
@@ -36,7 +37,14 @@ internal class NodeListChecks {
         if (list.nodes != expected) throw AssertionError("two lists have version ${list.version}: ${list.nodes} and $expected")
 
         val before = newest[node.instanceId]
-        if (before == null || list.version > before.version) newest[node.instanceId] = list
+        if (before == null || list.version > before.version) {
+            if (before != null) for ((id, record) in before.nodes) {
+                if (record.state == NodeState.LEAVING && list[id]?.state == NodeState.ACTIVE) {
+                    throw AssertionError("$id became active in version ${list.version} after leaving in version ${before.version}")
+                }
+            }
+            newest[node.instanceId] = list
+        }
         requireNotOlder(node, current)
     }
 

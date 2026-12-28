@@ -28,4 +28,18 @@ class NewNodeCheckTest {
 
         assertContains(assertIs<IllegalArgumentException>(failure).message.orEmpty(), "n4 was removed")
     }
+
+    @Test
+    fun `a node that is leaving fails before its address is looked up`() {
+        val leaving = ClusterNode("n4", null, instanceId = 4, state = NodeState.LEAVING)
+        val check = NewNodeCheck(
+            NodeIdentity("n1", setOf("n1"), emptyList(), instanceId = 1),
+            nodes = { NodeList(5, mapOf("n4" to leaving)) },
+            addressOf = { error("a leaving node cannot be a target") },
+        )
+
+        val failure = assertFailsWith<ExecutionException> { check.problemWith("n4").get(10, TimeUnit.SECONDS) }.cause
+
+        assertContains(assertIs<IllegalArgumentException>(failure).message.orEmpty(), "n4 is leaving")
+    }
 }

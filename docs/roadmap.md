@@ -14,7 +14,7 @@ The first milestone is three nodes that hold the same data and keep every acknow
 | 8 | A caller splits a range while the cluster runs | Done, tested by `ClusterSimulationTest`, `SplitSimulationTest`, `SplitDataTest`, `SplitReplicasTest`, `SplitNodesTest`, `RemoteStoreTest`, `ServerClusterTest` and `EmbeddedClusterTest` |
 | 9 | The nodes share out the leaders of the ranges | Done, tested by `ClusterSimulationTest`, `LeadershipSimulationTest`, `LeadershipTransferTest` and `LeaderBalancerTest` |
 | 10 | Ranges that grow too large split by themselves | Done, tested by `ClusterSimulationTest`, `AutomaticSplitTest`, `RangeSplitterTest`, `SplitDataTest`, `SplitSearchTest`, `StoneforgeNodeTest` and `ServerConfigTest` |
-| 11 | A caller replaces a node that is lost | Done, tested by `ReplaceNodeTest`, `ReplacementSimulationTest`, `ReplacementCrashTest`, `MissedSplitReplacementTest`, `NodeInstanceTest`, `NodeJoiningTest` and `ServerReplacementTest` |
+| 11 | A caller can remove a node that is lost | Done in core, tested by `RemoveNodeTest` and `RemovalSimulationTest`. The server flow in `ServerReplacementTest` depends on step 4 below. |
 
 The `benchmark` module measures a running cluster. See [benchmarks](benchmarks.md) for measurements on rented servers against etcd, TiKV and FoundationDB.
 
@@ -24,8 +24,8 @@ The second milestone is a cluster with more nodes than each range has copies, so
 
 | Step | Outcome | Status |
 | --- | --- | --- |
-| 1 | The cluster keeps a replicated list of its nodes, and a node can belong to it without holding a range | Done, tested by `ClusterSimulationTest`, `NodeListSimulationTest`, `NodeRegistryTest`, `StoredNodeListTest`, `OwnRegistrationTest`, `NodeJoiningTest` and `ReplaceNodeTest`. See [decision 19](decisions.md#19-the-cluster-keeps-a-list-of-its-nodes-in-a-range-of-its-own) |
-| 2 | A node holds only some of the ranges and still accepts every call | Done, tested by `ClusterSimulationTest`, `PartialPlacementTest`, `PartialReplacementTest`, `RemoteRangesTest`, `ReplacementCrashTest`, `MissingReplicasTest`, `NodeReplacementTest`, `PartialServerClusterTest` and `ServerReplacementTest`. See [decision 20](decisions.md#20-every-node-knows-where-every-range-is) |
+| 1 | The cluster keeps a replicated list of its nodes, and a node can belong to it without holding a range | Done, tested by `ClusterSimulationTest`, `NodeListSimulationTest`, `NodeRegistryTest`, `StoredNodeListTest`, `OwnRegistrationTest`, `NodeJoiningTest` and `RemoveNodeTest`. See [decision 19](decisions.md#19-the-cluster-keeps-a-list-of-its-nodes-in-a-range-of-its-own) |
+| 2 | A node holds only some of the ranges and still accepts every call | Done, tested by `ClusterSimulationTest`, `PartialPlacementTest`, `PartialReplacementTest`, `RemoteRangesTest`, `ReplacementCrashTest`, `MissingReplicasTest`, `LeavingNodesTest`, `PartialServerClusterTest` and `ServerReplacementTest`. See [decision 20](decisions.md#20-every-node-knows-where-every-range-is) |
 | 3 | A range moves from one node to another while clients use it | Done, tested by `ClusterSimulationTest`, `MoveSimulationTest`, `MovedRangeTest`, `MoveConflictTest`, `MissedSplitRemovalTest`, `ReplicaDeletionTest`, `LeavingReplicaTest`, `RangeChangesTest` and `MoveTest`. No command starts a move yet. See [decision 21](decisions.md#21-every-copy-of-a-range-has-a-number-of-its-own) |
 | 4 | The leader of the internal range plans the moves, so that the nodes hold about the same amount of data | Planned |
 | 5 | Measurements show what more nodes bring | Planned |

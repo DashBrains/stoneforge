@@ -1,20 +1,21 @@
 package com.dashbrains.stoneforge
 
 import com.dashbrains.stoneforge.network.localAddresses
+import com.dashbrains.stoneforge.raft.Replacement
+import com.dashbrains.stoneforge.storage.NodeState
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
-class ReplaceNodeTest {
+class RemoveNodeTest {
     @TempDir
     lateinit var directory: Path
 
@@ -35,20 +36,21 @@ class ReplaceNodeTest {
             assertEquals(WriteResult.Applied, answer(running.getValue("n1").put(key, value)))
             for (node in running.values) assertEquals(value, answer(node.get(key)))
         }
+        awaitCondition { running.values.all { it.nodes.current.activeIds == founders.keys } }
         stop("n3")
 
         val newAddress = addresses.getValue("n4")
         val newNode = start(NodeOptions("n4", mapOf("n4" to newAddress), directory.resolve("n4"), joinThrough = addresses.getValue("n1")))
         val hosts = running.filterKeys { it != "n4" }
         val (hostId, host) = awaitFollower(hosts)
-        val progress = ConcurrentLinkedQueue<String>()
-        host.replaceNode("n3", "n4") { progress += it }.get(60, TimeUnit.SECONDS)
-
-        for (rangeId in 0..3) assertTrue("range $rangeId: complete" in progress, "$progress")
+        val removal = host.removeNode("n3")
+        awaitCondition { host.nodes.current["n3"]?.state == NodeState.LEAVING }
+        replaceRanges(host, "n3", "n4")
+        removal.get(60, TimeUnit.SECONDS)
         for (key in keys) assertEquals(value, answer(newNode.get(key)))
 
         val other = hosts.keys.single { it != hostId }
-        running.getValue(other).replaceNode("n3", "n4").get(30, TimeUnit.SECONDS)
+        running.getValue(other).removeNode("n3").get(30, TimeUnit.SECONDS)
         stop(other)
 
         val newValue = bytes("value after replacement")
@@ -59,23 +61,16 @@ class ReplaceNodeTest {
     }
 
     @Test
-    fun `a call waits for a node that has not joined yet or does not run`() {
+    fun `removal needs enough active nodes to keep every copy`() {
         val founders = addresses.filterKeys { it in setOf("n1", "n2", "n3") }
-        for (id in listOf("n1", "n2")) start(NodeOptions(id, founders, directory.resolve(id)))
+        for (id in founders.keys) start(NodeOptions(id, founders, directory.resolve(id)))
         val host = running.getValue("n1")
-        val progress = LinkedBlockingQueue<String>()
-        val replacement = host.replaceNode("n3", "n4") { progress += it }
-        assertContains(checkNotNull(progress.poll(20, TimeUnit.SECONDS)), "n4 has not joined")
+        awaitCondition { host.nodes.current.activeIds == founders.keys }
 
-        start(NodeOptions("n4", mapOf("n4" to addresses.getValue("n4")), directory.resolve("n4"), joinThrough = addresses.getValue("n1")))
-        replacement.get(60, TimeUnit.SECONDS)
+        val refusal = host.removeNode("n3").handle { _, failure -> failure }.get(10, TimeUnit.SECONDS)
 
-        start(NodeOptions("n5", mapOf("n5" to addresses.getValue("n5")), directory.resolve("n5"), joinThrough = addresses.getValue("n1")))
-        stop("n5")
-        progress.clear()
-        val absent = host.replaceNode("n3", "n5") { progress += it }
-        assertContains(checkNotNull(progress.poll(20, TimeUnit.SECONDS)), "n5 does not answer")
-        absent.cancel(false)
+        assertContains(assertIs<IllegalArgumentException>(refusal).message.orEmpty(), "needs 3 other active nodes")
+        assertEquals(NodeState.ACTIVE, host.nodes.current["n3"]?.state)
     }
 
     /** The first part of the log names only nodes that are gone, and a node that comes back knows few of the current ones. */
@@ -88,6 +83,7 @@ class ReplaceNodeTest {
             batch.map { running.getValue("n1").put(bytes("key $it"), bytes("value")) }.forEach { assertEquals(WriteResult.Applied, answer(it)) }
         }
 
+        awaitCondition { running.values.all { it.nodes.current.activeIds == founders.keys } }
         replace("n3", "n4", host = "n2")
 
         stop("n1")
@@ -129,7 +125,26 @@ class ReplaceNodeTest {
         running.remove(dead)?.close()
         start(NodeOptions(new, mapOf(new to addresses.getValue(new)), directory.resolve(new), joinThrough = addresses.getValue(host)))
 
-        running.getValue(host).replaceNode(dead, new).get(60, TimeUnit.SECONDS)
+        val node = running.getValue(host)
+        val result = node.removeNode(dead)
+        awaitCondition { node.nodes.current[dead]?.state == NodeState.LEAVING }
+        replaceRanges(node, dead, new)
+        result.get(60, TimeUnit.SECONDS)
+    }
+
+    private fun replaceRanges(host: StoneforgeNode, old: String, new: String) {
+        // Drive the range steps directly so this test isolates the removal from placement decisions.
+        for (range in host.replicas.locations.all) {
+            host.changes.start(range.range.id, Replacement(old, new)).get(30, TimeUnit.SECONDS)
+        }
+    }
+
+    private fun awaitCondition(condition: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+        while (!condition()) {
+            check(System.nanoTime() < deadline) { "the cluster did not converge" }
+            Thread.sleep(20)
+        }
     }
 
     private fun awaitFollower(hosts: Map<String, StoneforgeNode>): Map.Entry<String, StoneforgeNode> {

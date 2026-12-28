@@ -27,7 +27,7 @@ class ServerReplacementTest {
     fun stopProcesses() = launched.forEach(NodeProcess::kill)
 
     @Test
-    fun `the replacement restores a quorum and the removed founder shuts down on restart`() =
+    fun `the cluster removes a dead founder and the removed founder shuts down on restart`() =
         replaceDeadServer(founderIds = listOf("n1", "n2", "n3"))
 
     @Test
@@ -72,11 +72,11 @@ class ServerReplacementTest {
             joinAddress = peers.getValue("n2"),
         ).launch().also(launched::add)
         replacement.awaitLine("server ready")
-        val command = launchServerProgram("replace-node", directory, listOf("replace-node", admin.text, "n1", newId))
+        val command = launchServerProgram("remove-node", directory, listOf("remove-node", admin.text, "n1"))
             .also(launched::add)
-        assertTrue(command.process.waitFor(90, TimeUnit.SECONDS), "replacement did not finish:\n${command.text()}")
+        assertTrue(command.process.waitFor(90, TimeUnit.SECONDS), "removal did not finish:\n${command.text()}")
         assertEquals(0, command.process.exitValue(), command.text())
-        assertContains(command.text(), "Replacement complete.")
+        assertContains(command.text(), "Removal complete.")
 
         running.getValue("n3").kill()
         val updated = data.mapValues { (key, value) -> Bytes.of(value.toByteArray() + key.toByteArray()) }

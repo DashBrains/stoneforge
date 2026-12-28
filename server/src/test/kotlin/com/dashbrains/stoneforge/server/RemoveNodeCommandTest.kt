@@ -16,27 +16,27 @@ import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
-class ReplaceNodeCommandTest {
+class RemoveNodeCommandTest {
 
     @TempDir
     lateinit var directory: Path
 
     @Test
-    fun `prints the resume instructions, progress and success on stdout`() {
-        withAdmin({ _, _, report ->
-            report("Adding the new node.")
-            report("Promoting the new node.")
+    fun `prints the cancellation behavior, progress and success on stdout`() {
+        withAdmin({ _, report ->
+            report("4 ranges still name old as a member")
+            report("2 ranges still name old as a member")
             CompletableFuture.completedFuture(Unit)
         }) { address ->
-            val result = runCommand(address.text, "old", "new")
+            val result = runCommand(address.text, "old")
 
             assertEquals(0, result.code)
             assertEquals(
                 listOf(
-                    "Replacing old with new. If this command stops early, run it again to continue.",
-                    "Adding the new node.",
-                    "Promoting the new node.",
-                    "Replacement complete.",
+                    "Removing old. Once accepted, the removal continues if this command stops early.",
+                    "4 ranges still name old as a member",
+                    "2 ranges still name old as a member",
+                    "Removal complete.",
                 ),
                 result.stdout,
             )
@@ -45,36 +45,36 @@ class ReplaceNodeCommandTest {
     }
 
     @Test
-    fun `prints one error line and exits with one after a replacement failure`() {
-        withAdmin({ _, _, report ->
-            report("Adding the new node.")
-            CompletableFuture.failedFuture(IllegalStateException("Replacement refused.\nUse a new ID."))
+    fun `prints one error line and exits with one after a removal failure`() {
+        withAdmin({ _, report ->
+            report("4 ranges still name old as a member")
+            CompletableFuture.failedFuture(IllegalStateException("Removal refused.\nA new node must join first."))
         }) { address ->
-            val result = runCommand(address.text, "old", "new")
+            val result = runCommand(address.text, "old")
 
             assertEquals(1, result.code)
             assertEquals(
-                listOf("Replacing old with new. If this command stops early, run it again to continue.", "Adding the new node."),
+                listOf("Removing old. Once accepted, the removal continues if this command stops early.", "4 ranges still name old as a member"),
                 result.stdout,
             )
-            assertEquals(listOf("Replacement failed: Replacement refused. Use a new ID."), result.stderr)
+            assertEquals(listOf("Removal failed: Removal refused. A new node must join first."), result.stderr)
         }
     }
 
     @Test
     fun `prints usage and exits with two for a wrong number of arguments or an invalid one`() {
         for (args in listOf(
-            arrayOf("localhost:9000", "old"),
-            arrayOf("localhost:9000", "old", "new", "localhost:9001"),
-            arrayOf("localhost", "old", "new"),
-            arrayOf("localhost:99999", "old", "new"),
-            arrayOf("localhost:9000", "old", ""),
+            arrayOf("localhost:9000"),
+            arrayOf("localhost:9000", "old", "localhost:9001"),
+            arrayOf("localhost", "old"),
+            arrayOf("localhost:99999", "old"),
+            arrayOf("localhost:9000", ""),
         )) {
             val result = runCommand(*args)
 
             assertEquals(2, result.code)
             assertEquals(emptyList(), result.stdout)
-            assertContains(result.stderr, "Usage: server replace-node <admin host:port> <dead id> <new id>")
+            assertContains(result.stderr, "Usage: server remove-node <admin host:port> <id>")
         }
     }
 
@@ -84,19 +84,19 @@ class ReplaceNodeCommandTest {
         try {
             val port = admin.awaitLine("admin ready on ").substringAfterLast(' ')
             val command = launchServerProgram(
-                name = "replace-node",
+                name = "remove-node",
                 directory = directory,
-                arguments = listOf("replace-node", "127.0.0.1:$port", "old", "new"),
+                arguments = listOf("remove-node", "127.0.0.1:$port", "old"),
             )
             try {
-                command.awaitLine("Waiting for the new node to catch up.")
+                command.awaitLine("waiting for range leaders to confirm that old has no ranges")
                 admin.freeze()
 
                 assertTrue(command.process.waitFor(40, TimeUnit.SECONDS), "command did not exit:\n${command.text()}")
                 assertEquals(1, command.process.exitValue(), command.text())
                 val lines = command.text().trimEnd().lines()
                 assertEquals(3, lines.size, command.text())
-                assertContains(lines.last(), "Replacement failed:")
+                assertContains(lines.last(), "Removal failed:")
             } finally {
                 command.kill()
             }
@@ -107,7 +107,7 @@ class ReplaceNodeCommandTest {
 
     @Test
     fun `the command exits when something else listens at the admin address`() = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { silent ->
-        val result = runCommand("127.0.0.1:${silent.localPort}", "old", "new")
+        val result = runCommand("127.0.0.1:${silent.localPort}", "old")
 
         assertEquals(1, result.code)
         assertContains(result.stderr.single(), "did not answer within")
@@ -130,7 +130,7 @@ class ReplaceNodeCommandTest {
     private fun runCommand(vararg args: String): Output {
         val stdout = ByteArrayOutputStream()
         val stderr = ByteArrayOutputStream()
-        val code = runReplaceNode(args.asList(), PrintStream(stdout, true, Charsets.UTF_8), PrintStream(stderr, true, Charsets.UTF_8))
+        val code = runRemoveNode(args.asList(), PrintStream(stdout, true, Charsets.UTF_8), PrintStream(stderr, true, Charsets.UTF_8))
 
         return Output(
             code = code,
@@ -144,8 +144,8 @@ class ReplaceNodeCommandTest {
     private object PendingAdmin {
         @JvmStatic
         fun main(args: Array<String>) {
-            val server = serveAdmin(InetSocketAddress("127.0.0.1", 0)) { _, _, report ->
-                report("Waiting for the new node to catch up.")
+            val server = serveAdmin(InetSocketAddress("127.0.0.1", 0)) { _, report ->
+                report("waiting for range leaders to confirm that old has no ranges")
                 CompletableFuture<Unit>()
             }
             println("admin ready on ${server.port}")

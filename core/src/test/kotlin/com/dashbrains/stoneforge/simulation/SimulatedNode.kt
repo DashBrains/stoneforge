@@ -76,6 +76,7 @@ internal class SimulatedNode(
     fun stop() {
         balancer?.close()
         alive = false
+        membership.close()
         changes.close()
         disk?.close()
     }

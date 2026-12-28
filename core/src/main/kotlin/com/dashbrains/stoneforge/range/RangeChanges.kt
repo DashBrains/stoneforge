@@ -5,6 +5,7 @@ import com.dashbrains.stoneforge.raft.MembersPlan
 import com.dashbrains.stoneforge.raft.MembersStep
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeList
+import com.dashbrains.stoneforge.storage.NodeState
 import io.microraft.executor.RaftNodeExecutor
 import org.slf4j.LoggerFactory
 import java.time.Clock
@@ -34,6 +35,8 @@ internal class RangeChanges(
         val run = synchronized(lock) {
             if (closed || isStopping()) return CompletableFuture.failedFuture(StoreException.Unavailable())
 
+            targetRefusal(plan)?.let { return CompletableFuture.failedFuture(it) }
+
             active[rangeId]?.let {
                 if (it.plan != plan) {
                     return CompletableFuture.failedFuture(IllegalArgumentException("another change of range ${KeyRange.labelOf(rangeId)} is running"))
@@ -43,16 +46,18 @@ internal class RangeChanges(
                 return caller
             }
 
-            val newNode = plan.newNode
-            if (newNode != null && nodes()[newNode]?.isRemoved != false) {
-                return CompletableFuture.failedFuture(IllegalArgumentException("node $newNode is not an active member of the cluster"))
-            }
-
             Run(rangeId, plan, caller).also { active[rangeId] = it }
         }
 
         run.driver.dispatch(run::next)
         return caller
+    }
+
+    private fun targetRefusal(plan: MembersPlan): IllegalArgumentException? {
+        val target = plan.newNode ?: return null
+
+        return if (nodes()[target]?.state == NodeState.ACTIVE) null
+        else IllegalArgumentException("node $target is not an active member of the cluster")
     }
 
     override fun close() {
@@ -70,11 +75,24 @@ internal class RangeChanges(
         private var lastProgress: String? = null
 
         /**
-         * Looks at the new node before every step. It can be lost and removed from the cluster meanwhile, and a move would then add it
-         * to the range again.
+         * A target can leave while the readiness check is in flight. An add that already reached Raft can
+         * still leave a learner behind, but the later steps will stop and upkeep will remove the learner.
          */
-        fun next(): Unit = driver.whenReady(check = { plan.newNode?.let(problemWith) ?: CompletableFuture.completedFuture(null) }) {
+        fun next(): Unit = driver.whenReady(check = ::checkTarget) {
+            val refusal = targetRefusal(plan)
+            if (refusal != null) {
+                finish(failure = refusal)
+                return@whenReady
+            }
+
             driver.advance("range ${KeyRange.labelOf(rangeId)}", operation = { advance(rangeId, plan) }, next = ::next) { finish(it) }
+        }
+
+        private fun checkTarget(): CompletableFuture<String?> {
+            val refusal = targetRefusal(plan)
+            if (refusal != null) return CompletableFuture.failedFuture(refusal)
+
+            return plan.newNode?.let(problemWith) ?: CompletableFuture.completedFuture(null)
         }
 
         private fun progress(message: String) {

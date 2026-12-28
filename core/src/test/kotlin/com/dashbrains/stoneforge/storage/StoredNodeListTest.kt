@@ -69,6 +69,20 @@ class StoredNodeListTest {
     }
 
     @Test
+    fun `a newer list cannot turn a leaving node active again`() = withNodes { nodes ->
+        val leaving = listOf(5, own.copy(state = NodeState.LEAVING), other)
+        nodes.offer(leaving)
+        assertNull(nodes.exclusion)
+
+        nodes.offer(listOf(6, own, other))
+
+        assertEquals(leaving, nodes.current)
+        val removed = listOf(7, own.copy(state = NodeState.REMOVED), other)
+        nodes.offer(removed)
+        assertEquals(removed, nodes.current)
+    }
+
+    @Test
     fun `the list excludes a node that was removed or has another data directory`() {
         withNodes { nodes ->
             nodes.offer(listOf(3, other))
