@@ -307,7 +307,7 @@ class StoneforgeNode private constructor(
             database.close()
         }
 
-        /** Another node takes over three to six seconds after the leader disappears. */
+        /** Another node usually takes over three to six seconds after the leader disappears. */
         private fun raftConfig(options: NodeOptions) = RaftConfig.newBuilder()
             .setLeaderHeartbeatPeriodSecs(1)
             .setLeaderHeartbeatTimeoutSecs(3)

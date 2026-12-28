@@ -12,6 +12,10 @@ Stoneforge uses the copy because it needs fixes that no release contains. [Decis
 | `impl/PreVoteTermTest.java` | New tests for that fix. |
 | `impl/RaftNodeImpl.java` | A leader refuses a change of the members while it hands over the leadership. Before, the change could remove the target of the transfer, and the transfer then failed without an end, so that the leader refused all writes. |
 | `impl/LeadershipTransferTest.java` | A new test for that fix. |
+| `impl/handler/VoteRequestHandler.java`, `impl/state/RaftState.java` | A node saves a new term and its vote in that term together. Before, it waited for the disk twice, and with a slow disk the vote arrived too late. |
+| `impl/RaftNodeImpl.java`, `impl/state/RaftState.java` | A candidate waits between one and two election timeouts for votes, and twice as long after each of the first two rounds that bring no leader. Before, it always waited one timeout and at most 0.1 s more. No election could succeed while votes took longer than that, and several candidates often started together and split the votes. |
+| `impl/task/LeaderElectionTimeoutTask.java` | The timeout of an earlier election round no longer ends the current one. |
+| `impl/ElectionTimingTest.java` | New tests for how a term and a vote are saved and for that timeout. `ElectionTest` in `core` tests the longer waits. |
 | `impl/LaggingStateMachineQueryTest.java` | One test waits for the first commit of the new leader. It failed about once in 800 runs without that. |
 | `impl/RaftStoreFailureTest.java` | One test waits for the report of a terminated node. The node publishes it just after it changes its status. |
 | `impl/RestoredPromotionTest.java` | A new test that shows an open bug. A node that crashes while it installs a snapshot with its own promotion to a voter cannot start again. Stoneforge avoids it, because `RocksRaftStore` reads from the stored members whether the node votes. |

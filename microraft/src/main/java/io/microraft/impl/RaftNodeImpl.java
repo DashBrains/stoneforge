@@ -157,6 +157,7 @@ public final class RaftNodeImpl implements RaftNode {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(RaftNode.class);
     private static final int LEADER_ELECTION_TIMEOUT_NOISE_MILLIS = 100;
+    private static final int MAX_ELECTION_TIMEOUT_DOUBLINGS = 2;
     private static final long LEADER_BACKOFF_RESET_TASK_PERIOD_MILLIS = 250;
     private static final int MIN_BACKOFF_ROUNDS = 4;
 
@@ -1838,7 +1839,22 @@ public final class RaftNodeImpl implements RaftNode {
             send(member, request);
         }
 
-        executor.schedule(new LeaderElectionTimeoutTask(this), getLeaderElectionTimeoutMs(), MILLISECONDS);
+        executor.schedule(new LeaderElectionTimeoutTask(this, state.term()), getElectionRoundTimeoutMs(), MILLISECONDS);
+    }
+
+    /**
+     * Returns how long a candidate waits for votes. Changed for Stoneforge: the
+     * time doubles with each round that brings no leader, up to a limit. Otherwise
+     * votes that take longer than the election timeout, for example because of a
+     * slow disk, would always arrive too late. The random half keeps candidates
+     * apart. A candidate that starts while another one still saves its vote takes
+     * votes away from it, and then neither may win.
+     */
+    private long getElectionRoundTimeoutMs() {
+        int failedRounds = state.electionRoundsWithoutLeader() - 1;
+        int shortest = (int) config.getLeaderElectionTimeoutMillis() << Math.min(failedRounds,
+                MAX_ELECTION_TIMEOUT_DOUBLINGS);
+        return shortest + random.nextInt(shortest);
     }
 
     /**
@@ -2264,6 +2280,15 @@ public final class RaftNodeImpl implements RaftNode {
      */
     public void toFollower(int term) {
         state.toFollower(term);
+        publishRaftNodeReport(RaftNodeReportReason.ROLE_CHANGE);
+    }
+
+    /**
+     * Switches this Raft node to follower role in the given later term, in which it
+     * votes for the given endpoint.
+     */
+    public void toFollower(int newTerm, RaftEndpoint votedEndpoint) {
+        state.toFollower(newTerm, votedEndpoint);
         publishRaftNodeReport(RaftNodeReportReason.ROLE_CHANGE);
     }
 
