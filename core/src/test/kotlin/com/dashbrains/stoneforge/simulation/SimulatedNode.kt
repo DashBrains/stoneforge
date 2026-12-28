@@ -19,8 +19,11 @@ internal class SimulatedNode(
     val id: String,
     val database: NodeDatabase,
     val databaseDirectory: Path,
+    /** Is `null` if syncs take no time. */
+    private val disk: SimulatedDisk?,
 ) {
     var alive = true
+        private set
     val outgoing = mutableMapOf<String, PeerStream>()
     val lastCheckedIndexes = mutableMapOf<Long, Long>()
     lateinit var replicas: NodeReplicas
@@ -50,7 +53,21 @@ internal class SimulatedNode(
     /** Whether the node answers a weak read of the [key] from its own data. Otherwise it has to ask another node. */
     fun servesItself(key: Bytes): Boolean = replicas.all.any { key in it.range && it.canServe }
 
-    private fun runLater(delayMillis: Long, task: Runnable) = cluster.loop.after(delayMillis) {
+    /** How long the disk holds back what the running task sends and plans. */
+    val diskDelayMillis: Long get() = disk?.delayMillis ?: 0
+
+    /** Ends all work of the node. Its database stays open. */
+    fun stop() {
+        balancer?.close()
+        alive = false
+        disk?.close()
+    }
+
+    private fun runLater(delayMillis: Long, task: Runnable) = cluster.loop.after(diskDelayMillis + delayMillis) {
+        if (disk == null) runNow(task) else disk.run { runNow(task) }
+    }
+
+    private fun runNow(task: Runnable) {
         if (alive) {
             task.run()
             cluster.agreement.check(this)

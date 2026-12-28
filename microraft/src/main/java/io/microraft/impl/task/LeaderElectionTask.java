@@ -31,9 +31,8 @@ import io.microraft.model.message.VoteRequest;
  * majority. A Raft node becomes a candidate via {@link RaftState#toCandidate()}
  * and sends {@link VoteRequest}s to the other Raft group members.
  * <p>
- * Also a {@link LeaderElectionTimeoutTask} is scheduled with the
- * {@link RaftNodeImpl#getLeaderElectionTimeoutMs()} delay to trigger another
- * round of leader election if a leader is not elected yet.
+ * Also a {@link LeaderElectionTimeoutTask} is scheduled to trigger another round
+ * of leader election if a leader is not elected yet.
  */
 public final class LeaderElectionTask extends RaftNodeStatusAwareTask implements Runnable {
 

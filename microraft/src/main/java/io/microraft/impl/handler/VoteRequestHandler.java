@@ -101,6 +101,14 @@ public class VoteRequestHandler extends AbstractMessageHandler<VoteRequest> {
             LOGGER.info("{} Moving to new term: {} from current term: {} after {}", localEndpointStr(), candidateTerm,
                     state.term(), request);
 
+            // Changed for Stoneforge: save the new term and the vote together. Each save waits for the disk, and
+            // a voter that needs two of them can be too late for the candidate when the disk is slow.
+            if (!hasNewerLogThan(request)) {
+                node.toFollower(candidateTerm, candidate);
+                sendGranted(request, responseBuilder);
+                return;
+            }
+
             node.toFollower(candidateTerm);
         }
 
@@ -139,14 +147,28 @@ public class VoteRequestHandler extends AbstractMessageHandler<VoteRequest> {
             return;
         }
 
+        state.grantVote(candidateTerm, candidate);
+        sendGranted(request, responseBuilder);
+    }
+
+    private boolean hasNewerLogThan(VoteRequest request) {
+        BaseLogEntry lastLogEntry = state.log().lastLogOrSnapshotEntry();
+        return lastLogEntry.getTerm() > request.getLastLogTerm()
+                || (lastLogEntry.getTerm() == request.getLastLogTerm()
+                        && lastLogEntry.getIndex() > request.getLastLogIndex());
+    }
+
+    /**
+     * Sends a vote, which must be persisted already.
+     */
+    private void sendGranted(VoteRequest request, VoteResponseBuilder responseBuilder) {
+        RaftEndpoint candidate = request.getSender();
         if (state.role() == LEARNER) {
             LOGGER.info("{} is {} but {} asked for vote.", localEndpointStr(), LEARNER, candidate.getId());
         }
 
         LOGGER.info("{} Granted vote for {}", localEndpointStr(), request);
-        state.grantVote(candidateTerm, candidate);
-
-        node.send(candidate, responseBuilder.setTerm(candidateTerm).setGranted(true).build());
+        node.send(candidate, responseBuilder.setTerm(request.getTerm()).setGranted(true).build());
     }
 
 }

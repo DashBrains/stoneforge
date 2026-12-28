@@ -79,7 +79,7 @@ internal class SimulatedNetwork(private val cluster: SimulatedCluster) {
         val encoded = PeerMessageCodec.encode(rangeId, message)
         val isRepeated = message !is ReplicaMessage.ChangeRequest && isUnlucky()
         repeat(if (isRepeated) 2 else 1) {
-            loop.after(extraDelay + messageDelayMillis()) {
+            loop.after(sender.diskDelayMillis + extraDelay + messageDelayMillis()) {
                 if (!isConnected(sender.id, receiver)) return@after
                 if (!receiver.membership.admits(sender.membership.identity)) return@after refuse(receiver, sender)
 
@@ -106,7 +106,7 @@ internal class SimulatedNetwork(private val cluster: SimulatedCluster) {
 
         val encoded = NodeMessageCodec.encode(message)
         repeat(if (isUnlucky()) 2 else 1) {
-            loop.after(extraDelay + messageDelayMillis()) {
+            loop.after(sender.diskDelayMillis + extraDelay + messageDelayMillis()) {
                 if (!isConnected(sender.id, receiver)) return@after traffic.lost(message)
 
                 val received = checkNotNull(NodeMessageCodec.decode(encoded)) { "$message became a message for a replica" }

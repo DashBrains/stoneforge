@@ -16,6 +16,7 @@ import com.dashbrains.stoneforge.storage.NodeIdentity
 import com.dashbrains.stoneforge.storage.NodeRecords
 import com.dashbrains.stoneforge.storage.copyAfterPowerLoss
 import io.microraft.RaftConfig
+import org.rocksdb.Statistics
 import java.net.InetSocketAddress
 import java.nio.file.Path
 import java.util.Random
@@ -38,6 +39,8 @@ internal class SimulatedCluster(
     autoSplit: AutoSplit? = null,
     /** How many nodes keep each range. All of them do by default. */
     val copies: Int = nodeCount or 1,
+    /** How long each sync of a disk takes. */
+    private val syncMillis: Long = 0,
 ) : AutoCloseable {
 
     val loop = EventLoop()
@@ -143,7 +146,9 @@ internal class SimulatedCluster(
         check(id !in running) { "$id is already running" }
 
         val options = optionsOf(id)
-        val node = SimulatedNode(this, id, NodeDatabase.open(options.dataDirectory), options.dataDirectory)
+        val statistics = if (syncMillis > 0) Statistics() else null
+        val disk = statistics?.let { SimulatedDisk(loop, syncMillis, it) }
+        val node = SimulatedNode(this, id, NodeDatabase.open(options.dataDirectory, statistics), options.dataDirectory, disk)
         val identity = options.claimIdentity(node.database) { _, _ -> error("$id has not joined") }
         node.membership = SimulatedMembership(this, node, identity, options.members)
         node.replicas = openReplicas(node, identity)
@@ -212,9 +217,10 @@ internal class SimulatedCluster(
     }
 
     private fun disconnect(id: String): SimulatedNode? {
+        check(syncMillis == 0L) { "a crash during a sync is not simulated" }
+
         val node = running.remove(id) ?: return null
-        node.balancer?.close()
-        node.alive = false
+        node.stop()
 
         for (peer in running.values) peer.outgoing.remove(id)?.let(peer.replicas::connectionLost)
 
@@ -233,8 +239,7 @@ internal class SimulatedCluster(
 
     override fun close() {
         for (node in running.values) {
-            node.balancer?.close()
-            node.alive = false
+            node.stop()
             node.database.close()
         }
         running.clear()

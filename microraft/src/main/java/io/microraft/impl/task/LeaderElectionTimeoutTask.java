@@ -32,13 +32,17 @@ public final class LeaderElectionTimeoutTask extends RaftNodeStatusAwareTask imp
 
     private static final Logger LOGGER = LoggerFactory.getLogger(LeaderElectionTimeoutTask.class);
 
-    public LeaderElectionTimeoutTask(RaftNodeImpl raftNode) {
+    private final int term;
+
+    public LeaderElectionTimeoutTask(RaftNodeImpl raftNode, int term) {
         super(raftNode);
+        this.term = term;
     }
 
     @Override
     protected void doRun() {
-        if (state.role() != CANDIDATE) {
+        // Changed for Stoneforge: ignore the timeout of an earlier round, which would cut the current one short.
+        if (state.role() != CANDIDATE || state.term() != term) {
             return;
         }
 

@@ -176,6 +176,12 @@ public final class RaftState {
     private CandidateState candidateState;
 
     /**
+     * Number of {@link #toCandidate()} calls since this Raft node last knew a
+     * leader.
+     */
+    private int electionRoundsWithoutLeader;
+
+    /**
      * State maintained by the Raft group leader during leadership transfer.
      */
     private LeadershipTransferState leadershipTransferState;
@@ -437,12 +443,27 @@ public final class RaftState {
     }
 
     /**
+     * Switches this Raft node to follower role in a later term and votes for the
+     * given endpoint in that term. Persists the term and the vote together.
+     */
+    public void toFollower(int newTerm, RaftEndpoint votedEndpoint) {
+        assert newTerm > term() : "New term: " + newTerm + ", current term: " + term();
+
+        FollowerStateTransition transition = transitionToFollower(
+                termState.switchTo(newTerm).grantVote(newTerm, votedEndpoint));
+        transition.completePendingOperations();
+    }
+
+    /**
      * Switches this Raft node to follower role. The returned object completes the
      * pending operations detached by the transition.
      */
     public FollowerStateTransition transitionToFollower(int term) {
-        RaftTermState newTermState = termState.switchTo(term);
-        if (term > termState.getTerm()) {
+        return transitionToFollower(termState.switchTo(term));
+    }
+
+    private FollowerStateTransition transitionToFollower(RaftTermState newTermState) {
+        if (newTermState.getTerm() > termState.getTerm()) {
             persistTerm(newTermState);
         }
 
@@ -503,7 +524,7 @@ public final class RaftState {
     /**
      * Switches this Raft node to candidate role. Clears pre-candidate and leader
      * states. Initializes candidate state for the current majority and grants a
-     * vote for the local endpoint.
+     * vote for the local endpoint. Persists the new term and that vote together.
      */
     public void toCandidate() {
         if (role == LEARNER) {
@@ -512,11 +533,11 @@ public final class RaftState {
 
         preCandidateState = null;
         int newTerm = term() + 1;
-        RaftTermState newTermState = termState.switchTo(newTerm);
+        RaftTermState newTermState = termState.switchTo(newTerm).grantVote(newTerm, localEndpoint);
         persistTerm(newTermState);
         termState = newTermState;
         leaderState = null;
-        grantVote(newTerm, localEndpoint);
+        electionRoundsWithoutLeader++;
         role = CANDIDATE;
         candidateState = new CandidateState(leaderElectionQuorumSize());
         candidateState.grantVote(localEndpoint);
@@ -610,7 +631,16 @@ public final class RaftState {
         termState = termState.withLeader(endpoint);
         if (endpoint != null) {
             preCandidateState = null;
+            electionRoundsWithoutLeader = 0;
         }
+    }
+
+    /**
+     * Returns how many election rounds this Raft node has started since it last
+     * knew a leader.
+     */
+    public int electionRoundsWithoutLeader() {
+        return electionRoundsWithoutLeader;
     }
 
     /**
