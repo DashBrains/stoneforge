@@ -226,11 +226,12 @@ class StoneforgeNode private constructor(
                 logger.info("node {} listens for other nodes on {}", options.nodeId, address)
 
                 val newNodeCheck = NewNodeCheck(identity, nodes::current, directory::reachableAddress)
+                val reachable = { transportConnections.streams().keys - directory.refusedNodes }
                 val removal = NodeRemoval(
                     ownId = identity.nodeId,
                     copies = identity.votersPerRange,
                     nodes = nodes::current,
-                    reachable = { transportConnections.streams().keys },
+                    reachable = reachable,
                     ranges = { running.locations.all },
                     leave = registry::leave,
                     isStopping = { running.isStopping },
@@ -279,7 +280,7 @@ class StoneforgeNode private constructor(
                     isLeading = { !running.isStopping && running.cluster?.isLeading == true },
                     nodes = nodes::current,
                     memberIds = directory::members,
-                    reachable = { transportConnections.streams().keys },
+                    reachable = reachable,
                     locations = running.locations,
                     change = changes::start,
                     lostAfter = options.replaceLostNodesAfter,

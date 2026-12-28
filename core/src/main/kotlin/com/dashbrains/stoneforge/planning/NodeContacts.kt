@@ -15,7 +15,7 @@ private val LONGEST_GAP = Duration.ofSeconds(5)
 internal class NodeContacts(
     /** The other nodes that belong to the cluster. */
     private val others: () -> Set<String>,
-    /** The nodes that this one can work with. */
+    /** The nodes that accept messages from this one, and whose messages it accepts. */
     private val reachable: () -> Set<String>,
     /** A clock that never steps back. */
     private val nanoTime: () -> Long,

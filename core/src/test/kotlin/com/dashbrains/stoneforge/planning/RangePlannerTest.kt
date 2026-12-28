@@ -23,6 +23,7 @@ import kotlin.test.assertTrue
 
 private const val SECOND = 1_000L
 private const val MINUTE = 60 * SECOND
+private const val HOUR = 60 * MINUTE
 
 /** The nodes `a` to `d`, and one range on the first three of them. `a` plans. */
 class RangePlannerTest {
@@ -33,6 +34,7 @@ class RangePlannerTest {
     private var leaving = emptySet<String>()
     private var isLeading = true
     private var membersIndex = 0L
+    private val startedRanges = mutableListOf<Long>()
     private val started = mutableListOf<Pair<MembersPlan, CompletableFuture<MembersStep.Done>>>()
 
     private val planner = RangePlanner(
@@ -43,7 +45,10 @@ class RangePlannerTest {
         memberIds = { ids },
         reachable = { reachable },
         locations = locations,
-        change = { _, plan -> CompletableFuture<MembersStep.Done>().also { started += plan to it } },
+        change = { rangeId, plan ->
+            startedRanges += rangeId
+            CompletableFuture<MembersStep.Done>().also { started += plan to it }
+        },
         lostAfter = Duration.ofMinutes(5),
         executor = loop.executor,
         nanoTime = loop.nanoTime,
@@ -174,9 +179,21 @@ class RangePlannerTest {
         assertEquals(setOf<MembersPlan>(Move("c", "e")), started.drop(2).map { it.first }.toSet())
     }
 
-    /** The others refuse the messages of a node that has lost its data, but it still accepts theirs. */
     @Test
-    fun `a node that accepts messages but never reports is lost in the end`() {
+    fun `the balance avoids a slow node for a day, one range at a time`() {
+        for (node in listOf("a", "b", "c")) locations.update(node, listOf(1L, 2L).map(::largeRange), emptySet(), full = true)
+        loop.runFor(4 * HOUR)
+        assertEquals(setOf(1L, 2L), startedRanges.toSet())
+        assertEquals(2, started.size)
+
+        loop.runFor(24 * HOUR)
+        assertEquals(4, started.size)
+        assertTrue(started.all { (it.first as Move).to == "d" })
+    }
+
+    /** Its first report can take a while, and the others may count on its copies meanwhile. */
+    @Test
+    fun `a node that answers but has not reported yet is not lost`() {
         val silent = RangeLocations()
         val plans = mutableListOf<MembersPlan>()
         for (id in listOf("a", "b", "d")) silent.update(id, if (id == "d") emptyList() else listOf(holding(setOf("a", "b", "c"), emptySet(), 0)), emptySet(), full = true)
@@ -185,10 +202,8 @@ class RangePlannerTest {
             { _, plan -> CompletableFuture<MembersStep.Done>().also { plans += plan } }, Duration.ofMinutes(5), loop.executor, loop.nanoTime,
         ).start()
 
-        loop.runFor(5 * MINUTE - SECOND)
+        loop.runFor(HOUR)
         assertEquals(emptyList(), plans)
-        loop.runFor(2 * SECOND)
-        assertEquals(listOf<MembersPlan>(Replacement("c", "d")), plans)
     }
 
     @Test
@@ -251,6 +266,14 @@ class RangePlannerTest {
         membersIndex++
         val holding = holding(voters, learners, sizeBytes)
         for (node in ids) locations.update(node, if (node in voters + learners) listOf(holding) else emptyList(), emptySet(), full = true)
+    }
+
+    private fun largeRange(id: Long): RangeHolding {
+        val members = GroupMembers.first(setOf("a", "b", "c"), setOf("a", "b", "c"))
+        val middle = Bytes.ofUtf8("m")
+        val range = if (id == 1L) KeyRange(id, Bytes.EMPTY, middle) else KeyRange(id, middle, null)
+
+        return RangeHolding(range, members, members, membersIndex = 100, leader = "a", term = 1, sizeBytes = 600L shl 20)
     }
 
     private fun holding(voters: Set<String>, learners: Set<String>, sizeBytes: Long): RangeHolding {

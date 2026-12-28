@@ -26,6 +26,14 @@ internal class PeerDirectory(
     /** The instances that this node refused without a proof. Each is logged once. */
     private val doubted = ConcurrentHashMap.newKeySet<Long>()
 
+    private val refused = ConcurrentHashMap.newKeySet<String>()
+
+    /**
+     * The nodes that have lost their data, as far as this node can tell. Each sent its last message from another instance than the known one.
+     * They can still accept messages, but nobody takes theirs.
+     */
+    val refusedNodes: Set<String> get() = refused
+
     /** Everyone who belongs to the cluster, this node included. */
     fun members(): Set<String> = nodes.current.let { it.activeIds + unregisteredFounders(it) }
 
@@ -55,6 +63,7 @@ internal class PeerDirectory(
         val isUnregistered = record == null || record.isUnregistered
         val firstMet = if (isUnregistered && sender in identity.members) knownPeers.remember(sender, instanceId) else null
         val standing = peerStanding(instanceId, record, firstMet)
+        if (standing == Refusal.OTHER_INSTANCE) refused += sender else refused -= sender
 
         if (standing == Refusal.OTHER_INSTANCE && isUnregistered && doubted.add(instanceId)) {
             logger.error(

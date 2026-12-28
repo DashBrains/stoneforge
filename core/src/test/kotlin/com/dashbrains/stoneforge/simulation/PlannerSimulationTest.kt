@@ -187,9 +187,23 @@ class PlannerSimulationTest {
         assertTrue(cluster.loop.runUntil(20_000) { cluster.runningNodes.all { it.membership.nodes["n3"]?.isRemoved == true } })
     }
 
-    /** It accepts messages, but the others refuse its own, and those that have restarted have never seen a report of it. */
+    /** The founder accepts messages, but the others refuse its own. */
     @Test
-    fun `a founder that lost its data before it had registered can be removed while it runs`() = SimulatedCluster(
+    fun `a founder that lost its data before it had registered can be removed while it runs`() = removeEmptiedFounder { cluster ->
+        // The others still have the reports of the founder from before. It holds a range that they split while it was away.
+        for (key in listOf("b", "e", "h", "m", "s", "w")) cluster.awaitCall { it.store.split(Bytes.ofUtf8(key)) }
+    }
+
+    @Test
+    fun `nobody needs to have seen a report of a founder to remove it`() = removeEmptiedFounder { cluster ->
+        for (id in cluster.nodeIds.toList()) {
+            cluster.crash(id)
+            cluster.start(id)
+            cluster.loop.runFor(15_000)
+        }
+    }
+
+    private fun removeEmptiedFounder(whileItIsAway: (SimulatedCluster) -> Unit) = SimulatedCluster(
         seed = 1, directory, nodeCount = 5, splitKeys, balanceLeaders = true, copies = 3, replaceLostNodesAfter = Duration.ofMinutes(30),
     ).use { cluster ->
         cluster.isRegistrationPaused = true
@@ -198,11 +212,7 @@ class PlannerSimulationTest {
         cluster.isRegistrationPaused = false
         assertTrue(cluster.loop.runUntil(30_000) { cluster.runningNodes.all { it.membership.nodes.nodes.size == 4 } })
         for (key in keys) cluster.store(key)
-        for (id in cluster.nodeIds.toList()) {
-            cluster.crash(id)
-            cluster.start(id)
-            cluster.loop.runFor(15_000)
-        }
+        whileItIsAway(cluster)
         cluster.startOutside("n3")
         cluster.loop.runFor(10_000)
 

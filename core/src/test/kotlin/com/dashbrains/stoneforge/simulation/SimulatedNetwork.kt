@@ -127,9 +127,9 @@ internal class SimulatedNetwork(private val cluster: SimulatedCluster) {
         return streams
     }
 
-    /** The nodes that answer [sender]. A real connection notices a cut after about 15 seconds, and this one at once. */
+    /** The nodes that answer [sender] and that it does not refuse. A real connection notices a cut after about 15 seconds, and this one at once. */
     fun reachableFrom(sender: SimulatedNode): Set<String> =
-        sender.membership.directory.reachableNodes().keys.filterTo(linkedSetOf()) { id -> reach(sender, id)?.let { isConnected(sender.id, it) } == true }
+        (sender.membership.directory.reachableNodes().keys - sender.membership.directory.refusedNodes).filterTo(linkedSetOf()) { id -> reach(sender, id)?.let { isConnected(sender.id, it) } == true }
 
     /** A new stream starts with the list of the nodes. */
     private fun streamTo(sender: SimulatedNode, to: String): PeerStream? {

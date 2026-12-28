@@ -57,7 +57,9 @@ class PeerDirectoryTest {
 
         for (directory in listOf(directory(), PeerDirectory(identity, emptyMap(), nodes, KnownPeers(database)))) {
             assertEquals(Refusal.OTHER_INSTANCE, directory.admit("n2", 20))
+            assertEquals(setOf("n2"), directory.refusedNodes)
             assertEquals(Refusal.NONE, directory.admit("n2", 2))
+            assertEquals(emptySet(), directory.refusedNodes)
         }
     }
 
