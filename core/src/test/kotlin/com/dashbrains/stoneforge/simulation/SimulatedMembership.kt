@@ -1,6 +1,7 @@
 package com.dashbrains.stoneforge.simulation
 
 import com.dashbrains.stoneforge.StoreException
+import com.dashbrains.stoneforge.network.NodeMessage
 import com.dashbrains.stoneforge.network.PeerDirectory
 import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
 import com.dashbrains.stoneforge.range.NodeRegistry
@@ -9,7 +10,6 @@ import com.dashbrains.stoneforge.storage.ClusterNode
 import com.dashbrains.stoneforge.storage.KnownPeers
 import com.dashbrains.stoneforge.storage.NodeIdentity
 import com.dashbrains.stoneforge.storage.NodeList
-import com.dashbrains.stoneforge.storage.NodeRecords
 import com.dashbrains.stoneforge.storage.StoredNodeList
 import java.net.InetSocketAddress
 import java.util.concurrent.CompletableFuture
@@ -23,7 +23,7 @@ private const val STOP_LIMIT_MILLIS = 5_000L
 /** What a simulated node knows about the other nodes. It is wired like a real node, but for the network. */
 internal class SimulatedMembership(
     private val cluster: SimulatedCluster,
-    private val node: SimulatedCluster.Node,
+    private val node: SimulatedNode,
     val identity: NodeIdentity,
     settings: Map<String, InetSocketAddress>,
 ) {
@@ -31,15 +31,15 @@ internal class SimulatedMembership(
     val directory = PeerDirectory(identity, settings, stored, KnownPeers(node.database))
     val registry = NodeRegistry(
         identity.members,
-        read = { node.replicas.cluster.readState(NodeRecords::read) },
-        write = { node.replicas.cluster.write(it) },
+        read = { node.replicas.readNodes() },
+        write = { node.replicas.writeNodes(it) },
         onRead = ::learn,
     )
     private val registration = OwnRegistration(
         own = ClusterNode(identity.nodeId, settings.getValue(identity.nodeId), identity.instanceId),
         nodes = stored::current,
         register = { if (cluster.isRegistrationPaused) CompletableFuture.failedFuture(StoreException.Unavailable()) else registry.register(it) },
-        askNode = { id, own -> cluster.askToStore(node, id, own) },
+        askNode = { id, own -> cluster.network.askToStore(node, id, own) },
         onNodeList = ::learn,
         executor = node.executor,
     )
@@ -88,6 +88,6 @@ internal class SimulatedMembership(
     private fun share() {
         if (nodes.version == 0L || node.replicas.isStopping) return
 
-        for (id in directory.reachableNodes().keys) cluster.shareNodes(node, id)
+        for (id in directory.reachableNodes().keys) cluster.network.send(node, id, NodeMessage.Nodes(nodes))
     }
 }

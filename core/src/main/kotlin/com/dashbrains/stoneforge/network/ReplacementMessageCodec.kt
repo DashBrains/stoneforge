@@ -1,11 +1,13 @@
 package com.dashbrains.stoneforge.network
 
 import com.dashbrains.stoneforge.network.proto.ReplacementAnswerMessage
+import com.dashbrains.stoneforge.network.proto.ReplacementDoneMessage
 import com.dashbrains.stoneforge.network.proto.ReplacementRequestMessage
-import com.dashbrains.stoneforge.network.proto.VotersMessage
 import com.dashbrains.stoneforge.raft.Replacement
 import com.dashbrains.stoneforge.raft.ReplacementStep
 import com.dashbrains.stoneforge.raft.ReplicaMessage
+import com.dashbrains.stoneforge.raft.toByteString
+import com.dashbrains.stoneforge.raft.toBytes
 
 internal object ReplacementMessageCodec {
     fun encode(request: ReplicaMessage.ReplacementRequest): ReplacementRequestMessage = ReplacementRequestMessage.newBuilder()
@@ -28,8 +30,11 @@ internal object ReplacementMessageCodec {
             is ReplacementStep.Remove -> encoded.setRemove(step.nodeId)
             is ReplacementStep.Wait -> encoded.setWaitReason(step.reason)
             is ReplacementStep.Refused -> encoded.setRefusal(step.reason)
-            ReplacementStep.Done -> encoded.setDone(true)
-            is ReplacementStep.NotReplaced -> encoded.setNotReplaced(VotersMessage.newBuilder().addAllNodeIds(step.voters))
+            is ReplacementStep.Done -> {
+                val done = ReplacementDoneMessage.newBuilder()
+                step.end?.let { done.setEnd(it.toByteString()) }
+                encoded.setDoneUpTo(done)
+            }
         }
 
         return encoded.build()
@@ -42,8 +47,7 @@ internal object ReplacementMessageCodec {
             ReplacementAnswerMessage.StepCase.REMOVE -> ReplacementStep.Remove(remove)
             ReplacementAnswerMessage.StepCase.WAIT_REASON -> ReplacementStep.Wait(waitReason)
             ReplacementAnswerMessage.StepCase.REFUSAL -> ReplacementStep.Refused(refusal)
-            ReplacementAnswerMessage.StepCase.DONE -> ReplacementStep.Done
-            ReplacementAnswerMessage.StepCase.NOT_REPLACED -> ReplacementStep.NotReplaced(notReplaced.nodeIdsList.toSet())
+            ReplacementAnswerMessage.StepCase.DONE_UP_TO -> ReplacementStep.Done(if (doneUpTo.hasEnd()) doneUpTo.end.toBytes() else null)
             ReplacementAnswerMessage.StepCase.STEP_NOT_SET, null -> throw IllegalArgumentException("unknown replacement step")
         }
 

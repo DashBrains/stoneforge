@@ -17,6 +17,8 @@ import com.dashbrains.stoneforge.range.NodeReplacement
 import com.dashbrains.stoneforge.range.NodeReplicas
 import com.dashbrains.stoneforge.range.OwnRegistration
 import com.dashbrains.stoneforge.range.RangeExecutors
+import com.dashbrains.stoneforge.range.RangeHolding
+import com.dashbrains.stoneforge.range.RangeRuntime
 import com.dashbrains.stoneforge.range.RangeSplitter
 import com.dashbrains.stoneforge.range.SplitData
 import com.dashbrains.stoneforge.storage.ClusterNode
@@ -47,8 +49,9 @@ private val logger = LoggerFactory.getLogger(StoneforgeNode::class.java)
 private const val STOP_TIMEOUT_SECONDS = 30L
 
 /**
- * A running member of a cluster. It keeps one copy of the store and accepts every call, whichever
- * node leads. A store call ends within about eight seconds, even if the cluster has no leader.
+ * A running member of a cluster. It keeps a copy of some ranges of the store, or of all in a small cluster. It accepts
+ * every call and passes it on if another node has to answer. A store call ends within about eight seconds, even
+ * if no node can answer it.
  */
 class StoneforgeNode private constructor(
     internal val database: NodeDatabase,
@@ -72,12 +75,12 @@ class StoneforgeNode private constructor(
     val stopped: CompletableFuture<Unit> get() = replicas.stopped.copy()
 
     /**
-     * Replaces a dead node across all ranges. Start the new node first with [NodeOptions.joinThrough].
+     * Replaces a dead node in all its ranges. Start the new node first with [NodeOptions.joinThrough].
      * At the end, the dead node leaves the list of nodes forever. If it comes back, it learns that and stops.
-     * Run one replacement at a time in the cluster. Until it ends, the cluster cannot tolerate
-     * another node failure. The call can be repeated on this node or another one. It waits as
+     * Run one replacement at a time in the cluster. Until it ends, the ranges of the dead node cannot tolerate
+     * another failure. The call can be repeated on this node or another one. It waits as
      * long as the new node or a majority does not answer. Cancelling stops after the current step.
-     * It fails if the new node could not take over every range, and then names the nodes that keep the others.
+     * It fails if the new node already keeps a range together with the dead one, so use a node that holds nothing yet.
      * [onProgress] receives a sentence when a step or the reason for waiting changes. It runs on a thread that
      * the node needs, so it must return quickly.
      */
@@ -124,7 +127,6 @@ class StoneforgeNode private constructor(
 
             try {
                 val identity = options.claimIdentity(database)
-                val splitKeysHash = KeyRange.fingerprint(identity.splitKeys)
                 val peers = KnownPeers(database).also(tables::add)
                 val nodes = StoredNodeList(database, identity).also(tables::add)
                 val upkeep = executors.forUpkeep()
@@ -150,7 +152,7 @@ class StoneforgeNode private constructor(
 
                 val directory = PeerDirectory(identity, options.members, nodes, peers)
                 val transportConnections = PeerConnections(
-                    options.nodeId, identity.instanceId, directory, splitKeysHash, System::nanoTime,
+                    options.nodeId, identity.instanceId, directory, identity.placementHash(), System::nanoTime,
                     nodes = nodes::current,
                     onNodeList = ::learn,
                     onDisconnect = { stream -> replicas?.connectionLost(stream) },
@@ -159,11 +161,15 @@ class StoneforgeNode private constructor(
                 val raft = raftConfig(options)
                 val random = SecureRandom()
                 val clock = Clock.systemUTC()
-                val running = NodeReplicas.open(identity, database) { range, onRangesAdded ->
+                val routing = RangeRuntime(
+                    executors.forRouting(), System::nanoTime, random,
+                    streams = transportConnections::streams, send = transportConnections::send, sendToNode = transportConnections::send,
+                )
+                val running = NodeReplicas.open(identity, database, routing) { range, onRangesAdded ->
                     val transport = ReplicaTransport { target, message -> transportConnections.send(target, range.id, message) }
 
                     Replica.open(
-                        ReplicaConfig(options.nodeId, identity.members, range, raft),
+                        ReplicaConfig(options.nodeId, identity.firstMembersOf(range), range, raft, voterCount = identity.votersPerRange),
                         database,
                         ReplicaRuntime(executors.forRange(range), transport, clock, random, options.openTelemetry),
                         onRangesAdded,
@@ -181,21 +187,19 @@ class StoneforgeNode private constructor(
 
                 val registry = NodeRegistry(
                     identity.members,
-                    read = { running.cluster.readState(NodeRecords::read) },
-                    write = running.cluster::write,
+                    read = running::readNodes,
+                    write = running::writeNodes,
                     onRead = ::learn,
                 )
                 val peerService = PeerService(
-                    nodeId = options.nodeId,
+                    identity = identity,
                     directory = directory,
                     nodes = nodes::current,
                     onJoin = registry::join,
-                    splitKeys = identity.splitKeys,
                     onStorageFailure = { failure -> stopBecause("it could not store the list of nodes or a peer", failure) },
-                    onNodeMessage = { _, message ->
-                        when (message) {
-                            is NodeMessage.Nodes -> nodes.offer(message.list)
-                        }
+                    onNodeMessage = { sender, message, onHandled ->
+                        if (message is NodeMessage.Nodes) nodes.offer(message.list)
+                        running.receive(sender, message, onHandled)
                     },
                     receiver = running::receive,
                 )
@@ -213,8 +217,9 @@ class StoneforgeNode private constructor(
                     nodeId = identity.nodeId,
                     founders = identity.members,
                     nodes = nodes::current,
-                    ranges = { listOf(running.cluster) + running.all },
-                    problemWith = NewNodeCheck(identity, splitKeysHash, nodes::current, directory::reachableAddress)::problemWith,
+                    ranges = { running.locations.all.map(RangeHolding::range) },
+                    advance = running::advance,
+                    problemWith = NewNodeCheck(identity, nodes::current, directory::reachableAddress)::problemWith,
                     remove = registry::remove,
                     isStopping = { running.isStopping },
                     executor = upkeep,
@@ -223,6 +228,7 @@ class StoneforgeNode private constructor(
                 val balancer = LeaderBalancer(
                     nodeId = identity.nodeId,
                     replicas = running::activeReplicas,
+                    locations = running.locations,
                     executor = upkeep,
                     clock = clock,
                     random = random,

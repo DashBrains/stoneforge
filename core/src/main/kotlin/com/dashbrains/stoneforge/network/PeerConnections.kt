@@ -50,8 +50,8 @@ internal class PeerConnections(
     private val nodeId: String,
     private val instanceId: Long,
     private val directory: PeerDirectory,
-    /** See [PeerEnvelope.getSplitKeysHash]. */
-    private val splitKeysHash: Long,
+    /** See [PeerEnvelope.getPlacementHash]. */
+    private val placementHash: Long,
     private val nanoTime: () -> Long,
     private val nodes: () -> NodeList,
     /** Gets the list that comes with an answer. It runs on a thread of gRPC, so it must not call back into this class. */
@@ -70,10 +70,19 @@ internal class PeerConnections(
     fun start(executor: RaftNodeExecutor) {
         if (isClosed) return
 
-        executor.schedule({
-            refresh()
-            start(executor)
-        }, RECONNECT_SECONDS, TimeUnit.SECONDS)
+        refresh()
+        executor.schedule({ start(executor) }, RECONNECT_SECONDS, TimeUnit.SECONDS)
+    }
+
+    /**
+     * Returns the stream to each node that accepts this one. It opens the missing ones, whether or not
+     * this node has a range in common with the other. A stream that opens now can be missing until the next call.
+     */
+    fun streams(): Map<String, PeerStream> {
+        val open = mutableMapOf<String, PeerStream>()
+        for ((id, connection) in connections) connection.openIdentity()?.let { open[id] = it }
+
+        return open
     }
 
     /** Connects to the nodes of the current list and brings it to them. Call it after the list has changed. */
@@ -174,6 +183,16 @@ internal class PeerConnections(
             open?.takeIf { !it.probe && !it.isFinished }?.share(list)
         }
 
+        fun openIdentity(): PeerStream? = synchronized(sendLock) {
+            val current = stream.get()
+            if (current == null && nextProbe) {
+                probe()
+                return null
+            }
+
+            return (current ?: openStream(probe = false))?.takeIf { !it.probe && !it.isFinished }?.identity
+        }
+
         fun send(encode: () -> PeerMessage): PeerStream? = synchronized(sendLock) {
             val current = stream.get()
             if (current == null && nextProbe) {
@@ -198,7 +217,7 @@ internal class PeerConnections(
         private fun envelope(messages: List<PeerMessage>): PeerEnvelope = PeerEnvelope.newBuilder()
             .setFrom(nodeId)
             .setTo(peerId)
-            .setSplitKeysHash(splitKeysHash)
+            .setPlacementHash(placementHash)
             .setInstanceId(instanceId)
             .addAllMessages(messages)
             .build()

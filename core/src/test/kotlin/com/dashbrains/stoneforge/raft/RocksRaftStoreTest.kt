@@ -215,7 +215,7 @@ class RocksRaftStoreTest {
     @Test
     fun `a new range starts with a snapshot of the split and continues after it`() {
         val upper = KeyRange(id = -5, key, end = null)
-        putFirstState(upper, later, hasData = true)
+        putFirstState(upper, later)
         val newStore = store(database, upper.id)
         newStore.persistLogEntries(listOf(entry(2, term = 1, LogOperation.NewTerm)))
         newStore.flush()
@@ -232,23 +232,10 @@ class RocksRaftStoreTest {
         }
     }
 
-    /** It must not claim that it holds the state after the split, because the leader would then send only later entries. */
-    @Test
-    fun `a new range without data starts with an empty log and its members`() {
-        val upper = KeyRange(id = -5, key, end = null)
-        putFirstState(upper, later, hasData = false)
-
-        val restored = afterPowerLoss { store(it, upper.id).restore() }
-
-        assertEquals(null, restored.snapshotEntry)
-        assertEquals(0, restored.termPersistentState.term)
-        assertEquals(later, restored.initialGroupMembers.toGroupMembers())
-    }
-
     @Test
     fun `a new range without first members belongs to the nodes that created the cluster`() {
         val upper = KeyRange(id = -5, key, end = null)
-        putFirstState(upper, members = null, hasData = true)
+        putFirstState(upper, members = null)
 
         val restored = afterPowerLoss { store(it, upper.id).restore() }
 
@@ -277,8 +264,8 @@ class RocksRaftStoreTest {
         assertFalse(store.restore().localEndpointPersistentState.isVoting)
     }
 
-    private fun putFirstState(range: KeyRange, members: GroupMembers?, hasData: Boolean) = WriteBatch().use { batch ->
-        store.putFirstState(batch, range, members, hasData)
+    private fun putFirstState(range: KeyRange, members: GroupMembers?) = WriteBatch().use { batch ->
+        store.putFirstState(batch, range, members)
         database.write(batch)
         store.flush()
     }

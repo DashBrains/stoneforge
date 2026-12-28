@@ -90,17 +90,74 @@ class NodeIdentityTest {
     }
 
     @Test
-    fun `refuses the earlier format without a list of nodes`() = NodeDatabase.open(directory).use { database ->
+    fun `refuses the earlier format without a number of copies`() = NodeDatabase.open(directory).use { database ->
         identity.claim(database)
         val key = "node_identity".encodeToByteArray()
         val older = NodeIdentityRecord.parseFrom(database.rocks.get(database.metadata, key)).toBuilder()
-            .setFormatVersion(4).build()
+            .setFormatVersion(5).clearCopies().build()
         WriteBatch().use { batch ->
             batch.put(database.metadata, key, older.toByteArray())
             database.write(batch)
         }
 
-        assertRefused(database, identity, "this data has format 4, but this version reads only format 5")
+        assertRefused(database, identity, "this data has format 5, but this version reads only format 6")
+    }
+
+    @Test
+    fun `reopens its assigned ranges after power loss and refuses a different copy count`() {
+        val founders = setOf("n5", "n3", "n1", "n2", "n4")
+        val keys = listOf("c", "f", "m", "t").map(Bytes::ofUtf8)
+        val partial = NodeIdentity("n1", founders, keys, copies = 3)
+        val original = directory.resolve("original")
+        val recovered = directory.resolve("recovered")
+        val allRanges = KeyRange.cutAt(keys)
+
+        assertEquals(setOf("n4", "n5", "n1"), firstRangeMembers(founders, 3, rangeIndex = 3))
+        assertEquals(founders, firstRangeMembers(founders, 7, rangeIndex = 3))
+        NodeDatabase.open(original).use { database ->
+            partial.claim(database)
+            database.copyAfterPowerLoss(original, recovered)
+        }
+
+        NodeDatabase.open(recovered).use { database ->
+            assertEquals(3, partial.claim(database).copies)
+            assertEquals(listOf(allRanges[0], allRanges[3], allRanges[4]), RangeList.read(database).map { it.range })
+            assertRefused(database, partial.copy(copies = 5), "created with 3 copies")
+            assertTrue(RangeList.holds(database, KeyRange.CLUSTER), "the first founders keep the list of nodes")
+            assertNull(StateView.open(database, allRanges.first(), end = null))
+            checkNotNull(StateView.open(database, allRanges.first(), end = keys.first())).use { view ->
+                assertEquals(allRanges.first().id, view.read(Bytes.EMPTY, 1_000).rangeId)
+            }
+        }
+    }
+
+    @Test
+    fun `only its first members have the list of nodes, and a node that joined has no range at all`() {
+        val founders = (1..5).map { "n$it" }.toSet()
+        for (id in founders + "n6") NodeDatabase.open(directory.resolve(id)).use { database ->
+            NodeIdentity(id, founders, splitKeys, instanceId = 1).claim(database)
+
+            assertEquals(id in setOf("n1", "n2", "n3"), RangeList.holds(database, KeyRange.CLUSTER), id)
+            assertEquals(id == "n6", RangeList.read(database).isEmpty(), id)
+        }
+    }
+
+    @Test
+    fun `refuses an even number of copies`() {
+        for (copies in listOf(-1, 0, 2, 4)) assertFailsWith<IllegalArgumentException> { identity.copy(copies = copies) }
+        assertEquals(3, identity.copy(copies = 5).votersPerRange, "three founders cannot give a range five voters")
+    }
+
+    @Test
+    fun `refuses overlapping local ranges`() = NodeDatabase.open(directory).use { database ->
+        identity.claim(database)
+        WriteBatch().use { batch ->
+            RangeList.put(batch, database, KeyRange(99, Bytes.ofUtf8("a"), Bytes.ofUtf8("z")))
+            database.write(batch)
+        }
+
+        assertFailsWith<IllegalStateException> { RangeList.read(database) }
+        Unit
     }
 
     @Test
@@ -120,13 +177,13 @@ class NodeIdentityTest {
     }
 
     @Test
-    fun `different split keys have different fingerprints`() {
+    fun `whatever decides the placement changes the hash`() {
         val lists = listOf(emptyList(), listOf("ab"), listOf("a", "b"), listOf("b"), listOf("abc"), listOf("a", "bc"), listOf("ab", "c"))
-        val fingerprints = lists.map { KeyRange.fingerprint(it.map(Bytes::ofUtf8)) }
+        val identities = lists.map { identity.copy(splitKeys = it.map(Bytes::ofUtf8)) } +
+            identity.copy(copies = 1) + identity.copy(members = setOf("n1", "n2")) + identity.copy(members = setOf("n1", "n2", "n4"))
 
-        assertEquals(lists.size, fingerprints.toSet().size)
-        assertEquals(KeyRange.fingerprint(splitKeys), KeyRange.fingerprint(splitKeys.toList()))
-        assertNotEquals(0, KeyRange.fingerprint(emptyList()), "a message without a fingerprint would pass")
+        assertEquals(identities.size, identities.map { it.placementHash() }.toSet().size)
+        assertEquals(identity.placementHash(), identity.copy(nodeId = "n2", members = setOf("n3", "n2", "n1"), instanceId = 9).placementHash())
     }
 
     private fun assertRefused(database: NodeDatabase, other: NodeIdentity, reason: String) {

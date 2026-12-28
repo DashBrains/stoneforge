@@ -1,6 +1,8 @@
 package com.dashbrains.stoneforge.raft
 
 import com.dashbrains.stoneforge.Bytes
+import com.dashbrains.stoneforge.Consistency
+import com.dashbrains.stoneforge.range.RangeHolding
 import com.dashbrains.stoneforge.storage.StatePart
 import io.microraft.model.message.RaftMessage
 
@@ -11,9 +13,9 @@ internal sealed interface ReplicaMessage {
     /**
      * Asks for the part of the receiver's data that starts at [start]. An empty key starts a new
      * transfer. The answers cover the keys up to [end], also if the receiver has cut its range before.
-     * With [onlyFirstRange], the ranges that the receiver has cut off come without their data.
+     * With [onlyThisRange], they cover only what the receiver still holds of the range.
      */
-    data class DataRequest(val transferId: Long, val start: Bytes, val end: Bytes?, val onlyFirstRange: Boolean = false) : ReplicaMessage
+    data class DataRequest(val transferId: Long, val start: Bytes, val end: Bytes?, val onlyThisRange: Boolean = false) : ReplicaMessage
 
     /**
      * All parts with the same [viewId] show the data as it was at one moment. A sender that restarted
@@ -44,6 +46,17 @@ internal sealed interface ReplicaMessage {
 
     data class ReadIndex(override val callId: Long, val index: Long) : Call
 
+    data class ReadRequest(
+        override val callId: Long,
+        val consistency: Consistency,
+        val ticksLeft: Int,
+        val read: RangeRead,
+    ) : Call
+
+    data class ReadAnswer(override val callId: Long, val result: RangeReadResult) : Call
+
+    data class ReadMoved(override val callId: Long) : Call
+
     /** The receiver of the request does not lead, or it failed. A change that [hadNoEffect] can be sent again. */
     data class CallFailed(override val callId: Long, val hadNoEffect: Boolean) : Call
 }
@@ -55,3 +68,12 @@ internal fun interface ReplicaTransport {
 
 /** The identity of one outgoing stream. A reconnect always uses a new identity. */
 internal class PeerStream
+
+/** Only requests get a refusal. Answering an answer would create a loop between missing replicas. */
+internal fun ReplicaMessage.refusal(): ReplicaMessage.CallFailed? = when (this) {
+    is ReplicaMessage.ChangeRequest -> ReplicaMessage.CallFailed(callId, hadNoEffect = true)
+    is ReplicaMessage.ReplacementRequest -> ReplicaMessage.CallFailed(callId, hadNoEffect = true)
+    is ReplicaMessage.ReadIndexRequest -> ReplicaMessage.CallFailed(callId, hadNoEffect = true)
+    is ReplicaMessage.ReadRequest -> ReplicaMessage.CallFailed(callId, hadNoEffect = true)
+    else -> null
+}

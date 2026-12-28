@@ -6,7 +6,7 @@ import com.dashbrains.stoneforge.raft.Replacement
 import com.dashbrains.stoneforge.raft.ReplacementStep
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.range.NodeReplacement
-import com.dashbrains.stoneforge.storage.KeyRange
+import com.dashbrains.stoneforge.range.RangeHolding
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Files
 import java.nio.file.Path
@@ -29,17 +29,15 @@ class ReplacementSimulationTest {
         val keys = cluster.splitAndFill()
         val dead = cluster.loseLeader()
         cluster.join("n4")
-        for (consistency in listOf(Consistency.EVENTUAL, Consistency.BEST_EFFORT)) {
-            val read = checkNotNull(cluster.node("n4")).store.get(keys.first(), consistency)
-            cluster.loop.runFor(2_000)
-            assertTrue(read.isCompletedExceptionally, "the empty node answered a $consistency read")
-        }
+        val new = checkNotNull(cluster.node("n4"))
+        assertEquals(emptyList(), new.held.map { it.range }, "the new node starts with ranges")
+        for (consistency in Consistency.entries) assertEquals(bytes("value"), cluster.await(new.store.get(keys.first(), consistency)))
 
         val replacement = cluster.replace(dead, "n4")
         cluster.finish(replacement)
 
         val expected = listOf(ReplacementStep.AddLearner("n4"), ReplacementStep.Remove(dead), ReplacementStep.Promote("n4"))
-        for (range in cluster.runningNodes.first().replicas.ranges + KeyRange.CLUSTER) assertEquals(expected, replacement.stepsIn(range.id), range.label)
+        for (range in cluster.finalReplicas().keys) assertEquals(expected, replacement.stepsIn(range.id), range.label)
         assertEquals(3, cluster.dataTransfers.size, "not every range came by itself: ${cluster.dataTransfers}")
         cluster.requireFullCopies(keys)
         for (id in cluster.nodeIds) {
@@ -75,7 +73,8 @@ class ReplacementSimulationTest {
                 nodeId = host.id,
                 founders = cluster.founders.toSet(),
                 nodes = { host.membership.nodes },
-                ranges = { listOf(host.replicas.cluster) + host.replicas.all },
+                ranges = { host.replicas.locations.all.map(RangeHolding::range) },
+                advance = host.replicas::advance,
                 problemWith = { CompletableFuture.completedFuture(null) },
                 remove = host.membership.registry::remove,
                 isStopping = { host.replicas.isStopping },
@@ -222,7 +221,7 @@ class ReplacementSimulationTest {
         cluster.start(absent)
         cluster.loop.runFor(5_000)
 
-        assertTrue(cluster.missedSplitTransferCount > 0, "the absent node saw the split in the log")
+        assertTrue(cluster.network.missedSplitTransferCount > 0, "the absent node saw the split in the log")
         cluster.requireFullCopies(keys)
     }
 
@@ -303,13 +302,7 @@ class ReplacementSimulationTest {
             cluster.store(bytes("a"))
             cluster.join("n5")
             // The ranges that were done hold n4, and the others still hold the node that died first.
-            for (old in listOf("n4", dead)) {
-                val again = cluster.replace(old, "n5")
-                cluster.loop.runFor(30_000)
-                again.isPaused = true
-                // The real replacement does this as well when it finds ranges that neither of its two nodes keeps.
-                cluster.awaitCall { it.membership.registry.remove(old) }
-            }
+            for (old in listOf("n4", dead)) cluster.finish(cluster.replace(old, "n5"))
             cluster.requireFullCopies(keys)
         }
     }

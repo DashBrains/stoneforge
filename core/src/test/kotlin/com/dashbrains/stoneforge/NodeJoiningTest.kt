@@ -6,7 +6,6 @@ import com.dashbrains.stoneforge.network.proto.JoinRequest
 import com.dashbrains.stoneforge.network.proto.JoinResponse
 import com.dashbrains.stoneforge.network.proto.PeerGrpc
 import com.dashbrains.stoneforge.storage.ClusterNode
-import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.NodeIdentity
 import com.dashbrains.stoneforge.storage.NodeList
@@ -20,7 +19,6 @@ import io.grpc.stub.StreamObserver
 import org.junit.jupiter.api.io.TempDir
 import java.net.InetSocketAddress
 import java.nio.file.Path
-import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -28,7 +26,6 @@ import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -36,8 +33,8 @@ class NodeJoiningTest {
     @TempDir
     lateinit var directory: Path
 
-    private val addresses = localAddresses(listOf("n1", "n2", "n3", "new"))
-    private val founders = addresses.filterKeys { it != "new" }
+    private val addresses = localAddresses(listOf("n1", "n2", "n3", "new", "later"))
+    private val founders = addresses.filterKeys { it.startsWith("n") && it != "new" }
     private val splitKeys = listOf(Bytes.ofUtf8("m"))
     private val running = mutableListOf<StoneforgeNode>()
 
@@ -55,14 +52,28 @@ class NodeJoiningTest {
 
         for (node in members + new) awaitNode(node, "new")
         assertEquals(addresses.getValue("new").unresolved(), new.nodes.current["new"]?.address)
-        assertEquals(KeyRange.cutAt(splitKeys), new.replicas.ranges)
-        assertIs<StoreException.Unavailable>(assertFailsWith<ExecutionException> { new.get(Bytes.ofUtf8("a")).get(20, TimeUnit.SECONDS) }.cause)
+        assertEquals(emptyList(), new.replicas.ranges)
+        val key = Bytes.ofUtf8("a")
+        assertEquals(WriteResult.Applied, new.put(key, key).get(20, TimeUnit.SECONDS))
+        for (consistency in Consistency.entries) assertEquals(key, new.get(key, consistency).get(20, TimeUnit.SECONDS))
         assertFalse(new.stopped.isDone)
 
         // It needs the setting only once.
         new.close()
         running -= new
         assertFalse(start(joining("new").copy(joinThrough = null)).stopped.isDone)
+    }
+
+    /** The member has to pass on the request, because it does not hold the list of nodes itself. */
+    @Test
+    fun `a node joins through a member that holds no range`() {
+        val members = startMajority()
+        val new = start(joining("new"))
+        val later = start(joining("later").copy(joinThrough = addresses.getValue("new")))
+
+        for (node in members + new + later) awaitNode(node, "later")
+        val key = Bytes.ofUtf8("a")
+        assertEquals(WriteResult.Applied, later.put(key, key).get(20, TimeUnit.SECONDS))
     }
 
     /** The member stores the node, but its answer never arrives. */
@@ -98,10 +109,17 @@ class NodeJoiningTest {
                 assertEquals(founders.keys, identity.members)
                 assertEquals(founders.mapValues { it.value.unresolved() }, identity.founderAddresses)
                 assertEquals(splitKeys, identity.splitKeys)
-                assertEquals(KeyRange.cutAt(splitKeys), RangeList.read(database).map { it.range })
+                assertEquals(emptyList(), RangeList.read(database))
                 assertEquals(setOf("new"), StoredNodeList(database, identity).current.activeIds)
             }
         }
+    }
+
+    @Test
+    fun `a joining node cannot choose the number of copies`() {
+        val refusal = assertFailsWith<IllegalArgumentException> { joining("new").copy(copies = 5) }
+
+        assertContains(checkNotNull(refusal.message), "gets the number of copies from it")
     }
 
     @Test
@@ -180,7 +198,7 @@ class NodeJoiningTest {
 
     private fun StreamObserver<JoinResponse>.answer(request: JoinRequest) {
         val node = ClusterNode(request.nodeId, InetSocketAddress.createUnresolved(request.host, request.port), request.instanceId)
-        onNext(JoinAnswer(founders, splitKeys, NodeList(5, mapOf(node.id to node))).toResponse())
+        onNext(JoinAnswer(founders, splitKeys, copies = 3, NodeList(5, mapOf(node.id to node))).toResponse())
         onCompleted()
     }
 

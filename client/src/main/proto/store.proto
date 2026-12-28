@@ -41,9 +41,9 @@ message CrossesRanges {
 enum Consistency {
   // The read sees every write acknowledged before it started.
   STRONG = 0;
-  // Strong if the leader answers soon. Otherwise the server answers from its own data.
+  // Strong if the leader answers soon. Otherwise the answer comes from the data of one server, which can be outdated.
   BEST_EFFORT = 1;
-  // The server answers from its own data, which can be outdated.
+  // The answer comes from the data of one server, which can be outdated.
   EVENTUAL = 2;
 }
 

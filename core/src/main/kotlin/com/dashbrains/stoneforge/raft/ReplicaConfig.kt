@@ -9,7 +9,7 @@ import java.util.Random
 
 internal data class ReplicaConfig(
     val nodeId: String,
-    /** The nodes that created the cluster. A node that joined later is not one of them. */
+    /** The founders assigned to this range. The database says it for a range that a split created or that this node got later. */
     val founders: Set<String>,
     /** The range as this node opens it. A split can move its end later. */
     val range: KeyRange,
@@ -18,6 +18,8 @@ internal data class ReplicaConfig(
     val maxDataPartBytes: Int = 1024 * 1024,
     /** A message with log entries ends with the entry that brings it to this size. */
     val maxLogBatchBytes: Int = 1024 * 1024,
+    /** How many voters the range has when it is complete. */
+    val voterCount: Int = founders.size,
 ) {
     init {
         require(maxDataPartBytes > 0) { "a data part needs a positive size, got $maxDataPartBytes" }

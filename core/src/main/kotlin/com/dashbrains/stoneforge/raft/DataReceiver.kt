@@ -4,6 +4,7 @@ import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.storage.AppliedState
 import com.dashbrains.stoneforge.storage.GroupMembers
 import com.dashbrains.stoneforge.storage.KeyRange
+import com.dashbrains.stoneforge.storage.NO_DATA_INDEX
 import com.dashbrains.stoneforge.storage.ReceivedFile
 import com.dashbrains.stoneforge.storage.ReceivedRange
 import io.microraft.model.impl.DefaultRaftModelFactory
@@ -26,6 +27,8 @@ private const val MAX_RETRIES = 5
  * MicroRaft offers a snapshot with a marker instead of data. This class holds the offer back until
  * the data is on disk, then passes it on. The sender's data can be newer than the snapshot. That
  * is safe, because it holds only committed entries and the replay skips those already applied.
+ *
+ * A node that has just become a member asks for the data without an offer. See [fetchFirst].
  */
 internal class DataReceiver(
     private val nodeId: String,
@@ -36,11 +39,8 @@ internal class DataReceiver(
     private val send: (target: String, message: ReplicaMessage) -> Unit,
     private val runAfterSeconds: (seconds: Long, task: () -> Unit) -> Unit,
     private val passOn: (InstallSnapshotRequest) -> Unit,
-    /**
-     * Whether this node is a learner without any entry of the range. It then has nothing that others rely
-     * on, so it may take over the first range and fetch those that were cut off it one by one.
-     */
-    private val isNew: () -> Boolean,
+    /** Gets the data that [fetchFirst] asked for. */
+    private val install: (FirstData) -> Unit,
 ) : AutoCloseable {
 
     private val models = DefaultRaftModelFactory()
@@ -52,6 +52,18 @@ internal class DataReceiver(
     /** The nodes that could not help since the last transfer that worked. Their data was missing or too old, or they went silent. */
     private val unableSources = mutableSetOf<String>()
 
+    /**
+     * Asks the [leader] for the first data of this range, unless that is on its way already. The caller repeats this
+     * until the data is there, and keeps the messages of the leader from MicroRaft meanwhile.
+     *
+     * This node may have opened the range as it is after a split. The log can start before that split, and it
+     * holds writes that this node could not apply, because some of their keys lie outside. The data comes without
+     * the ranges that the leader has cut off, because this node gets each of them in the same way.
+     */
+    fun fetchFirst(leader: String) {
+        if (transfer == null) start(leader, offer = null)
+    }
+
     /** Handles the message that would carry the snapshot's content. MicroRaft repeats it until it is answered. */
     fun onOffer(offer: InstallSnapshotRequest) {
         // MicroRaft rejects an offer from an earlier term, and tells its sender about the new one.
@@ -59,14 +71,14 @@ internal class DataReceiver(
 
         handedOver?.let { if (it.appliedIndex >= offer.snapshotIndex) return passOn(offer.with(it)) }
 
-        val current = transfer
+        val current = transfer ?: return start(sourceFor(offer), offer)
+        val known = current.offer ?: return
         when {
-            current == null -> start(offer)
-            offer.term > current.offer.term && offer.sender.nodeId != current.source -> {
+            offer.term > known.term && offer.sender.nodeId != current.source -> {
                 abandon(current)
-                start(offer)
+                start(sourceFor(offer), offer)
             }
-            offer.term >= current.offer.term && offer.snapshotIndex >= current.offer.snapshotIndex -> current.offer = offer
+            offer.term >= known.term && offer.snapshotIndex >= known.snapshotIndex -> current.offer = offer
         }
     }
 
@@ -74,7 +86,7 @@ internal class DataReceiver(
         val current = transfer?.takeIf { it.source == sender && it.id == data.transferId && it.nextKey == data.start } ?: return
 
         val isFromOtherView = current.viewId.let { it != null && it != data.viewId }
-        val hasCaughtUp = current.offer.snapshotIndex <= state.appliedIndex
+        val hasCaughtUp = current.offer.let { it != null && it.snapshotIndex <= state.appliedIndex }
         if (isFromOtherView || hasCaughtUp) return abandon(current)
 
         current.viewId = data.viewId
@@ -86,7 +98,8 @@ internal class DataReceiver(
 
             if (data.part.nextKey == null) {
                 current.pieces.last().file.finish()
-                finish(current)
+                val offer = current.offer
+                if (offer == null) finishFirst(current, data.part.viewEnd) else finish(current, offer)
             } else {
                 current.nextKey = data.part.nextKey
                 request(current)
@@ -104,11 +117,17 @@ internal class DataReceiver(
     /** The files go into the store as they are, so a foreign key would replace data of another range. */
     private fun requireInside(current: Transfer, data: ReplicaMessage.Data) {
         val start = maxOf(data.start, current.range.start)
-        val end = data.part.nextKey ?: current.range.end
+        val next = data.part.nextKey
+        if (next != null && (next <= start || !KeyRange.isBefore(next, current.range.end))) {
+            throw IOException("the data ends outside the requested interval")
+        }
+        val end = next ?: if (current.isFirst) data.part.viewEnd else current.range.end
         val isInside = data.part.entries.all { it.key >= start && KeyRange.isBefore(it.key, end) }
-        val isOwnFirst = current.pieces.isNotEmpty() || data.part.rangeId == current.range.id
+        val isOwn = data.part.rangeId == current.range.id || !current.isFirst && current.pieces.isNotEmpty()
+        val isEndInside = end == current.range.end || end != null && end > current.range.start && KeyRange.isBefore(end, current.range.end)
 
-        if (!isInside || !isOwnFirst) throw IOException("the data does not belong to the range")
+        if (!isInside || !isOwn || !isEndInside) throw IOException("the data does not belong to the range")
+        if (data.part.appliedIndex == NO_DATA_INDEX) throw IOException("the sender has no data itself")
     }
 
     /** Returns the piece that the [data] continues, which is a new one where the next range starts. */
@@ -134,15 +153,15 @@ internal class DataReceiver(
         transfer?.let(::abandon)
     }
 
-    private fun start(offer: InstallSnapshotRequest) {
+    private fun start(source: String, offer: InstallSnapshotRequest?) {
         // MicroRaft may still be about to install the data handed over last.
         ReceivedFile.deleteOthers(directory, state.range, keep = handedOver?.fileNames.orEmpty())
 
         // Random, because a restarted node must not reuse the number of a transfer that is still running.
         val id = random.nextLong()
-        val started = Transfer(id, state.range, sourceFor(offer), offer, onlyFirstRange = isNew())
+        val started = Transfer(id, state.range, source, offer)
         transfer = started
-        logger.info("fetching data of range {} from {} for the snapshot at {}", state.range.label, started.source, offer.snapshotIndex)
+        logger.info("fetching data of range {} from {} for {}", state.range.label, source, offer?.let { "the snapshot at ${it.snapshotIndex}" } ?: "the first time")
         request(started)
         retryUntilDone(started)
     }
@@ -162,7 +181,7 @@ internal class DataReceiver(
     }
 
     private fun request(current: Transfer) =
-        send(current.source, ReplicaMessage.DataRequest(current.id, current.nextKey, current.range.end, current.onlyFirstRange))
+        send(current.source, ReplicaMessage.DataRequest(current.id, current.nextKey, current.range.end, onlyThisRange = current.isFirst))
 
     private fun retryUntilDone(current: Transfer): Unit = runAfterSeconds(RETRY_SECONDS) {
         if (transfer !== current) return@runAfterSeconds
@@ -177,11 +196,19 @@ internal class DataReceiver(
         }
     }
 
-    private fun finish(current: Transfer) {
+    private fun finishFirst(current: Transfer, end: Bytes?) {
+        val piece = current.pieces.single()
+        transfer = null
+        unableSources.clear()
+        logger.info("received the first data of range {} as of entry {} from {}", state.range.label, piece.appliedIndex, current.source)
+
+        install(FirstData(piece.appliedIndex, piece.storedFileName, end))
+    }
+
+    private fun finish(current: Transfer, latest: InstallSnapshotRequest) {
         val own = current.pieces.first()
         val following = current.pieces.drop(1).map { it.toReceivedRange() }
         val received = SnapshotContent.ReceivedData(own.appliedIndex, own.storedFileName, following)
-        val latest = current.offer
         transfer = null
         handedOver = received
         when {
@@ -233,8 +260,9 @@ internal class DataReceiver(
             .build()
     }
 
-    /** The [range] is what this node had when the transfer began. */
-    private class Transfer(val id: Long, val range: KeyRange, val source: String, var offer: InstallSnapshotRequest, val onlyFirstRange: Boolean) {
+    /** The [range] is what this node had when the transfer began. Without an [offer], it brings the first data of a new member. */
+    private class Transfer(val id: Long, val range: KeyRange, val source: String, var offer: InstallSnapshotRequest?) {
+        val isFirst = offer == null
         var nextKey = Bytes.EMPTY
 
         /** Which view of its data the source sends. Parts of two views do not fit together. Unknown until the first part arrives. */

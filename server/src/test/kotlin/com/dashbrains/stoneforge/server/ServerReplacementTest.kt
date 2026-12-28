@@ -27,9 +27,16 @@ class ServerReplacementTest {
     fun stopProcesses() = launched.forEach(NodeProcess::kill)
 
     @Test
-    fun `the replacement restores a quorum and the removed founder shuts down on restart`() {
-        val founderIds = listOf("n1", "n2", "n3")
-        val newId = "n4"
+    fun `the replacement restores a quorum and the removed founder shuts down on restart`() =
+        replaceDeadServer(founderIds = listOf("n1", "n2", "n3"))
+
+    @Test
+    fun `a dead server is replaced although no server holds every range`() =
+        replaceDeadServer(founderIds = listOf("n1", "n2", "n3", "n4", "n5"))
+
+    /** Every range has three copies. The new server takes the place of n1, and then n3 fails as well. */
+    private fun replaceDeadServer(founderIds: List<String>) {
+        val newId = "n${founderIds.size + 1}"
         val nodeIds = founderIds + newId
         val addresses = localAddresses(nodeIds.flatMap { listOf("$it-peer", "$it-client") } + "admin")
         val peers = nodeIds.associateWith { addresses.getValue("$it-peer") }

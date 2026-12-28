@@ -30,6 +30,9 @@ internal object PeerMessageCodec {
         val encoded = PeerMessage.newBuilder().setRangeId(rangeId)
 
         when (message) {
+            is ReplicaMessage.ReadRequest -> encoded.setRangeReadRequest(RangeMessageCodec.encode(message))
+            is ReplicaMessage.ReadAnswer -> encoded.setRangeReadAnswer(RangeMessageCodec.encode(message))
+            is ReplicaMessage.ReadMoved -> encoded.setRangeReadMoved(KeysMovedMessage.newBuilder().setCallId(message.callId))
             is ReplicaMessage.Raft -> encoded.setRaft(RaftMessageCodec.encode(message.message))
             is ReplicaMessage.DataRequest -> encoded.setDataRequest(encode(message))
             is ReplicaMessage.Data -> encoded.setData(encode(message))
@@ -52,9 +55,12 @@ internal object PeerMessageCodec {
 
     /** Throws an [IllegalArgumentException] for a message this version does not know. */
     fun decode(from: String, message: PeerMessage): ReplicaMessage = when (message.contentCase) {
+        PeerMessage.ContentCase.RANGE_READ_REQUEST -> RangeMessageCodec.decode(message.rangeReadRequest)
+        PeerMessage.ContentCase.RANGE_READ_ANSWER -> RangeMessageCodec.decode(message.rangeReadAnswer)
+        PeerMessage.ContentCase.RANGE_READ_MOVED -> ReplicaMessage.ReadMoved(message.rangeReadMoved.callId)
         PeerMessage.ContentCase.RAFT -> ReplicaMessage.Raft(RaftMessageCodec.decode(from, message.rangeId, message.raft))
         PeerMessage.ContentCase.DATA_REQUEST -> message.dataRequest.run {
-            ReplicaMessage.DataRequest(transferId, start.toBytes(), if (hasEnd()) end.toBytes() else null, onlyFirstRange)
+            ReplicaMessage.DataRequest(transferId, start.toBytes(), if (hasEnd()) end.toBytes() else null, onlyThisRange)
         }
         PeerMessage.ContentCase.DATA -> decode(message.data)
         PeerMessage.ContentCase.DATA_EXPIRED -> ReplicaMessage.DataExpired(message.dataExpired.transferId)
@@ -69,12 +75,13 @@ internal object PeerMessageCodec {
         PeerMessage.ContentCase.READ_INDEX_REQUEST -> ReplicaMessage.ReadIndexRequest(message.readIndexRequest.callId)
         PeerMessage.ContentCase.READ_INDEX -> message.readIndex.run { ReplicaMessage.ReadIndex(callId, index) }
         PeerMessage.ContentCase.CALL_FAILED -> message.callFailed.run { ReplicaMessage.CallFailed(callId, hadNoEffect) }
-        PeerMessage.ContentCase.NODE_LIST, PeerMessage.ContentCase.CONTENT_NOT_SET, null -> throw IllegalArgumentException("unknown message from $from")
+        PeerMessage.ContentCase.NODE_LIST, PeerMessage.ContentCase.RANGE_HOLDINGS, PeerMessage.ContentCase.RANGE_HOLDINGS_ACK,
+        PeerMessage.ContentCase.CONTENT_NOT_SET, null -> throw IllegalArgumentException("unknown message from $from")
     }
 
     private fun encode(request: ReplicaMessage.DataRequest): DataRequestMessage {
         val encoded = DataRequestMessage.newBuilder().setTransferId(request.transferId).setStart(request.start.toByteString())
-            .setOnlyFirstRange(request.onlyFirstRange)
+            .setOnlyThisRange(request.onlyThisRange)
         request.end?.let { encoded.setEnd(it.toByteString()) }
 
         return encoded.build()
@@ -117,6 +124,7 @@ internal object PeerMessageCodec {
         }
         data.part.nextKey?.let { encoded.setNextKey(it.toByteString()) }
         data.part.firstMembers?.let { encoded.setFirstMembers(it.toRecord()) }
+        data.part.viewEnd?.let { encoded.setDataEnd(it.toByteString()) }
 
         return encoded.build()
     }
@@ -126,7 +134,8 @@ internal object PeerMessageCodec {
         val nextKey = if (data.hasNextKey()) data.nextKey.toBytes() else null
 
         val firstMembers = if (data.hasFirstMembers()) GroupMembers.of(data.firstMembers) else null
-        val part = StatePart(data.rangeId, data.appliedIndex, entries, nextKey, firstMembers)
+        val viewEnd = if (data.hasDataEnd()) data.dataEnd.toBytes() else null
+        val part = StatePart(data.rangeId, data.appliedIndex, entries, nextKey, firstMembers, viewEnd)
 
         return ReplicaMessage.Data(data.transferId, data.viewId, data.start.toBytes(), part)
     }

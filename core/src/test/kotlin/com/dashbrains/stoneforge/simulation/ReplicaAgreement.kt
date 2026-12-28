@@ -19,12 +19,16 @@ internal class ReplicaAgreement {
     /** By the ID of a range, what it held after each entry. */
     private val statesOf = mutableMapOf<Long, MutableMap<Long, State>>()
 
-    fun check(node: SimulatedCluster.Node) {
-        for (range in node.replicas.ranges + KeyRange.CLUSTER) {
-            val replica = node.replicas[range.id]
+    fun check(node: SimulatedNode) {
+        for (replica in node.held) {
+            val range = replica.range
             val index = replica.appliedIndex
-            // A node that joined can know a range before it has its data.
-            if (index == node.lastCheckedIndexes[range.id] || !replica.isRunning || RangeList.isHalfReplaced(node.database, range)) continue
+            if (index == node.lastCheckedIndexes[range.id] || !replica.isRunning) continue
+            // A new member of a range has its replica before it has the data.
+            if (RangeList.isHalfReplaced(node.database, range)) {
+                if (replica.canServe) throw AssertionError("${node.id} serves ${range.label} without its data")
+                continue
+            }
             node.lastCheckedIndexes[range.id] = index
 
             val state = State(range, AppliedState(node.database, range).scan(Scan(range.start, end = null, limit = 1_000)).entries)

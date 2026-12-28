@@ -63,7 +63,7 @@ class RangeDataTest {
         fillAll()
 
         for ((number, state) in states.withIndex()) {
-            val expected = StatePart(ranges[number].id, appliedIndex = 1, entries(*ownKeys[number].toTypedArray()), nextKey = null)
+            val expected = StatePart(ranges[number].id, appliedIndex = 1, entries(*ownKeys[number].toTypedArray()), nextKey = null, viewEnd = ranges[number].end)
             checkNotNull(state.openView(ranges[number].end)).use { view -> assertEquals(expected, view.read(Bytes.EMPTY, maxBytes = 10_000)) }
         }
         checkNotNull(states[0].openView(ranges[0].end)).use { view -> assertEquals(null, view.read(bytes("azz"), maxBytes = 1).nextKey) }

@@ -2,7 +2,7 @@ package com.dashbrains.stoneforge.simulation
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Consistency
-import com.dashbrains.stoneforge.StoreException
+import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.storage.ClusterNode
 import com.dashbrains.stoneforge.storage.KeyRange
 import org.junit.jupiter.api.io.TempDir
@@ -13,7 +13,6 @@ import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 /** Every node has to learn who belongs to the cluster, on whichever way the news reaches it, and has to know it after a restart. */
@@ -38,9 +37,9 @@ class NodeListSimulationTest {
         }
     }
 
-    /** It holds no range, but it belongs to the cluster. */
+    /** It belongs to the cluster and passes on every call. */
     @Test
-    fun `a node that joined stays healthy without any range`() = withCluster { cluster ->
+    fun `a node that joined stays healthy and useful without any range`() = withCluster { cluster ->
         cluster.store(bytes("a"))
         cluster.join("n4")
 
@@ -48,11 +47,9 @@ class NodeListSimulationTest {
             cluster.loop.runFor(60_000)
             val new = checkNotNull(cluster.node("n4"))
             assertTrue(new.isRunning, "the new node stopped")
-            for (consistency in listOf(Consistency.EVENTUAL, Consistency.STRONG)) {
-                val read = new.store.get(bytes("a"), consistency)
-                assertTrue(cluster.loop.runUntil(10_000, read::isDone))
-                assertIs<StoreException.Unavailable>(read.handle { _, failure -> failure }.join())
-            }
+            assertEquals(emptyList(), new.held)
+            for (consistency in Consistency.entries) assertEquals(bytes("value"), cluster.await(new.store.get(bytes("a"), consistency)))
+            assertEquals(WriteResult.Applied, cluster.await(new.store.put(bytes("a"), bytes("value"))))
             cluster.requireSameList()
             cluster.restartAll()
         }
@@ -105,7 +102,7 @@ class NodeListSimulationTest {
         }
 
         cluster.heal()
-        assertTrue(cluster.loop.runUntil(20_000) { cluster.clusterTransferCount > 0 }, "the absent node caught up from the log")
+        assertTrue(cluster.loop.runUntil(20_000) { cluster.network.clusterTransferCount > 0 }, "the absent node caught up from the log")
         cluster.requireSameList()
         cluster.restartAll()
         cluster.requireSameList()
@@ -115,7 +112,7 @@ class NodeListSimulationTest {
     @Test
     fun `without a majority for the list, applications go on and only joins and removals wait`() = withCluster { cluster ->
         cluster.awaitRegistration()
-        cluster.silentRanges = setOf(KeyRange.CLUSTER.id)
+        cluster.network.silentRanges = setOf(KeyRange.CLUSTER.id)
         cluster.loop.runFor(10_000)
 
         cluster.store(bytes("a"))
@@ -126,7 +123,7 @@ class NodeListSimulationTest {
         assertTrue(removal.isCompletedExceptionally, "one node changed the list alone")
         assertTrue(cluster.runningNodes.all { it.isRunning })
 
-        cluster.silentRanges = emptySet()
+        cluster.network.silentRanges = emptySet()
         cluster.join("n4")
         cluster.requireSameList()
     }

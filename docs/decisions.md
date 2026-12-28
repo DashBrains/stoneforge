@@ -4,7 +4,7 @@ Each entry records a choice that would be expensive to reverse.
 
 ## 1. MicroRaft instead of Apache Ratis
 
-Stoneforge uses MicroRaft 0.9, with one fix described in decision 15. MicroRaft lets Stoneforge supply the storage, network, clock, randomness and executor. That allows one RocksDB write-ahead log per node and repeatable cluster simulation.
+Stoneforge uses MicroRaft 0.9, with two fixes described in decision 15. MicroRaft lets Stoneforge supply the storage, network, clock, randomness and executor. That allows one RocksDB write-ahead log per node and repeatable cluster simulation.
 
 Ratis 3.3.1 manages its own log files and timers, so neither would be possible without changing Ratis.
 
@@ -52,15 +52,15 @@ The cost is about 10 MB of libraries for every application that embeds a node. T
 
 ## 9. Nodes pass calls on, clients do not look for the leader
 
-A caller can use any node. The node passes a write to the leader. For a strong read it only asks the leader how current it has to be, and then reads its own data. etcd [passes both on in the same way](https://github.com/etcd-io/raft/blob/main/raft.go).
+A caller can use any node. The node passes a write to the leader. For a strong read it only asks the leader how current it has to be, and then reads its own data. etcd [passes both on in the same way](https://github.com/etcd-io/raft/blob/main/raft.go). A node that does not hold the range sends the whole call to one that does. [Decision 20](#20-every-node-knows-where-every-range-is) explains how it finds that node.
 
 The alternative was to name the leader in an error and let every caller follow it. An application with a node inside cannot do that, because it has no connection to the other nodes. Every client in another language would also need that logic.
 
-The cost is one more message each way for most calls. A client that always asks the leader would save it.
+The cost is one more message each way for most calls. A strong read through a node without the range can take two, one to a holder and one from there to the leader. A client that always asks the leader would save them.
 
 ## 10. Three kinds of reads, strong by default
 
-A read is `STRONG`, `BEST_EFFORT` or `EVENTUAL`. [Consul](https://developer.hashicorp.com/consul/api-docs/features/consistency) also offers a strong read and one that can be outdated. No common name exists for the one in between, and products give "best effort" different meanings. Here it means a strong read that falls back to the node's own data when the leader does not confirm it within a second.
+A read is `STRONG`, `BEST_EFFORT` or `EVENTUAL`. [Consul](https://developer.hashicorp.com/consul/api-docs/features/consistency) also offers a strong read and one that can be outdated. No common name exists for the one in between, and products give "best effort" different meanings. Here it means a strong read that falls back to the data of a node that holds the range when the leader does not confirm it within a second.
 
 The answer does not say whether it fell back. A caller who needs to know can send a strong read, and an eventual one if that fails.
 
@@ -76,7 +76,7 @@ A client sends one request with reads of the same consistency to each server at 
 
 ## 12. One Raft group and one virtual thread per range
 
-Each range has its own Raft group with the same members, and its own virtual thread. An [experiment](https://github.com/DashBrains/stoneforge/tree/b9e313c4bbfd7281fa272f46c684ed8398bcc204/experiments/ranges) ran three nodes on one laptop, each with 1,000 mostly empty ranges in one RocksDB database. It answered whether a MicroRaft node per range is cheap enough.
+Each range has its own Raft group with its own members, and its own virtual thread. An [experiment](https://github.com/DashBrains/stoneforge/tree/b9e313c4bbfd7281fa272f46c684ed8398bcc204/experiments/ranges) ran three nodes on one laptop, each with 1,000 mostly empty ranges in one RocksDB database. It answered whether a MicroRaft node per range is cheap enough.
 
 | Threads | All three nodes restart together | One node dies | CPU while idle |
 | --- | --- | --- | --- |
@@ -98,9 +98,9 @@ The experiment says nothing about ranges with much data, slow networks or severa
 
 The split keys in the settings make the first ranges. After that, a caller splits a range at a key. The split goes through the log of that range, so every replica cuts it at the same point between two writes. The old range keeps its ID and the lower half, and the new one gets the rest without moving data.
 
-The node that proposes a split picks a random ID of 64 bits. Nothing checks that the ID is new. With a million ranges, the chance that any two of them share an ID is about 3 in 100 million. A counter would need one range or node that hands out IDs. Every node holds every range, so there is no central list of ranges either. This has to change once a node can hold only some of them.
+The node that proposes a split picks a random ID of 64 bits. Nothing checks that the ID is new. With a million ranges, the chance that any two of them share an ID is about 3 in 100 million. A counter would need one range or node that hands out IDs, and every split would depend on it. There is no central list of ranges either. Each node [reports its own ranges to all others](#20-every-node-knows-where-every-range-is), and an ID in two reports means the same range.
 
-The settings keep the first split keys, and every message between nodes carries a hash of them. Without it, two nodes with different settings could give one ID to different ranges, and no single node could notice.
+The settings keep the first split keys, and every message between nodes carries a hash of them. The founders and the number of copies are part of the hash, because they decide which node gets which of the first ranges. Without it, two nodes with different settings could give one ID to different ranges, and no single node could notice.
 
 User keys have no range prefix, so a split does not rewrite them. The log and the metadata of a range do start with its ID, because all ranges use the same log indexes.
 
@@ -122,15 +122,19 @@ Stoneforge first worked around this outside MicroRaft. It turned some refusals i
 
 A fork with its own releases was the alternative. It needs a place to publish them, and every build of Stoneforge would have to fetch them from there.
 
-The costs are about 33,000 more lines, half of them tests, and a longer test run. New versions of MicroRaft have to be merged by hand. An application that uses Stoneforge as a library cannot use another version of MicroRaft in the same class path. Go back to the released library once a release contains the fix. `microraft/README.md` lists every change to the source.
+The costs are about 33,000 more lines, half of them tests, and a longer test run. New versions of MicroRaft have to be merged by hand. An application that uses Stoneforge as a library cannot use another version of MicroRaft in the same class path. A second bug came up in the simulation later. A leader could remove the node to which it was handing the leadership, and then refused all writes. The fix is one more condition as well.
+
+Go back to the released library once a release contains both fixes. `microraft/README.md` lists every change to the source.
 
 ## 16. Each node hands over its own surplus of leaders
 
-A node that leads at least two ranges more than another hands one to it. Every node already knows the leader of every range, so no node has to collect that or decide for the others, and nothing is stored.
+A node that leads at least two ranges more than another voter of one of them hands that range to it. Every node [knows the leader of every range](#20-every-node-knows-where-every-range-is), so no node has to decide for the others, and nothing is stored.
 
 In CockroachDB, [each leaseholder also decides itself](https://docs.cockroachlabs.com/docs/stable/architecture/replication-layer) whether another replica should take over. In TiKV, [a scheduler in the separate Placement Driver](https://github.com/tikv/pd/blob/master/pkg/schedule/schedulers/balance_leader.go) decides, which would be another process to run.
 
-The nodes can act on slightly different views. Two of them can then give a range each to the same third node, and it hands one on. A random wait between checks makes that rare. The nodes count ranges and not load, so one busy range among many idle ones still weighs as much as the others. This has to change once a node can hold only some of the ranges, because a node then no longer knows all leaders.
+The nodes can act on slightly different views. Two of them can then give a range each to the same third node, and it hands one on. A random wait between checks makes that rare. The nodes count ranges and not load, so one busy range among many idle ones still weighs as much as the others.
+
+Only a voter can lead a range, and ranges can have different voters. The rule then does not always find the best result. In a calculation with 3,600 random layouts of 5 to 12 nodes and three copies, the busiest node led at most one range more than it had to. A layout made for the purpose, with nine nodes, stopped at four ranges where two were possible. A plan for the whole cluster would do better, but one node would have to make it.
 
 ## 17. The leader of a range splits it by size
 
@@ -158,7 +162,7 @@ A server has no users or passwords, so the call has an address of its own that i
 
 ## 19. The cluster keeps a list of its nodes in a range of its own
 
-At first, a node belonged to the cluster if any range had it as a member. That cannot work once a node can hold only some ranges, because a node without a range would count as removed. The cluster now has an explicit list of its nodes. It lies in an internal range with the ID 0, which the same nodes hold as every other range.
+At first, a node belonged to the cluster if any range had it as a member. That cannot work once a node can hold only some ranges, because a node without a range would count as removed. The cluster now has an explicit list of its nodes. It lies in an internal range with the ID 0, which has as many copies as every other range.
 
 The internal range uses the same Raft, storage and data transfer as the ranges of users. The list therefore survives the same failures as user data, and no other process has to run. Each node also keeps the newest list that it has seen, and nodes send it to each other. A node can then judge a sender while the internal range has no leader, or without being a member of it.
 
@@ -171,7 +175,28 @@ One committed list proves that a node was removed or lost its data. Before this,
 It has these costs.
 
 - A new node, a new address and a removal need a majority of the internal range. User ranges do not need it.
-- Every node has one more Raft group with its own log and heartbeats.
+- The nodes that keep the list have one more Raft group with its own log and heartbeats.
 - The list never gets shorter, because the records of removed nodes stay. A record takes less than 100 bytes with a short ID and host name.
 - A founder that lost its data before it was registered no longer stops by itself. The others refuse it and log that.
 - A node that joined later and moves needs a majority without itself to store its new address.
+
+## 20. Every node knows where every range is
+
+A cluster can have more nodes than each range has copies. A node therefore has to find out who holds a key that it lacks. Each node reports its own ranges to all others, and every node keeps the reports in memory. A lookup needs no message.
+
+What a node has heard can be out of date. That is safe, because the holder of a range checks the keys of each call itself and refuses a call for a range that it does not have. An old report never replaces a new one. The end of the range, the log index of the last change of its members and the term of its leader show which one is newer.
+
+CockroachDB stores the places in [meta ranges](https://docs.cockroachlabs.com/docs/stable/architecture/distribution-layer#meta-ranges), a two-level index in the cluster itself. Its nodes look a range up there and remember the answer. This suits clusters with so many ranges that no node wants to know all of them. It also means that every split and every change of members is a write to a second range, and that calls to a new place wait for the meta ranges if these have no leader.
+
+In TiKV, the nodes report to the [Placement Driver](https://docs.pingcap.com/tidb/stable/tidb-architecture/), and clients ask it for the place of a key. That needs at least three more servers, and library mode has no place for them.
+
+The first placement follows from the settings alone, so the founders need no leader and no message to agree on it. The number of copies is fixed when the cluster is created. Three copies are the default. A cluster of five nodes kept five before, and needs the setting for that now.
+
+A node that joined creates a replica of a range when a report names it as a member. The alternative was a message from the leader that tells it to. Such a message can get lost, so the leader would have to repeat it until the replica exists. The reports already do that.
+
+It has these costs.
+
+- Every node keeps a record of every range in memory, and sends all its own to every other node over each new connection.
+- Every node needs a connection to every other one, also without a common range.
+- After a split or a change of leader, a node can ask the wrong one for a moment. The call then takes longer.
+- A node that has just started does not know the ranges elsewhere until the first reports arrive.

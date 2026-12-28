@@ -11,6 +11,10 @@ import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.raft.CallTime
 import com.dashbrains.stoneforge.raft.RangeStore
+import com.dashbrains.stoneforge.raft.PendingCalls
+import com.dashbrains.stoneforge.simulation.EventLoop
+import io.microraft.executor.RaftNodeExecutor
+import java.util.concurrent.TimeUnit
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.OutsideRangeException
 import java.util.concurrent.CompletableFuture
@@ -22,9 +26,17 @@ import kotlin.test.assertIs
 /** Checks which range gets a call, with ranges that the tests control. */
 class RangedStoreTest {
 
+    private val loop = EventLoop()
+    private val executor = object : RaftNodeExecutor {
+        override fun execute(task: Runnable) = loop.after(0, task::run)
+        override fun submit(task: Runnable) = execute(task)
+        override fun schedule(task: Runnable, delay: Long, timeUnit: TimeUnit) = loop.after(timeUnit.toMillis(delay), task::run)
+    }
+    private val waiting = PendingCalls(executor)
+
     private val ranges = KeyRange.cutAt(listOf("b", "m").map(::bytes))
     private val stores = ranges.associateWith(::FakeRange)
-    private val store = RangedStore { key -> stores.values.last { it.range.start <= key } }
+    private val store = RangedStore(loop.nanoTime, waiting) { key -> stores.values.last { it.range.start <= key } }
 
     @Test
     fun `each call goes to the range of its key`() {
@@ -127,12 +139,12 @@ class RangedStoreTest {
                 current = listOf(old, new)
             }
 
-            val answer = call(RangedStore { key -> current.last { it.range.start <= key } })
+            val answer = call(RangedStore(loop.nanoTime, waiting) { key -> current.last { it.range.start <= key } })
             if (new.hasWaiting) new.answerAll()
 
             assertEquals(true, answer.isDone && !answer.isCompletedExceptionally, "call $number")
             assertEquals(listOf(listOf(az), listOf(az)), listOf(old, new).map { it.asked }, "call $number")
-            assertEquals(1, (old.times + new.times).toSet().size, "call $number got new time")
+            assertEquals(old.times.single().ticksLeft, new.times.single().ticksLeft, "call $number got new time")
             // The leader of the old range said nothing about the new one, so a strong read has to stay one.
             assertEquals(old.consistencies, new.consistencies, "call $number")
         }
@@ -148,7 +160,7 @@ class RangedStoreTest {
             current = listOf(old, new)
         }
 
-        val call = RangedStore { key -> current.last { it.range.start <= key } }.write(Write(listOf(put("z"), put("a"))))
+        val call = RangedStore(loop.nanoTime, waiting) { key -> current.last { it.range.start <= key } }.write(Write(listOf(put("z"), put("a"))))
 
         assertEquals(bytes("m"), assertIs<StoreException.CrossesRanges>(call.exceptionNow()).splitKey)
         assertEquals(emptyList(), new.asked)

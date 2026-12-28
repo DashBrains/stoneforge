@@ -1,9 +1,10 @@
 package com.dashbrains.stoneforge.range
 
+import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.raft.Replacement
-import com.dashbrains.stoneforge.raft.ReplacementRange
 import com.dashbrains.stoneforge.raft.ReplacementStep
+import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeList
 import io.microraft.executor.RaftNodeExecutor
 import org.slf4j.LoggerFactory
@@ -15,12 +16,16 @@ import java.util.concurrent.TimeUnit
 
 private const val RETRY_MILLIS = 250L
 private const val ASK_AGAIN_MILLIS = 1_000L
-private const val MAX_NAMED_RANGES = 3
 
 private val logger = LoggerFactory.getLogger(NodeReplacement::class.java)
 
 /**
- * Runs the replacement on the node's upkeep executor. The replica of each range routes its own calls.
+ * Replaces a dead node in every range that has it. It runs on the node's upkeep executor and asks the leader of each
+ * range to take the steps, so this node need not hold any of the ranges itself.
+ *
+ * What this node has heard of the ranges can be out of date, and a split can hide a range for a moment. The
+ * leader of each finished range therefore says where that range ends. The replacement is done only once the finished
+ * ranges hold every key, so nothing can be left out.
  *
  * The dead node leaves the list of nodes last. If this node fails before, the dead one still counts as a node
  * of the cluster, and the same call goes on from there.
@@ -29,8 +34,10 @@ internal class NodeReplacement(
     private val nodeId: String,
     private val founders: Set<String>,
     private val nodes: () -> NodeList,
-    /** Every range of the cluster, the one with the list of nodes included. */
-    private val ranges: () -> List<ReplacementRange>,
+    /** The ranges that this node knows, the one with the list of nodes included. */
+    private val ranges: () -> List<KeyRange>,
+    /** Asks the leader of the range with this ID to take one step. */
+    private val advance: (Long, Replacement) -> CompletableFuture<ReplacementStep>,
     /** Returns what keeps the new node from being added, or `null` if it is ready. */
     private val problemWith: (String) -> CompletableFuture<String?>,
     /** Marks a node as removed. Repeating it is harmless. */
@@ -48,7 +55,7 @@ internal class NodeReplacement(
 
     fun start(deadNodeId: String, newNodeId: String, onProgress: (String) -> Unit): CompletableFuture<Unit> {
         val caller = Caller(onProgress)
-        val run = synchronized(lock) {
+        val (run, firstTask) = synchronized(lock) {
             if (isClosed || isStopping()) return CompletableFuture.failedFuture(StoreException.Unavailable())
 
             active?.let {
@@ -57,8 +64,7 @@ internal class NodeReplacement(
                 }
 
                 it.callers += caller
-                it.dispatch { it.repeatProgress(caller) }
-                return caller.result
+                return@synchronized it to { it.repeatProgress(caller) }
             }
 
             val list = nodes()
@@ -73,10 +79,13 @@ internal class NodeReplacement(
             }
             if (refusal != null) return CompletableFuture.failedFuture(IllegalArgumentException(refusal))
 
-            Run(Replacement(deadNodeId, newNodeId), caller).also { active = it }
+            val new = Run(Replacement(deadNodeId, newNodeId), caller)
+            active = new
+            new to new::begin
         }
 
-        run.dispatch(run::begin)
+        // Without the lock, because a stopped executor makes this complete the futures of the callers.
+        run.dispatch(firstTask)
         return caller.result
     }
 
@@ -96,10 +105,9 @@ internal class NodeReplacement(
 
     private inner class Run(val replacement: Replacement, first: Caller) {
         val callers = CopyOnWriteArrayList(listOf(first))
-        private val done = mutableSetOf<Long>()
 
-        /** The voters of the ranges that belong to neither of the two nodes, by the name of the range. */
-        private val keptByOthers = linkedMapOf<String, Set<String>>()
+        /** The ranges without the old node, by their IDs. Each has the end that its leader gave. */
+        private val done = mutableMapOf<Long, KeyRange>()
         private var lastProgress: String? = null
 
         fun matches(old: String, new: String): Boolean = replacement.old == old && replacement.new == new
@@ -119,50 +127,56 @@ internal class NodeReplacement(
             }
         }
 
+        /** A new range can take its place in the list at any time, so this looks at the whole list after each one. */
         private fun next() {
-            val range = ranges().firstOrNull { it.range.id !in done }
+            val range = ranges().firstOrNull { it.id !in done }
 
-            if (range != null) advance(range) else removeOld()
+            when {
+                range != null -> advance(range)
+                isComplete() -> removeOld()
+                else -> {
+                    progress("waiting to hear of every range of the cluster")
+                    retry(RETRY_MILLIS, ::next)
+                }
+            }
         }
 
-        /** No range has the old node anymore, also if the new one did not take over all of them. */
+        /** Whether the finished ranges hold every key and the list of nodes. */
+        private fun isComplete(): Boolean {
+            if (KeyRange.CLUSTER.id !in done) return false
+
+            var next: Bytes? = Bytes.EMPTY
+            for (range in done.values.filterNot(KeyRange::isCluster).sortedBy(KeyRange::start)) {
+                val start = next ?: break
+                if (range.start > start) return false
+
+                // A range that was split after it was done still has the end from before.
+                if (KeyRange.isBefore(start, range.end)) next = range.end
+            }
+
+            return next == null
+        }
+
         private fun removeOld(): Unit = await("cluster range", operation = { remove(replacement.old) }, repeat = ::removeOld) {
             progress("removed ${replacement.old} from the list of nodes")
-            finish(if (keptByOthers.isEmpty()) null else IllegalStateException(describeKept()))
+            finish()
         }
 
-        private fun describeKept(): String {
-            val named = keptByOthers.entries.take(MAX_NAMED_RANGES).joinToString { (range, voters) -> "range $range by $voters" }
-
-            return "${replacement.new} did not take over ${keptByOthers.size} of ${done.size} ranges, because ${replacement.old} was already gone from them. " +
-                "They are kept by others: $named. If one of these nodes is dead, replace it by ${replacement.new} as well"
-        }
-
-        private fun advance(range: ReplacementRange): Unit = await(
-            range.description, operation = { range.advance(replacement) }, repeat = { advance(range) },
+        private fun advance(range: KeyRange): Unit = await(
+            range.description, operation = { advance(range.id, replacement) }, repeat = ::next,
         ) { step ->
             progress("${range.description}: ${step.description()}")
             if (hasEnded()) return@await
 
             when (step) {
-                ReplacementStep.Done -> catchUp(range)
-                is ReplacementStep.NotReplaced -> {
-                    keptByOthers[range.range.label] = step.voters
-                    catchUp(range)
+                is ReplacementStep.Done -> {
+                    done[range.id] = range.copy(end = step.end)
+                    next()
                 }
                 is ReplacementStep.Refused -> finish(IllegalArgumentException(step.reason))
                 is ReplacementStep.Wait -> retry(RETRY_MILLIS) { advance(range) }
                 else -> dispatch { advance(range) }
             }
-        }
-
-        private fun catchUp(range: ReplacementRange): Unit = await(
-            range.description, operation = range::catchUp, repeat = { catchUp(range) },
-        ) {
-            // A split committed before Done can still be missing here. Catch up before looking for it.
-            // A split committed after Done inherits the finished members.
-            done += range.range.id
-            next()
         }
 
         private fun <T> await(
@@ -259,7 +273,7 @@ internal class NodeReplacement(
     }
 }
 
-private val ReplacementRange.description: String get() = "range ${range.label}"
+private val KeyRange.description: String get() = "range $label"
 
 private fun ReplacementStep.description(): String = when (this) {
     is ReplacementStep.AddLearner -> "added $nodeId as a learner"
@@ -267,6 +281,5 @@ private fun ReplacementStep.description(): String = when (this) {
     is ReplacementStep.Promote -> "promoted $nodeId to voter"
     is ReplacementStep.Wait -> reason
     is ReplacementStep.Refused -> reason
-    ReplacementStep.Done -> "replacement is done"
-    is ReplacementStep.NotReplaced -> "nothing to replace, it is kept by $voters"
+    is ReplacementStep.Done -> "complete"
 }

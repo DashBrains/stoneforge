@@ -284,6 +284,7 @@ public final class RaftNodeImpl implements RaftNode {
      * membership change in group.</li>
      * <li>The operation is a membership change and there's no committed entry in
      * the current term yet.</li>
+     * <li>There's an ongoing leadership transfer.</li>
      * </ul>
      *
      * @param operation
@@ -309,6 +310,11 @@ public final class RaftNodeImpl implements RaftNode {
                     && !(operation instanceof RaftGroupOp));
         }
 
+        if (state.leadershipTransferState() != null) {
+            // A membership change could remove the target of the transfer.
+            return false;
+        }
+
         if (operation instanceof UpdateRaftGroupMembersOp) {
             // the leader must have committed an entry in its term to make a membership
             // change
@@ -323,7 +329,7 @@ public final class RaftNodeImpl implements RaftNode {
             return lastCommittedEntry.getTerm() == state.term();
         }
 
-        return state.leadershipTransferState() == null;
+        return true;
     }
 
     /**

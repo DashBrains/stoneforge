@@ -44,15 +44,15 @@ internal class SimulatedJoin(private val cluster: SimulatedCluster, private val 
             if (members.isNotEmpty()) {
                 val member = members[cluster.random.nextInt(members.size)]
                 onRequest()
-                val answer = cluster.askToStore(from = null, member.id, own)
+                val answer = cluster.network.askToStore(from = null, member.id, own)
                 cluster.loop.runUntil(20_000, answer::isDone)
                 onAnswer()
 
                 try {
-                    val directory = member.membership.directory
-                    val sent = JoinAnswer(directory.founderAddresses(), member.membership.identity.splitKeys, answer.get(), directory.metFounders(answer.get()))
+                    val (identity, directory) = member.membership.let { it.identity to it.directory }
+                    val met = directory.metFounders(answer.get())
 
-                    return JoinAnswer.of(sent.toResponse())
+                    return JoinAnswer.of(JoinAnswer(directory.founderAddresses(), identity.splitKeys, identity.copies, answer.get(), met).toResponse())
                 } catch (failure: ExecutionException) {
                     if (failure.cause !is StoreException) throw failure.cause ?: failure
                 }

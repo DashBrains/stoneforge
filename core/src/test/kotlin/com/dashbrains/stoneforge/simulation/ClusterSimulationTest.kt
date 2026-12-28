@@ -12,7 +12,8 @@ import com.dashbrains.stoneforge.history.LinearizabilityChecker
 import com.dashbrains.stoneforge.history.Request
 import com.dashbrains.stoneforge.raft.delete
 import com.dashbrains.stoneforge.raft.put
-import com.dashbrains.stoneforge.storage.GroupMembers
+import com.dashbrains.stoneforge.storage.KeyRange
+import com.dashbrains.stoneforge.storage.firstRangeMembers
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Files
 import java.nio.file.Path
@@ -43,12 +44,8 @@ class ClusterSimulationTest {
 
         for (run in runs) {
             assertTrue(run.isLinearizable, "seed ${run.seed} is not linearizable:\n${run.history.joinToString("\n")}")
-            assertEquals(run.nodeIds.size, run.finalIndexes.size, "seed ${run.seed}: a node stopped by itself")
-            assertEquals(1, run.finalIndexes.toSet().size, "seed ${run.seed}: replicas did not catch up: ${run.finalIndexes}")
+            requireComplete(run, copies = run.nodeIds.size)
             assertEquals(1, run.finalStates.toSet().size, "seed ${run.seed}: replicas hold different data")
-            val complete = GroupMembers(all = run.nodeIds, voting = run.nodeIds)
-            assertEquals(emptyMap(), run.finalMembers.filterValues { it != complete }, "seed ${run.seed}: not every node keeps every range")
-            assertEquals(run.nodeIds, run.finalLists.single().activeIds, "seed ${run.seed}: the list has other nodes")
         }
 
         val acknowledged = runs.sumOf { run -> run.history.count { it.end != null } }
@@ -58,7 +55,7 @@ class ClusterSimulationTest {
         val transfers = runs.sumOf { it.dataTransferCount }
         val leadershipTransfers = runs.sumOf { it.leadershipTransferCount }
         val weakReads = runs.sumOf { it.weakReadCount }
-        val splits = runs.sumOf { it.finalIndexes.first().size - 1 - it.splitKeys.size }
+        val splits = runs.sumOf { it.finalReplicas.size - 2 - it.splitKeys.size }
         val repeatedSplits = runs.sumOf { run ->
             val acknowledged = run.manualSplits.filter { it.end != null }.map { (it.request as Request.Split).key }
             acknowledged.size - (acknowledged.toSet() - run.splitKeys.toSet()).size
@@ -89,6 +86,65 @@ class ClusterSimulationTest {
         }
     }
 
+    @Test
+    fun `stays linearizable with three copies spread over five nodes`() {
+        val firstSeed = System.getProperty("stoneforge.simulation.firstSeed")?.toLong() ?: 1
+        val seedCount = System.getProperty("stoneforge.simulation.seeds")?.toLong() ?: 20
+        val results = (firstSeed until firstSeed + seedCount).toList().parallelStream().map { seed ->
+            runCatching {
+                val run = RandomRun.of(seed, Files.createTempDirectory(directory, "partial$seed-"), partialPlacement = true)
+                val checker = LinearizabilityChecker(run.splitKeys)
+                assertTrue(checker.isLinearizable(run.history), "seed $seed is not linearizable:\n${run.history.joinToString("\n")}")
+                requireComplete(run, copies = 3)
+                run
+            }.recoverCatching { failure ->
+                throw AssertionError("partial placement seed $seed failed: ${failure.message}", failure)
+            }
+        }.toList()
+        val runs = results.map { it.getOrThrow() }
+
+        val reads = runs.sumOf { it.traffic.remoteReads }
+        val writes = runs.sumOf { it.traffic.remoteWrites }
+        val moved = runs.sumOf { it.traffic.remoteMoved }
+        val lost = runs.sumOf { it.traffic.lostReports }
+        val refused = runs.sumOf { it.traffic.holderRefusals }
+        val transfers = runs.sumOf { it.leadershipTransferCount }
+        val splits = runs.sumOf { it.automaticSplits.count { split -> split.end != null } }
+        val weakReads = runs.sumOf { it.remoteWeakReadCountWhileHealthy }
+        val replacements = runs.mapNotNull { it.replacement }
+        val replacementsDuringFaults = replacements.count { it.wasDoneDuringFaults }
+        println("partial placement: ${replacements.size} replaced nodes ($replacementsDuringFaults of them during faults), $weakReads remote weak reads after the faults, $reads remote read answers, $writes remote write answers, $moved moved answers, $refused missing holders, $lost lost reports, $transfers leadership transfers, $splits automatic splits")
+        assertTrue(reads > seedCount, "too few remote reads")
+        assertTrue(writes > seedCount, "too few remote writes")
+        assertTrue(lost > seedCount, "too few lost holdings reports")
+        assertTrue(runs.sumOf { it.crashCount } > seedCount, "too few crashes")
+        assertTrue(runs.sumOf { it.streamBreakCount } > seedCount, "too few stream breaks")
+        assertTrue(weakReads > seedCount, "too few weak reads were passed on after the faults: $weakReads")
+        if (seedCount >= 20) {
+            assertTrue(replacementsDuringFaults * 5 >= seedCount, "too few nodes were replaced during faults to prove anything: $replacementsDuringFaults")
+            assertTrue(moved > 0, "no remote call learned its key moved")
+            assertTrue(transfers > 0, "no leadership transferred during faults")
+            assertTrue(splits > 0, "no range split by size")
+        }
+    }
+
+    /** Every range has to be on the nodes that the placement of the first ranges gives, with the new node in the place of the lost one. */
+    private fun requireComplete(run: RandomRun, copies: Int) {
+        assertEquals(false, run.hasStoppedNode, "seed ${run.seed}: a node stopped by itself")
+        assertEquals(run.nodeIds, run.finalLists.single().activeIds, "seed ${run.seed}: the list has other nodes")
+        val ranges = (run.finalReplicas.keys - KeyRange.CLUSTER).sortedBy { it.start }
+        assertEquals(listOf<Bytes?>(Bytes.EMPTY) + ranges.map { it.end }, ranges.map { it.start } + null, "seed ${run.seed}: the final ranges have a gap or overlap")
+
+        val first = KeyRange.cutAt(run.splitKeys)
+        for ((range, replicas) in run.finalReplicas) {
+            val index = if (range.isCluster) 0 else first.indexOfFirst { range.start in it }
+            val expected = firstRangeMembers(run.founders, copies, index).map { if (it == run.replacement?.old) NEW_NODE else it }.toSet()
+            assertEquals(expected, replicas.map { it.nodeId }.toSet(), "seed ${run.seed}: holders of ${range.label}")
+            assertTrue(replicas.isComplete(copies), "seed ${run.seed}: ${range.label} is not complete: $replicas")
+            assertEquals(1, replicas.map { it.entries }.toSet().size, "seed ${run.seed}: replicas of ${range.label} hold different data")
+        }
+    }
+
     /** Both seeds split ranges by themselves and replace a node, the first one with three nodes and the second one with five. */
     @Test
     fun `replays a seed exactly`() = listOf(9L, 16L).parallelStream().forEach { seed ->
@@ -98,7 +154,7 @@ class ClusterSimulationTest {
         assertEquals(checkNotNull(first.replacement).steps, second.replacement?.steps)
         assertEquals(first.history.map(Call::toString), second.history.map(Call::toString))
         assertEquals(first.finalStates, second.finalStates)
-        assertEquals(first.finalIndexes, second.finalIndexes)
+        assertEquals(first.finalReplicas.withoutInstanceIds(), second.finalReplicas.withoutInstanceIds())
     }
 
     @Test

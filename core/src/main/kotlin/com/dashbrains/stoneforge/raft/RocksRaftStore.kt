@@ -32,7 +32,7 @@ internal class RocksRaftStore(
     private val database: NodeDatabase,
     private val range: KeyRange,
     private val nodeId: String,
-    /** The nodes that created the cluster. */
+    /** The founders assigned to this range. */
     private val founders: Set<String>,
 ) : RaftStore {
 
@@ -111,13 +111,11 @@ internal class RocksRaftStore(
      * later entries as well. This node has not confirmed those, so nobody relies on it for them.
      *
      * The [members] are those of the range that was cut, as of the split. They are `null` if another node sent
-     * the range and split it before nodes could be replaced, when only the founders kept ranges. A node without the data of the
-     * new range must not claim to hold the snapshot either, so it stores only them.
+     * the range and split it before nodes could be replaced, when only the founders kept ranges.
      */
-    fun putFirstState(batch: WriteBatch, newRange: KeyRange, members: GroupMembers?, hasData: Boolean) {
+    fun putFirstState(batch: WriteBatch, newRange: KeyRange, members: GroupMembers?) {
         val firstMembers = members ?: foundingMembers
         GroupMembers.putFirst(batch, database, newRange, firstMembers)
-        if (!hasData) return
 
         val snapshot = SnapshotRecord.newBuilder().setTerm(FIRST_SPLIT_TERM).setMembers(firstMembers.toRecord()).setMembersIndex(0).build()
 

@@ -21,7 +21,6 @@ private const val ANSWER_TIMEOUT_SECONDS = 5L
  */
 internal class NewNodeCheck(
     private val identity: NodeIdentity,
-    private val splitKeysHash: Long,
     private val nodes: () -> NodeList,
     private val addressOf: (String) -> InetSocketAddress?,
 ) {
@@ -35,7 +34,7 @@ internal class NewNodeCheck(
 
         val address = addressOf(newNodeId)
         if (list[newNodeId] == null || address == null) {
-            return CompletableFuture.completedFuture("$newNodeId has not joined this cluster, so start it with the address of a running member that holds data")
+            return CompletableFuture.completedFuture("$newNodeId has not joined this cluster, so start it with the address of a running member")
         }
 
         val channel = NettyChannelBuilder.forAddress(address.hostString, address.port).usePlaintext().build()
@@ -57,7 +56,7 @@ internal class NewNodeCheck(
             },
         )
         requests.onNext(
-            PeerEnvelope.newBuilder().setFrom(identity.nodeId).setTo(newNodeId).setSplitKeysHash(splitKeysHash).setInstanceId(identity.instanceId)
+            PeerEnvelope.newBuilder().setFrom(identity.nodeId).setTo(newNodeId).setPlacementHash(identity.placementHash()).setInstanceId(identity.instanceId)
                 .addMessages(NodeMessageCodec.encode(NodeMessage.Nodes(list)))
                 .build(),
         )

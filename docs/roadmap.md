@@ -25,7 +25,7 @@ The second milestone is a cluster with more nodes than each range has copies, so
 | Step | Outcome | Status |
 | --- | --- | --- |
 | 1 | The cluster keeps a replicated list of its nodes, and a node can belong to it without holding a range | Done, tested by `ClusterSimulationTest`, `NodeListSimulationTest`, `NodeRegistryTest`, `StoredNodeListTest`, `OwnRegistrationTest`, `NodeJoiningTest` and `ReplaceNodeTest`. See [decision 19](decisions.md#19-the-cluster-keeps-a-list-of-its-nodes-in-a-range-of-its-own) |
-| 2 | A node holds only some of the ranges and still accepts every call | Planned |
+| 2 | A node holds only some of the ranges and still accepts every call | Done, tested by `ClusterSimulationTest`, `PartialPlacementTest`, `PartialReplacementTest`, `RemoteRangesTest`, `ReplacementCrashTest`, `MissingReplicasTest`, `NodeReplacementTest`, `PartialServerClusterTest` and `ServerReplacementTest`. See [decision 20](decisions.md#20-every-node-knows-where-every-range-is) |
 | 3 | A range moves from one node to another while clients use it | Planned |
 | 4 | The leader of the internal range plans the moves, so that the nodes hold about the same amount of data | Planned |
 | 5 | Measurements show what more nodes bring | Planned |

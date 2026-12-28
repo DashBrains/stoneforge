@@ -5,6 +5,7 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.ZoneOffset
 import java.util.PriorityQueue
+import java.util.concurrent.TimeUnit
 
 /** Runs every event of a simulated cluster on one thread, in the order of a virtual clock. */
 internal class EventLoop {
@@ -23,6 +24,8 @@ internal class EventLoop {
         override fun getZone(): ZoneId = ZoneOffset.UTC
         override fun withZone(zone: ZoneId): Clock = this
     }
+
+    val nanoTime: () -> Long = { TimeUnit.MILLISECONDS.toNanos(nowMillis) }
 
     /** Puts client calls and automatic split proposals in the same history order. */
     fun historyStep(): Long = nextHistoryStep++

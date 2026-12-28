@@ -28,6 +28,7 @@ import java.net.InetSocketAddress
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -57,6 +58,7 @@ class PeerConnectionsTest {
     private val skippedNanos = AtomicLong()
     private val connections by lazy(::newConnections)
     private val waiting = LinkedBlockingQueue<() -> Unit>()
+    private val reports = ConcurrentLinkedQueue<NodeMessage>()
     private var server: Server? = null
     private val databases = mutableListOf<NodeDatabase>()
 
@@ -144,7 +146,7 @@ class PeerConnectionsTest {
     fun `a message that cannot be read does not harm those before it and drops those behind it`() {
         startServer("n2")
         val good = List(2) { PeerMessageCodec.encode(rangeId = 1, ReplicaMessage.DataExpired(it.toLong())) }
-        val envelope = PeerEnvelope.newBuilder().setFrom("n1").setTo("n2").setInstanceId(20).setSplitKeysHash(KeyRange.fingerprint(splitKeys))
+        val envelope = PeerEnvelope.newBuilder().setFrom("n1").setTo("n2").setInstanceId(20).setPlacementHash(identityOf("n1").placementHash())
             .addAllMessages(good + PeerMessage.getDefaultInstance() + good).build()
 
         assertFailsWith<ExecutionException> { deliverToPeer(addresses.getValue("n2"), envelope) }
@@ -154,7 +156,7 @@ class PeerConnectionsTest {
 
     @Test
     fun `a follower stops waiting for a sent write when the leader goes down`() {
-        val splitKeysHash = KeyRange.fingerprint(emptyList())
+        val placementHash = identityOf("n1", splitKeys = emptyList()).placementHash()
         startServer("n2", splitKeys = emptyList())
         val heartbeat = DefaultRaftModelFactory().createAppendEntriesRequestBuilder()
             .setGroupId(raftGroupId(1)).setSender(NodeId("n2")).setTerm(1)
@@ -163,7 +165,7 @@ class PeerConnectionsTest {
 
         StoneforgeNode.start(NodeOptions("n1", addresses, path.resolve("follower"))).use { follower ->
             PeerConnections(
-                "n2", instanceId = 21, directory = receiving.directory(settings = addresses), splitKeysHash, System::nanoTime,
+                "n2", instanceId = 21, directory = receiving.directory(settings = addresses), placementHash, System::nanoTime,
                 nodes = { NodeList.EMPTY }, onNodeList = {}, onDisconnect = {},
             ).use { leader ->
                 val readyBy = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
@@ -211,6 +213,24 @@ class PeerConnectionsTest {
 
         val arrived = List(10) { sendAndWait(50) }
         assertEquals(emptyList(), arrived.filterNotNull())
+
+        isBusy = false
+        checkNotNull(waiting.poll())()
+        awaitMessage(seconds = 3)
+    }
+
+    /** A node that cannot keep up with the reports would otherwise collect them without a limit. */
+    @Test
+    fun `a node takes no more reports while the unhandled ones are too large`() {
+        startServer("n2", maxUnhandledBytes = 1)
+        awaitMessage()
+        isBusy = true
+
+        repeat(10) {
+            connections.send("n2", NodeMessage.HoldingsAck(incarnation = 1, revision = it.toLong()))
+            Thread.sleep(50)
+        }
+        assertEquals(1, reports.size)
 
         isBusy = false
         checkNotNull(waiting.poll())()
@@ -373,7 +393,7 @@ class PeerConnectionsTest {
 
     private fun newConnections(settings: Map<String, InetSocketAddress> = addresses) = PeerConnections(
         "n1", instanceId = 20, directory = sending.directory(settings),
-        splitKeysHash = KeyRange.fingerprint(splitKeys), nanoTime = { System.nanoTime() + skippedNanos.get() },
+        placementHash = identityOf("n1").placementHash(), nanoTime = { System.nanoTime() + skippedNanos.get() },
         nodes = { sending.nodes.current }, onNodeList = answered::add, onDisconnect = broken::add,
     )
 
@@ -440,6 +460,9 @@ class PeerConnectionsTest {
         assertEquals(emptyList(), arrived.filterNotNull())
     }
 
+    /** The founders are always the same here, because they are part of the hash as well. */
+    private fun identityOf(id: String, splitKeys: List<Bytes> = this.splitKeys) = NodeIdentity(id, setOf("n1", "n2"), splitKeys)
+
     private fun startServer(
         nodeId: String,
         maxUnhandledBytes: Int = 16 * 1024 * 1024,
@@ -454,9 +477,12 @@ class PeerConnectionsTest {
             })
             .addService(
                 PeerService(
-                    nodeId, directory = receiving.directory(founders = founders), nodes = { receiving.nodes.current },
-                    onJoin = { error("nobody joins here") }, splitKeys = splitKeys, onStorageFailure = { throw it }, maxUnhandledBytes = maxUnhandledBytes,
-                    onNodeMessage = { _, message -> receiving.nodes.offer((message as NodeMessage.Nodes).list) },
+                    identity = identityOf(nodeId, splitKeys), directory = receiving.directory(founders = founders), nodes = { receiving.nodes.current },
+                    onJoin = { error("nobody joins here") }, onStorageFailure = { throw it }, maxUnhandledBytes = maxUnhandledBytes,
+                    onNodeMessage = { _, message, onHandled ->
+                        if (message is NodeMessage.Nodes) receiving.nodes.offer(message.list) else reports += message
+                        if (isBusy) waiting += onHandled else onHandled()
+                    },
                 ) { sender, rangeId, message, onHandled ->
                     // First, so that a message which the test has seen already counts as unhandled.
                     if (isBusy) waiting += onHandled else onHandled()

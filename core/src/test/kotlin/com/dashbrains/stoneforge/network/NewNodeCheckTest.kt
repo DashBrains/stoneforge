@@ -19,7 +19,6 @@ class NewNodeCheckTest {
         val removed = ClusterNode("n4", InetSocketAddress.createUnresolved("localhost", 7400), instanceId = 4, isRemoved = true)
         val check = NewNodeCheck(
             NodeIdentity("n1", setOf("n1"), emptyList(), instanceId = 1),
-            splitKeysHash = 0,
             nodes = { NodeList(5, mapOf("n4" to removed)) },
             addressOf = { null },
         )

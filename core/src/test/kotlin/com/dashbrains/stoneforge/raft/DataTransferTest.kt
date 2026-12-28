@@ -34,11 +34,11 @@ class DataTransferTest {
 
     private val loop = EventLoop()
     private var term = 1
-    private var isNew = false
     private val members = GroupMembers(setOf("n1", "n4"), voting = setOf("n1"))
     private val sent = mutableListOf<ReplicaMessage>()
     private val targets = mutableListOf<String>()
     private val passedOn = mutableListOf<InstallSnapshotRequest>()
+    private val installed = mutableListOf<FirstData>()
     private val database by lazy { NodeDatabase.open(directory) }
     private val state by lazy {
         NodeIdentity("n1", setOf("n1", "n2", "n3"), splitKeys = emptyList()).claim(database)
@@ -205,24 +205,48 @@ class DataTransferTest {
         assertEquals(7L to null, upper.id to upper.firstMembers)
     }
 
-    /** Its leader may not hold the data of the ranges that were cut off, so the node fetches each of them by itself. */
+    /** The report that made the node open the range can be older than a split. The upper range comes with its own report. */
     @Test
-    fun `a new node takes over the ranges that the sender has cut off without their data`() = NodeDatabase.open(directory.resolve("new")).use { new ->
-        isNew = true
-        val receiver = receiver(AppliedState(new, KeyRange.ALL), new)
+    fun `a new member gets only the first range that the leader has left, with its end`() = withNewMember(KeyRange.ALL) { _, receiver, files ->
         put(1, "a", "m", "z")
         state.split(2, bytes("m"), newRangeId = 7, ::addFirstMembers)
-        receiver.onOffer(offer(snapshotIndex = 2))
 
-        val received = transferTo(receiver)
+        receiver.fetchFirst("n1")
+        receiver.fetchFirst("n1")
+        assertEquals(1, sent.size, "each message of the leader starts another transfer")
+        answerUntil(receiver) { installed.isNotEmpty() }
 
-        val upper = received.following.single()
-        assertEquals(7L to bytes("m"), upper.id to upper.start)
-        assertEquals(false, upper.hasData)
-        assertEquals(null, upper.fileName)
-        assertEquals(members, upper.firstMembers)
-        assertEquals(listOf(received.fileName), new.receivedDirectory.listDirectoryEntries().map { it.name })
+        assertEquals(FirstData(2, files().single(), end = bytes("m")), installed.single())
+        assertEquals(emptyList(), passedOn)
     }
+
+    /** The upper keys belong to another range by now, which can be on this node already. */
+    @Test
+    fun `a new member refuses data that reaches behind the range it opened`() = withNewMember(KeyRange(1, Bytes.EMPTY, end = bytes("m"))) { _, receiver, files ->
+        receiver.fetchFirst("n1")
+        val part = StatePart(1, 7, listOf(Entry(bytes("a"), Bytes.EMPTY)), nextKey = null, viewEnd = null)
+        receiver.onData("n1", ReplicaMessage.Data(lastRequest().transferId, viewId = 1, Bytes.EMPTY, part))
+
+        assertEquals(emptyList(), installed)
+        assertEquals(emptyList(), files())
+    }
+
+    /** Two members that joined can both be empty. The mark of applied entries would never say that anything is missing. */
+    @Test
+    fun `a new member takes nothing from a node that has no data itself`() = withNewMember(KeyRange.ALL) { _, receiver, files ->
+        receiver.fetchFirst("n1")
+        receiver.onData("n1", ReplicaMessage.Data(lastRequest().transferId, viewId = 1, Bytes.EMPTY, StatePart(1, 0, emptyList(), nextKey = null)))
+
+        assertEquals(emptyList(), installed)
+        assertEquals(emptyList(), files())
+    }
+
+    private fun withNewMember(range: KeyRange, test: (AppliedState, DataReceiver, files: () -> List<String>) -> Unit) =
+        NodeDatabase.open(directory.resolve("new")).use { new ->
+            val state = AppliedState(new, range)
+
+            test(state, receiver(state, new)) { new.receivedDirectory.listDirectoryEntries().map { it.name } }
+        }
 
     /** A leader that joined later can lack a range that was cut off, while the others need this node to elect a leader for that. */
     @Test
@@ -396,7 +420,7 @@ class DataTransferTest {
     }
 
     private fun receiver(state: AppliedState, database: NodeDatabase) =
-        DataReceiver("n2", state, database.receivedDirectory, Random(1), { term }, ::send, ::runAfterSeconds, passedOn::add, isNew = { isNew })
+        DataReceiver("n2", state, database.receivedDirectory, Random(1), { term }, ::send, ::runAfterSeconds, passedOn::add, installed::add)
 
     private fun send(target: String, message: ReplicaMessage) {
         targets += target
@@ -405,13 +429,17 @@ class DataTransferTest {
 
     /** Lets the sender answer the last request, and the receiver ask for the next part until it has them all. */
     private fun transferTo(receiver: DataReceiver): SnapshotContent.ReceivedData {
-        while (passedOn.isEmpty()) {
+        answerUntil(receiver) { passedOn.isNotEmpty() }
+
+        return assertIs<SnapshotContent.ReceivedData>(passedOn.single().snapshotChunk?.operation)
+    }
+
+    private fun answerUntil(receiver: DataReceiver, isDone: () -> Boolean) {
+        while (!isDone()) {
             check(sent.size < 20) { "the transfer does not end" }
             sender.onRequest("n2", lastRequest())
             receiver.onData("n1", assertIs<ReplicaMessage.Data>(sent.last()))
         }
-
-        return assertIs<SnapshotContent.ReceivedData>(passedOn.single().snapshotChunk?.operation)
     }
 
     /** What the state machine stores for a new range. */

@@ -1,5 +1,6 @@
 package com.dashbrains.stoneforge.raft
 
+import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.StoreException
 import io.microraft.MembershipChangeMode
 import io.microraft.RaftNode
@@ -13,7 +14,14 @@ import java.util.concurrent.TimeUnit
 private const val MISSING_ENTRY_DIVISOR = 10
 
 /** Changes the members of one range while this node leads it. */
-internal class MembersChanges(private val node: RaftNode, private val local: LocalRaft, private val config: ReplicaConfig, private val clock: Clock) {
+internal class MembersChanges(
+    private val node: RaftNode,
+    private val local: LocalRaft,
+    private val config: ReplicaConfig,
+    private val clock: Clock,
+    /** Where the range ends after the last applied entry. */
+    private val currentEnd: () -> Bytes?,
+) {
 
     /** The revision also keeps a delayed request from interfering with a later replacement. */
     fun advance(replacement: Replacement, membersIndex: Long): CompletableFuture<ReplacementStep> {
@@ -57,7 +65,7 @@ internal class MembersChanges(private val node: RaftNode, private val local: Loc
             is ReplacementStep.AddLearner -> NodeId(step.nodeId) to MembershipChangeMode.ADD_LEARNER
             is ReplacementStep.Promote -> NodeId(step.nodeId) to MembershipChangeMode.ADD_OR_PROMOTE_TO_FOLLOWER
             is ReplacementStep.Remove -> NodeId(step.nodeId) to MembershipChangeMode.REMOVE_MEMBER
-            is ReplacementStep.Wait, is ReplacementStep.Refused, is ReplacementStep.NotReplaced, ReplacementStep.Done -> return result.finish(step)
+            is ReplacementStep.Wait, is ReplacementStep.Refused, is ReplacementStep.Done -> return result.finish(step)
         }
 
         local.changeMember(member, mode, membersIndex).whenComplete { _, failure ->
@@ -74,7 +82,8 @@ internal class MembersChanges(private val node: RaftNode, private val local: Loc
         return LeaderView(
             members = report.committedMembers.toGroupMembers(),
             firstMembers = report.initialMembers.toGroupMembers(),
-            voterCount = config.founders.size,
+            voterCount = config.voterCount,
+            end = currentEnd(),
             caughtUp = matchIndexes.filterValues { it >= oldestEntry }.keys.map { it.nodeId }.toSet(),
             answering = report.heartbeatTimestamps.filter { (member, time) -> member in matchIndexes && time >= oldestAnswer }.keys
                 .map { it.nodeId }.toSet() + config.nodeId,

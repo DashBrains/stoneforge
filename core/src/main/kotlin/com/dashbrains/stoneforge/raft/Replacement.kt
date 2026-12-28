@@ -1,16 +1,7 @@
 package com.dashbrains.stoneforge.raft
 
+import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.storage.GroupMembers
-import com.dashbrains.stoneforge.storage.KeyRange
-import java.util.concurrent.CompletableFuture
-
-internal interface ReplacementRange {
-    val range: KeyRange
-
-    fun advance(replacement: Replacement): CompletableFuture<ReplacementStep>
-
-    fun catchUp(): CompletableFuture<Unit>
-}
 
 /** What has to happen next in one range to replace a node. Each change of the members is one entry in the log of the range. */
 internal sealed interface ReplacementStep {
@@ -26,10 +17,12 @@ internal sealed interface ReplacementStep {
     /** The same call never works in this range. */
     data class Refused(val reason: String) : ReplacementStep
 
-    data object Done : ReplacementStep
-
-    /** The range is complete without either of the two. An earlier replacement gave it to another node, which can be dead by now. */
-    data class NotReplaced(val voters: Set<String>) : ReplacementStep
+    /**
+     * The range is complete without the old node. It may never have had that node. The leader has applied every split
+     * from before the last change of the members, and the range now holds the keys up to [end]. The range behind that key
+     * can still have the old node, so somebody has to look at it as well.
+     */
+    data class Done(val end: Bytes?) : ReplacementStep
 }
 
 /** What the leader of a range knows about its members. */
@@ -44,6 +37,8 @@ internal data class LeaderView(
     val caughtUp: Set<String>,
     /** The nodes that answered lately, the leader included. */
     val answering: Set<String>,
+    /** Where the range ends after the last entry that the leader has applied, or `null` if it is the last one. */
+    val end: Bytes?,
 )
 
 /**
@@ -70,9 +65,11 @@ internal data class Replacement(val old: String, val new: String) {
 
         return when {
             old in members.voting && new in members.voting -> ReplacementStep.Refused("both $old and $new already vote in this range")
-            isComplete && new !in members.voting -> ReplacementStep.NotReplaced(members.voting)
+            isComplete && old in members.all -> ReplacementStep.Remove(old)
+            // The new node takes no place here, so whoever else learns does not disturb it.
+            isComplete && new !in members.voting -> ReplacementStep.Done(range.end)
             otherLearner != null -> ReplacementStep.Remove(otherLearner)
-            isComplete -> ReplacementStep.Done
+            isComplete -> ReplacementStep.Done(range.end)
             new !in members.all && new in range.firstMembers.all -> ReplacementStep.Refused("$new kept this range before, so the new node needs another ID")
             new !in members.all -> ReplacementStep.AddLearner(new)
             new !in range.caughtUp -> ReplacementStep.Wait("$new does not have the data yet")

@@ -31,6 +31,7 @@ private const val JOIN_RETRY_MILLIS = 100L
 internal class JoinAnswer(
     val founders: Map<String, InetSocketAddress?>,
     val splitKeys: List<Bytes>,
+    val copies: Int,
     val nodes: NodeList,
     val metFounders: Map<String, Long> = emptyMap(),
 ) {
@@ -38,15 +39,19 @@ internal class JoinAnswer(
     fun toResponse(): JoinResponse = JoinResponse.newBuilder()
         .addAllFounders(founders.toPeerRecords())
         .addAllSplitKeys(splitKeys.map { ByteString.copyFrom(it.toByteArray()) })
+        .setCopies(copies)
         .setNodeList(nodes.toRecord())
         .putAllMetFounders(metFounders)
         .build()
 
-    fun identityOf(node: ClusterNode) = NodeIdentity(node.id, founders.keys, splitKeys, node.instanceId, founders)
+    fun identityOf(node: ClusterNode) = NodeIdentity(node.id, founders.keys, splitKeys, node.instanceId, founders, copies)
 
     companion object {
         fun of(response: JoinResponse) = JoinAnswer(
-            response.foundersList.toPeerAddresses(), response.splitKeysList.map { Bytes.of(it.toByteArray()) }, NodeList.of(response.nodeList),
+            response.foundersList.toPeerAddresses(),
+            response.splitKeysList.map { Bytes.of(it.toByteArray()) },
+            response.copies,
+            NodeList.of(response.nodeList),
             response.metFoundersMap,
         )
     }
@@ -129,5 +134,5 @@ private fun describe(status: Status, node: ClusterNode, seed: InetSocketAddress)
     Status.Code.FAILED_PRECONDITION -> "node ${node.id} could not join through $seed: ${status.description}"
     Status.Code.UNAVAILABLE, Status.Code.DEADLINE_EXCEEDED ->
         "node ${node.id} could not join through $seed within $JOIN_TIMEOUT_SECONDS seconds, because the member did not answer or the cluster has no majority"
-    else -> "node ${node.id} could not join through $seed (${status.code}), so use the address of a running member that holds data"
+    else -> "node ${node.id} could not join through $seed (${status.code}), so use the address of a running member"
 }

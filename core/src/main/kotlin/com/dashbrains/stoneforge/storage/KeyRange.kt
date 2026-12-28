@@ -4,7 +4,6 @@ import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.entrySize
 import java.nio.ByteBuffer
-import java.security.MessageDigest
 
 /**
  * The keys from [start], inclusive, to [end], exclusive. A `null` [end] means up to the last key.
@@ -59,18 +58,6 @@ internal data class KeyRange(val id: Long, val start: Bytes, val end: Bytes?) {
         /** The nodes send each other the ends of a range, so a split key has the same limit as a write. */
         fun requireShort(splitKey: Bytes) =
             require(entrySize(splitKey, null) <= Write.MAX_BYTES) { "a split key can hold up to ${Write.MAX_BYTES} bytes, got ${splitKey.size}" }
-
-        /** Tells lists of split keys apart, so that nodes can compare theirs in every message. */
-        fun fingerprint(splitKeys: List<Bytes>): Long {
-            val digest = MessageDigest.getInstance("SHA-256")
-
-            for (key in splitKeys) {
-                digest.update(ByteBuffer.allocate(Int.SIZE_BYTES).putInt(key.size).array())
-                digest.update(key.toByteArray())
-            }
-
-            return ByteBuffer.wrap(digest.digest()).getLong()
-        }
     }
 }
 

@@ -136,7 +136,7 @@ class SplitSimulationTest {
         val node = checkNotNull(cluster.node(behind))
         val hasAll = { node.appliedIndexes.keys == expected.keys && expected.all { (range, index) -> node.appliedIndexes.getValue(range) >= index } }
         assertTrue(cluster.loop.runUntil(30_000, hasAll), "$case: the node has ${node.appliedIndexes} instead of $expected")
-        assertEquals(writeCount > 20, cluster.missedSplitTransferCount > 0, "$case: the node caught up in another way")
+        assertEquals(writeCount > 20, cluster.network.missedSplitTransferCount > 0, "$case: the node caught up in another way")
         // ReplicaAgreement compared the data of every range with that of the other nodes.
         assertEquals(contents(cluster.runningNodes.first { it.id != behind }), contents(node), case)
     }
@@ -161,7 +161,7 @@ class SplitSimulationTest {
         cluster.heal()
         val hasFetched = { checkNotNull(cluster.node(third)).replicas.ranges.size == 2 }
         assertTrue(cluster.loop.runUntil(20_000, hasFetched), "the third node did not fetch the data")
-        assertTrue(cluster.missedSplitTransferCount > 0, "the third node applied the log")
+        assertTrue(cluster.network.missedSplitTransferCount > 0, "the third node applied the log")
         cluster.crash(first.id)
         assertTrue(split.isDone)
 
@@ -200,7 +200,7 @@ class SplitSimulationTest {
     }
 
     /** Repeats a call that found no leader in time. */
-    private fun <T> SimulatedCluster.awaitCall(call: (SimulatedCluster.Node) -> CompletableFuture<T>): CompletableFuture<T> {
+    private fun <T> SimulatedCluster.awaitCall(call: (SimulatedNode) -> CompletableFuture<T>): CompletableFuture<T> {
         repeat(5) {
             val attempt = call(runningNodes.first())
             loop.runUntil(9_000, attempt::isDone)
@@ -215,7 +215,7 @@ class SplitSimulationTest {
     }
 
     /** Everything on the disk of the node, whichever range it belongs to. */
-    private fun contents(node: SimulatedCluster.Node): List<Entry> = node.replicas.ranges
+    private fun contents(node: SimulatedNode): List<Entry> = node.replicas.ranges
         .flatMap { range -> node.store.scan(Scan(range.start, end = null, limit = 1_000), Consistency.EVENTUAL).join().entries }
 
     private fun withCluster(maxLogBatchBytes: Int = 100, test: (SimulatedCluster) -> Unit) =

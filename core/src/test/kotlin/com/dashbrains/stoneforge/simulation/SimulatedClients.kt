@@ -13,6 +13,9 @@ import com.dashbrains.stoneforge.history.execute
 /** A running node answers every call sooner. */
 private const val CALL_TIMEOUT_MILLIS = 8_500L
 private const val BEST_EFFORT_TIMEOUT_MILLIS = 1_100L
+
+/** The node waits once for the place of the range and once for an answer. */
+private const val REMOTE_BEST_EFFORT_TIMEOUT_MILLIS = 2_200L
 private const val RETRY_DELAY_MILLIS = 100L
 private const val FILLER_COUNT = 20
 private const val MAX_THINK_TIME_MILLIS = 1_000L
@@ -33,8 +36,15 @@ internal class SimulatedClients(
     var weakReadCount = 0
         private set
 
-    /** Set this while the cluster has a leader and no faults. A best-effort read then promises as much as a strong one. */
-    var isBestEffortStrong = false
+    /** How many of them needed an answer from another node after the faults had ended. */
+    var remoteWeakReadCountWhileHealthy = 0
+        private set
+
+    /**
+     * Set this while every range has a leader and there are no faults. A best-effort read then promises as much as a
+     * strong one, and an eventual read always finds a node that can answer it.
+     */
+    var isClusterHealthy = false
 
     private val loop = cluster.loop
     private val random = cluster.random
@@ -111,7 +121,7 @@ internal class SimulatedClients(
     }
 
     /** Records one strong call on [node] and leaves out what had no effect. */
-    private fun executeOnce(node: SimulatedCluster.Node, request: Request, onAnswer: () -> Unit = {}) {
+    private fun executeOnce(node: SimulatedNode, request: Request, onAnswer: () -> Unit = {}) {
         if (!node.isServing) return
         val call = Call(request, start = loop.historyStep())
         // A read that never gets an answer, because its node loses power, says nothing.
@@ -145,13 +155,13 @@ internal class SimulatedClients(
 
     private fun attempt(requests: List<Request>, consistency: Consistency) {
         val node = cluster.node(cluster.nodeIds.random())?.takeIf { it.started.isDone } ?: return retry(requests, consistency)
-        val isStrong = !requests.first().isRead || consistency == Consistency.STRONG || (consistency == Consistency.BEST_EFFORT && isBestEffortStrong)
+        val isStrong = !requests.first().isRead || consistency == Consistency.STRONG || (consistency == Consistency.BEST_EFFORT && isClusterHealthy)
 
         if (isStrong) attemptStrong(node, requests, consistency) else attemptWeak(node, requests, consistency)
     }
 
     /** Sends [requests] as one call, and gives [onEnd] the answer to each of them or the failure of the call. */
-    private fun SimulatedCluster.Node.execute(requests: List<Request>, consistency: Consistency, onEnd: (List<Any?>?, Throwable?) -> Unit) {
+    private fun SimulatedNode.execute(requests: List<Request>, consistency: Consistency, onEnd: (List<Any?>?, Throwable?) -> Unit) {
         if (requests.size == 1) {
             store.execute(requests.single(), consistency).whenComplete { answer, failure -> onEnd(if (failure == null) listOf(answer) else null, failure) }
         } else {
@@ -159,32 +169,62 @@ internal class SimulatedClients(
         }
     }
 
-    /** A read that accepts outdated data never waits for the cluster, and still shows data that some node held. */
-    private fun attemptWeak(node: SimulatedCluster.Node, requests: List<Request>, consistency: Consistency) {
-        var answers: List<Any?>? = null
-        val mustAnswer = cluster.hasData(node)
-        node.execute(requests, consistency) { values, _ ->
-            answers = values
-            // Before its data arrives, a new node would find that no key exists.
-            val answered = requests.take(values.orEmpty().size)
-            if (!answered.all { cluster.hasData(node, it.firstKey) }) fail("${node.id} answered a $consistency read without the data")
+    /**
+     * A read that accepts outdated data shows data that some node held. A node that holds the keys itself answers without
+     * waiting for the cluster. The other nodes ask those, which can fail during faults but not in a healthy cluster.
+     */
+    private fun attemptWeak(node: SimulatedNode, requests: List<Request>, consistency: Consistency) {
+        if (requests.all { node.servesItself(it.firstKey) }) return attemptWeakOnHolder(node, requests, consistency)
+
+        val mustAnswer = isClusterHealthy
+        var settled = false
+        node.execute(requests, consistency) { values, failure ->
+            if (settled) return@execute
+            settled = true
+            if (values != null) {
+                if (values.isEmpty() || values.size > requests.size) fail("weak read returned an invalid prefix")
+                // A read can complete inside the Raft task that made its answer visible.
+                // ReplicaAgreement records that task's state when the task returns.
+                loop.after(0) { requireExplained(node, requests.zip(values), consistency) }
+                weakReadCount++
+                if (mustAnswer) remoteWeakReadCountWhileHealthy++
+            } else if (failure !is StoreException.Unavailable || mustAnswer) {
+                fail("a $consistency read on ${node.id} failed", failure)
+            }
+            issueNext()
         }
 
+        loop.after(if (consistency == Consistency.BEST_EFFORT) REMOTE_BEST_EFFORT_TIMEOUT_MILLIS else CALL_TIMEOUT_MILLIS) {
+            if (!settled) {
+                check(!node.isServing) { "${node.id} did not answer a $consistency read in time" }
+                settled = true
+                issueNext()
+            }
+        }
+    }
+
+    private fun attemptWeakOnHolder(node: SimulatedNode, requests: List<Request>, consistency: Consistency) {
+        var answers: List<Any?>? = null
+        node.execute(requests, consistency) { values, _ -> answers = values }
+
         loop.after(if (consistency == Consistency.EVENTUAL) 0 else BEST_EFFORT_TIMEOUT_MILLIS) {
-            val received = answers
-            if (node.isServing && (mustAnswer || received != null)) {
-                checkNotNull(received) { "$consistency read on ${node.id} got no answer" }
-                check(received.size == requests.size || !mustAnswer) { "$consistency read on ${node.id} got ${received.size} answers to $requests" }
-                for ((request, answer) in requests.zip(received)) {
-                    check(cluster.agreement.explains(request, answer)) { "$consistency read on ${node.id}: no node held $answer" }
-                }
+            if (node.isServing) {
+                val received = checkNotNull(answers) { "$consistency read on ${node.id} got no answer" }
+                check(received.size == requests.size) { "$consistency read on ${node.id} got ${received.size} answers to $requests" }
+                requireExplained(node, requests.zip(received), consistency)
                 weakReadCount++
             }
             issueNext()
         }
     }
 
-    private fun attemptStrong(node: SimulatedCluster.Node, requests: List<Request>, consistency: Consistency) {
+    private fun requireExplained(node: SimulatedNode, answers: List<Pair<Request, Any?>>, consistency: Consistency) {
+        for ((request, answer) in answers) {
+            check(cluster.agreement.explains(request, answer)) { "$consistency read on ${node.id}: no node held the answer $answer to $request" }
+        }
+    }
+
+    private fun attemptStrong(node: SimulatedNode, requests: List<Request>, consistency: Consistency) {
         val calls = requests.map { Call(it, start = loop.historyStep()) }
         history += calls
         var settled = false
@@ -200,8 +240,8 @@ internal class SimulatedClients(
                     call.response = answer
                     call.end = loop.historyStep()
                 }
-                // The answer ends before the first range that has none. A single range answers these few keys together.
-                val isComplete = answers.size == calls.size || node.replicas.ranges.size > 1 && answers.isNotEmpty()
+                // The answer ends before the first range that has none. A single range next to the one with the nodes answers these few keys together.
+                val isComplete = answers.size == calls.size || node.replicas.locations.all.size > 2 && answers.isNotEmpty()
                 if (isComplete) giveUp(calls.drop(answers.size)) else fail("got ${answers.size} answers to $requests")
             }
         }
@@ -215,7 +255,7 @@ internal class SimulatedClients(
         }
     }
 
-    private val SimulatedCluster.Node.isServing: Boolean get() = alive && isRunning
+    private val SimulatedNode.isServing: Boolean get() = alive && isRunning
 
     private val Request.firstKey: Bytes get() = if (this is Request.ReadPage) scan.start else (this as Request.Get).key
 

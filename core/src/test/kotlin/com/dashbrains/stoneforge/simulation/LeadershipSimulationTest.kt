@@ -5,7 +5,10 @@ import com.dashbrains.stoneforge.Condition
 import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
+import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.storage.KeyRange
+import io.microraft.model.message.PreVoteRequest
+import io.microraft.model.message.VoteRequest
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
@@ -23,7 +26,7 @@ class LeadershipSimulationTest {
         val joining = cluster.nodeIds.last()
         cluster.isolate(setOf(joining))
         cluster.awaitBalance(cluster.nodeIds - joining)
-        val before = cluster.leadershipTransferCount
+        val before = cluster.network.leaders.transferCount
         cluster.heal()
 
         cluster.awaitBalance(cluster.nodeIds)
@@ -33,7 +36,7 @@ class LeadershipSimulationTest {
         cluster.awaitBalance(cluster.nodeIds)
         val leaders = cluster.ranges.map { cluster.lastLeaderOf(it)?.id }
         val requests = cluster.leadershipRequests.size
-        assertTrue(cluster.leadershipTransferCount > before, "the previously isolated node received no leaders")
+        assertTrue(cluster.network.leaders.transferCount > before, "the previously isolated node received no leaders")
 
         cluster.loop.runFor(15_000)
 
@@ -61,12 +64,19 @@ class LeadershipSimulationTest {
     fun `a node cut off before the elections is skipped while the other nodes balance`() = cluster(seed = 6).use { cluster ->
         val isolated = cluster.nodeIds.last()
         cluster.isolate(setOf(isolated))
+        val initialFollower = cluster.nodeIds[1]
+        // Give one reachable node the first elections. The other can still take over in a transfer.
+        cluster.network.dropMessage = { from, _, _, message ->
+            val raft = (message as? ReplicaMessage.Raft)?.message
+            from == initialFollower && (raft is PreVoteRequest || raft is VoteRequest && raft.isSticky)
+        }
 
         cluster.awaitBalance(cluster.nodeIds - isolated)
         cluster.loop.runFor(10_000)
 
         assertTrue(cluster.leadershipRequests.isNotEmpty(), "the two reachable nodes never transferred leadership")
         assertEquals(0, cluster.requestsTo(isolated))
+        cluster.network.dropMessage = { _, _, _, _ -> false }
         cluster.heal()
         cluster.awaitBalance(cluster.nodeIds)
     }
@@ -98,12 +108,12 @@ class LeadershipSimulationTest {
         cluster.isolate(setOf(returning))
         cluster.awaitBalance(cluster.nodeIds - returning)
         cluster.heal()
-        val transfersBefore = cluster.leadershipTransferCount
+        val transfersBefore = cluster.network.leaders.transferCount
         val end = cluster.loop.nowMillis + 8_000
         val answers = mutableListOf<CompletableFuture<WriteResult>>()
 
         // Each write expects the value of the one before, so a write that is applied twice would fail.
-        fun writeNext(node: SimulatedCluster.Node, key: Bytes, number: Int) {
+        fun writeNext(node: SimulatedNode, key: Bytes, number: Int) {
             if (cluster.loop.nowMillis > end) return
             val previous = if (number == 0) null else Bytes.ofUtf8("${number - 1}")
             val answer = node.store.write(Write(listOf(Mutation.Put(key, Bytes.ofUtf8("$number"))), listOf(Condition(key, previous))))
@@ -112,7 +122,7 @@ class LeadershipSimulationTest {
         }
         for (node in cluster.runningNodes) for (range in 'a'..'f') writeNext(node, Bytes.ofUtf8("$range-${node.id}"), number = 0)
         cluster.loop.runFor(8_000)
-        val transfersUnderLoad = cluster.leadershipTransferCount - transfersBefore
+        val transfersUnderLoad = cluster.network.leaders.transferCount - transfersBefore
         answers.toList().forEach { cluster.await(it) }
 
         assertTrue(transfersUnderLoad > 0, "no range moved")
@@ -132,11 +142,17 @@ class LeadershipSimulationTest {
         replacement.afterStep = { rangeId, _ -> replacement.isPaused = rangeId !in replaced + KeyRange.CLUSTER.id }
         replacement.start()
         assertTrue(cluster.loop.runUntil(60_000) { replacement.isPaused }, "stopped after ${replacement.steps}")
-        val leads = { cluster.ranges.filter { cluster.lastLeaderOf(it)?.id == "n4" }.map { it.id }.toSet() }
 
         cluster.loop.runFor(20_000)
 
-        assertEquals(replaced, leads(), "the new node leads nothing else, although the others lead more")
+        val leaders = cluster.ranges.associate { it.id to checkNotNull(cluster.lastLeaderOf(it)) { "range ${it.label} has no leader" }.id }
+        val counts = cluster.runningNodes.associate { node -> node.id to leaders.values.count { it == node.id } }
+        val ledByNewNode = leaders.filterValues { it == "n4" }.keys
+        assertTrue(ledByNewNode.isNotEmpty() && replaced.containsAll(ledByNewNode), "the new node leads $ledByNewNode and votes in $replaced")
+        for ((rangeId, leader) in leaders) {
+            val otherVoters = if (rangeId in replaced) counts - leader else counts - leader - "n4"
+            assertTrue(otherVoters.values.all { counts.getValue(leader) - it <= 1 }, "$leader could still hand over range $rangeId: $counts")
+        }
         assertTrue(cluster.leadershipRequests.all { it.isVoter }, "a node that does not vote was asked to lead")
         assertEquals(0, cluster.leadershipRequests.count { it.target == lost && it.rangeId in replaced })
 

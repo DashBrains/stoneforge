@@ -72,7 +72,7 @@ class PeerDirectoryTest {
 
         NodeDatabase.open(path.resolve("joined")).use { joined ->
             val new = identity.copy(nodeId = "later", instanceId = 4)
-            val sent = JoinAnswer(directory.founderAddresses(), emptyList(), nodes.current, directory.metFounders(nodes.current))
+            val sent = JoinAnswer(directory.founderAddresses(), emptyList(), copies = 3, nodes.current, directory.metFounders(nodes.current))
             val answer = JoinAnswer.of(sent.toResponse())
             new.claim(joined, answer.nodes, answer.metFounders)
             val directoryOfNew = PeerDirectory(new, emptyMap(), StoredNodeList(joined, new), KnownPeers(joined))
