@@ -9,6 +9,7 @@ import com.dashbrains.stoneforge.raft.ReplicaRuntime
 import com.dashbrains.stoneforge.raft.ReplicaTransport
 import com.dashbrains.stoneforge.range.NodeReplicas
 import com.dashbrains.stoneforge.range.RangeRuntime
+import com.dashbrains.stoneforge.storage.DEFAULT_COPIES
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.NodeIdentity
@@ -126,7 +127,7 @@ internal class SimulatedCluster(
             id, (if (isFounder) founders else listOf(id)).associateWith(::addressOf), diskOf(id),
             splitKeys = if (isFounder) splitKeys else emptyList(),
             joinThrough = if (isFounder) null else addressOf(founders.first()),
-            copies = copies,
+            copies = if (isFounder) copies else DEFAULT_COPIES,
         )
     }
 

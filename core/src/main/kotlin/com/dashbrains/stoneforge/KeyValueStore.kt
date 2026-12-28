@@ -46,7 +46,7 @@ interface KeyValueStore {
      * with [StoreException.CrossesRanges] and has no effect.
      *
      * Writes that run at the same time take effect in any order, even if one caller started them all.
-     * An acknowledged write is on disk on a majority of nodes. If the call fails with
+     * An acknowledged write is on disk on a majority of the nodes that keep its range. If the call fails with
      * [StoreException.OutcomeUnknown], the write may or may not take effect.
      */
     fun write(write: Write): CompletableFuture<WriteResult>

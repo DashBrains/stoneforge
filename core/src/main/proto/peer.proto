@@ -294,13 +294,12 @@ message RangeHoldingMessage {
   fixed64 id = 1;
   bytes start = 2;
   optional bytes end = 3;
-  uint64 applied_index = 4;
-  com.dashbrains.stoneforge.raft.MembersRecord members = 5;
-  uint64 members_index = 6;
-  optional string leader = 7;
-  uint32 term = 8;
+  com.dashbrains.stoneforge.raft.MembersRecord members = 4;
+  uint64 members_index = 5;
+  optional string leader = 6;
+  uint32 term = 7;
   // Who kept the range before the first entry of its log. A node that becomes a member needs it to open the range.
-  com.dashbrains.stoneforge.raft.MembersRecord first_members = 9;
+  com.dashbrains.stoneforge.raft.MembersRecord first_members = 8;
 }
 
 message RangeHoldingsAckMessage {

@@ -8,7 +8,6 @@ import java.util.TreeMap
 /** What one replica knows, with the revision of each part. */
 internal data class RangeHolding(
     val range: KeyRange,
-    val appliedIndex: Long,
     /** Who kept the range before the first entry of its log. This never changes. */
     val firstMembers: GroupMembers,
     val members: GroupMembers,
@@ -21,19 +20,13 @@ internal data class RangeHolding(
             membersIndex != previous.membersIndex || leader != previous.leader || term != previous.term
 
     fun merge(report: RangeHolding): RangeHolding {
-        val newestBounds = when {
-            report.appliedIndex > appliedIndex -> report
-            report.appliedIndex < appliedIndex -> this
-            // The range's end can become visible just before the split's applied index does.
-            report.range.end?.let { KeyRange.isBefore(it, range.end) } == true -> report
-            else -> this
-        }
+        // A split moves the end of a range forward and nothing moves it back, so the narrower one is newer.
+        val newestRange = if (report.range.end?.let { KeyRange.isBefore(it, range.end) } == true) report.range else range
         val newestMembers = if (report.membersIndex > membersIndex) report else this
         val newestLeader = if (report.term > term || report.term == term && leader == null) report else this
 
         return RangeHolding(
-            newestBounds.range, newestBounds.appliedIndex, firstMembers, newestMembers.members, newestMembers.membersIndex,
-            newestLeader.leader, newestLeader.term,
+            newestRange, firstMembers, newestMembers.members, newestMembers.membersIndex, newestLeader.leader, newestLeader.term,
         )
     }
 }

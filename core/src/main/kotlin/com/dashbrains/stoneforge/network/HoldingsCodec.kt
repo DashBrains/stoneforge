@@ -32,7 +32,6 @@ internal object HoldingsCodec {
         val encoded = RangeHoldingMessage.newBuilder()
             .setId(report.range.id)
             .setStart(report.range.start.toByteString())
-            .setAppliedIndex(report.appliedIndex)
             .setFirstMembers(report.firstMembers.toRecord())
             .setMembers(report.members.toRecord())
             .setMembersIndex(report.membersIndex)
@@ -50,7 +49,6 @@ internal object HoldingsCodec {
 
     private fun decode(report: RangeHoldingMessage) = RangeHolding(
         range = KeyRange(report.id, report.start.toBytes(), if (report.hasEnd()) report.end.toBytes() else null),
-        appliedIndex = report.appliedIndex,
         firstMembers = GroupMembers.of(report.firstMembers),
         members = GroupMembers.of(report.members),
         membersIndex = report.membersIndex,

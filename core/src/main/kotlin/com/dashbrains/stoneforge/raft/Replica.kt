@@ -132,10 +132,8 @@ internal class Replica private constructor(
 
         val term = node.term
         val members = node.committedMembers
-        // Read the applied index first. The end of the range can move before its index becomes visible.
-        val index = state.appliedIndex
 
-        return RangeHolding(range, index, firstMembers, members.toGroupMembers(), members.logIndex, term.leaderEndpoint?.nodeId, term.term)
+        return RangeHolding(range, firstMembers, members.toGroupMembers(), members.logIndex, term.leaderEndpoint?.nodeId, term.term)
     }
 
     /** The members before the first entry of the log. */

@@ -169,7 +169,7 @@ class NodeReplicasTest {
             replicas.start().get(10, TimeUnit.SECONDS)
             val founder = GroupMembers(setOf("n2"), voting = setOf("n2"))
             val withNew = GroupMembers(setOf("n1", "n2"), voting = setOf("n2"))
-            val report = RangeHolding(KeyRange.ALL, 1, founder, withNew, 1, "n2", 1)
+            val report = RangeHolding(KeyRange.ALL, founder, withNew, 1, "n2", 1)
             replicas.receive("n2", NodeMessage.Holdings(incarnation = 1, revision = 1, part = 0, parts = 1, full = true, listOf(report))) {}
             assertTrue(isOpening.await(10, TimeUnit.SECONDS), "the node did not add the range")
 

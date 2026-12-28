@@ -39,7 +39,7 @@ data class NodeOptions(
     /**
      * The address of any running member, for a new node. The member adds the node to the list of nodes when the
      * node starts with an empty [dataDirectory], and is not asked again later. That needs a majority of the
-     * cluster. The node holds no data until [StoneforgeNode.replaceNode] gives it the place of a dead one. It
+     * nodes that keep the list. The node holds no data until [StoneforgeNode.replaceNode] gives it the place of a dead one. It
      * accepts every call meanwhile and passes it on. The node takes [splitKeys] and [copies] from the cluster.
      */
     val joinThrough: InetSocketAddress? = null,
@@ -55,6 +55,7 @@ data class NodeOptions(
         require(snapshotEntryCount > 0) { "a snapshot needs at least one entry, got $snapshotEntryCount" }
         requireValidCopies(copies)
         require(joinThrough == null || splitKeys.isEmpty()) { "a node that joins a cluster gets the first split keys from it" }
+        require(joinThrough == null || copies == DEFAULT_COPIES) { "a node that joins a cluster gets the number of copies from it" }
         KeyRange.requireValid(splitKeys)
     }
 

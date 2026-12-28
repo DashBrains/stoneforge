@@ -60,7 +60,7 @@ The cost is one more message each way for most calls. A strong read through a no
 
 ## 10. Three kinds of reads, strong by default
 
-A read is `STRONG`, `BEST_EFFORT` or `EVENTUAL`. [Consul](https://developer.hashicorp.com/consul/api-docs/features/consistency) also offers a strong read and one that can be outdated. No common name exists for the one in between, and products give "best effort" different meanings. Here it means a strong read that falls back to the node's own data when the leader does not confirm it within a second.
+A read is `STRONG`, `BEST_EFFORT` or `EVENTUAL`. [Consul](https://developer.hashicorp.com/consul/api-docs/features/consistency) also offers a strong read and one that can be outdated. No common name exists for the one in between, and products give "best effort" different meanings. Here it means a strong read that falls back to the data of a node that holds the range when the leader does not confirm it within a second.
 
 The answer does not say whether it fell back. A caller who needs to know can send a strong read, and an eventual one if that fails.
 
@@ -175,7 +175,7 @@ One committed list proves that a node was removed or lost its data. Before this,
 It has these costs.
 
 - A new node, a new address and a removal need a majority of the internal range. User ranges do not need it.
-- Every node has one more Raft group with its own log and heartbeats.
+- The nodes that keep the list have one more Raft group with its own log and heartbeats.
 - The list never gets shorter, because the records of removed nodes stay. A record takes less than 100 bytes with a short ID and host name.
 - A founder that lost its data before it was registered no longer stops by itself. The others refuse it and log that.
 - A node that joined later and moves needs a majority without itself to store its new address.

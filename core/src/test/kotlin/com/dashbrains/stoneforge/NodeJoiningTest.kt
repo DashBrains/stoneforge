@@ -116,6 +116,13 @@ class NodeJoiningTest {
     }
 
     @Test
+    fun `a joining node cannot choose the number of copies`() {
+        val refusal = assertFailsWith<IllegalArgumentException> { joining("new").copy(copies = 5) }
+
+        assertContains(checkNotNull(refusal.message), "gets the number of copies from it")
+    }
+
+    @Test
     fun `a node cannot join with the ID of a founder or of another node`() {
         startMajority()
         start(joining("new")).close()

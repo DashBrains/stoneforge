@@ -47,11 +47,11 @@ A split does not move data, so the new range has the same nodes as the one it wa
 
 ### Where the ranges are
 
-Every node knows where every range is. Each node reports the ranges that it holds to all other nodes. For each range, the report has the ends, the applied index, the nodes that held it first, the members with the log index of their last change, and the leader with its term. `RangeAdvertisements` sends the reports and `RangeLocations` keeps what they say.
+Every node knows where every range is. Each node reports the ranges that it holds to all other nodes. For each range, the report has the ends, the nodes that held it first, the members with the log index of their last change, and the leader with its term. `RangeAdvertisements` sends the reports and `RangeLocations` keeps what they say.
 
 A node sends all its ranges over each new connection. After that it looks for changes ten times a second and sends only these. A large report leaves in parts of up to 1 MiB. The receiver confirms each report. If no confirmation comes within about half a second, the node sends all its ranges again. A later confirmation still counts. A late report of a process that has since restarted can replace what the receiver knew. Its confirmation then tells the new process to send all its ranges again. A node takes reports only from senders that [belong to the cluster](#which-nodes-belong-to-the-cluster).
 
-Reports arrive late and out of order, so the receiver merges them by age. The ends with the highest applied index count, and so do the members with the highest log index and the leader with the highest term. What a node has heard can be out of date, but it only decides whom to ask. The node that holds the range checks every call itself.
+Reports arrive late and out of order, so the receiver merges them by age. A split only makes a range shorter, so the narrowest ends count. So do the members with the highest log index and the leader with the highest term. What a node has heard can be out of date, but it only decides whom to ask. The node that holds the range checks every call itself.
 
 A node remembers a range after all its holders are gone, so calls for its keys wait and then fail with `Unavailable`. The reports are not stored. A node that has just started waits for them.
 
@@ -63,7 +63,7 @@ A node without the range of a key sends the call to a node that has it. The rece
 | --- | --- |
 | `write`, `split` | The leader, once it has reported the range itself. Before that, its answer could get lost, because it may have no connection to the caller yet. The rules are those of [writes](#writes) on a node that holds the range, and the code is the same. A write is never sent again once it may have arrived. |
 | `STRONG` read | The leader, then the other voters. The one that answers asks the leader up to which entry it must read, as for its own callers. |
-| `BEST_EFFORT` read | The leader. If it does not answer in about a second, all holders, which then answer from the data that they have. |
+| `BEST_EFFORT` read | The leader, then the other voters if it refuses. Without an answer in about a second, all holders, which then answer from the data that they have. |
 | `EVENTUAL` read | A random node that reported the range, then the others. |
 
 A read asks the next node after about a second, or at once if the connection breaks or the node refuses. The first answer counts, also if it comes from a node that was asked earlier. If a key has moved to another range by a split, the call waits until the reports say where.
@@ -331,7 +331,7 @@ A node that has joined belongs to the cluster, but no range has it as a member. 
 
 ### New addresses
 
-A founder gets a new address in the settings of every founder. Nodes that joined later learn it from the list. A node that joined later gets a new address only in its own settings. When a node starts and its record has another address, `OwnRegistration` corrects the record. The node cannot always do that through its own replica, because the leader answers to the old address. It therefore asks the other nodes in turn with the same call as for joining, and its own replica as well.
+A founder gets a new address in the settings of every founder. Nodes that joined later learn it from the list. A node that joined later gets a new address only in its own settings. When a node starts and its record has another address, `OwnRegistration` corrects the record. The node cannot always do that by itself, because the leader answers to the old address. It therefore asks the other nodes in turn with the same call as for joining. It also takes a turn itself, through its own replica or, without one, through a node that keeps the list.
 
 A write that was delayed on the way can bring back an old address. The node sees that in the list and corrects it again.
 
@@ -377,7 +377,7 @@ Servers and clients must run the same version.
 - A node that loses power keeps everything it synced. It asks the others for the rest.
 - With one of the three holders of a range down, the other two continue. With two down, writes and strong reads of that range fail on every node. The last holder still answers `BEST_EFFORT` and `EVENTUAL` reads, also those that come through other nodes. Ranges with other holders go on.
 - A node that cannot apply a committed entry of any range stops itself. Continuing would let its data differ from the others.
-- A node refuses to start if its data belongs to another node ID, another list of nodes that created the cluster other first split keys or another number of copies, or has an older format.
+- A node refuses to start if its data belongs to another node ID, another list of nodes that created the cluster, other first split keys or another number of copies, or has an older format.
 - A node that lost its data or was replaced stops itself once it sees a [list of the nodes](#which-nodes-belong-to-the-cluster) that says so.
 - If the cluster range has no majority, reads and writes of all other ranges go on. New nodes, new addresses and removals wait. Every node goes by the newest list that it has.
 - A `getMany` over several ranges waits for all of them. If one has no leader, a strong read of the others in the same call waits as well. `RemoteStore` puts single reads into such calls, so a range without a leader can delay reads of the others by up to one attempt of the client.

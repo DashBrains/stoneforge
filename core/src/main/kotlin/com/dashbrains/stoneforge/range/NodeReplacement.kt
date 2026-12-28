@@ -55,7 +55,7 @@ internal class NodeReplacement(
 
     fun start(deadNodeId: String, newNodeId: String, onProgress: (String) -> Unit): CompletableFuture<Unit> {
         val caller = Caller(onProgress)
-        val run = synchronized(lock) {
+        val (run, firstTask) = synchronized(lock) {
             if (isClosed || isStopping()) return CompletableFuture.failedFuture(StoreException.Unavailable())
 
             active?.let {
@@ -64,8 +64,7 @@ internal class NodeReplacement(
                 }
 
                 it.callers += caller
-                it.dispatch { it.repeatProgress(caller) }
-                return caller.result
+                return@synchronized it to { it.repeatProgress(caller) }
             }
 
             val list = nodes()
@@ -80,10 +79,13 @@ internal class NodeReplacement(
             }
             if (refusal != null) return CompletableFuture.failedFuture(IllegalArgumentException(refusal))
 
-            Run(Replacement(deadNodeId, newNodeId), caller).also { active = it }
+            val new = Run(Replacement(deadNodeId, newNodeId), caller)
+            active = new
+            new to new::begin
         }
 
-        run.dispatch(run::begin)
+        // Without the lock, because a stopped executor makes this complete the futures of the callers.
+        run.dispatch(firstTask)
         return caller.result
     }
 

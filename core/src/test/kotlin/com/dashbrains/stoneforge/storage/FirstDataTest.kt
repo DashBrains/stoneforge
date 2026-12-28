@@ -27,7 +27,7 @@ class FirstDataTest {
     private val database by lazy { NodeDatabase.open(original) }
     private var changes = 0
     private val state by lazy {
-        MissingReplicas.store(database, listOf(RangeHolding(range, 40, members, members, membersIndex = 9, leader = "n1", term = 3)))
+        MissingReplicas.store(database, listOf(RangeHolding(range, members, members, membersIndex = 9, leader = "n1", term = 3)))
         AppliedState(database, range, onDataChanged = { changes++ })
     }
 

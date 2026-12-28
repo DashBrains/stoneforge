@@ -57,9 +57,15 @@ internal class RemoteReads(
         /** The requests that the next attempt still waits for. */
         private val open = mutableSetOf<Long>()
         private var expiresAt = 0
+
+        /** With this many ticks left, a best-effort read no longer waits for the leader and takes what any holder has. */
+        private var fallbackAt = 0
         private var fallback = false
 
-        override fun begin() = tryNext()
+        override fun begin() {
+            fallbackAt = time.ticksLeft - READ_ATTEMPT_TICKS
+            tryNext()
+        }
 
         override fun onWait() {
             if (open.isNotEmpty() && time.ticksLeft > expiresAt) return
@@ -85,6 +91,13 @@ internal class RemoteReads(
 
         private fun tryNext() {
             val location = locations[rangeId] ?: return
+            if (consistency == Consistency.BEST_EFFORT && !fallback && time.ticksLeft <= fallbackAt) {
+                fallback = true
+                attempted.clear()
+                // They had their time, so the others come first.
+                sent.mapNotNullTo(attempted) { unanswered[it]?.target }
+            }
+
             val members = location.members
             // In random order, so that the nodes without a copy do not all ask the same one.
             val holders = (members.all intersect locations.holdersOf(rangeId)).shuffled(random) + members.all
@@ -100,7 +113,7 @@ internal class RemoteReads(
                 val ticks = when (requestConsistency) {
                     Consistency.STRONG -> time.ticksLeft
                     Consistency.EVENTUAL -> minOf(time.ticksLeft, READ_ATTEMPT_TICKS)
-                    Consistency.BEST_EFFORT -> minOf(time.ticksLeft, READ_ATTEMPT_TICKS - 2)
+                    Consistency.BEST_EFFORT -> minOf(time.ticksLeft, time.ticksLeft - fallbackAt - 2).coerceAtLeast(1)
                 }
                 val id = generateSequence(random::nextLong).first { !awaits(it) }
                 // Before the request leaves, because the answer finds the attempt by its ID on another thread.
@@ -112,15 +125,8 @@ internal class RemoteReads(
                 }
                 sent += id
                 open += id
-                expiresAt = time.ticksLeft - READ_ATTEMPT_TICKS
-                if (!fallback) {
-                    if (consistency == Consistency.BEST_EFFORT) {
-                        fallback = true
-                        attempted.clear()
-                        attempted += target
-                    }
-                    return
-                }
+                expiresAt = if (requestConsistency == Consistency.BEST_EFFORT) fallbackAt else time.ticksLeft - READ_ATTEMPT_TICKS
+                if (!fallback) return
             }
             if (open.isEmpty()) attempted.clear()
         }

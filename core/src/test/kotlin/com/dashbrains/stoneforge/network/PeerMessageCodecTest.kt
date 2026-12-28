@@ -253,9 +253,9 @@ class PeerMessageCodecTest {
     fun `keeps every field of a report and of its acknowledgment`() {
         val learning = GroupMembers(setOf("n1", "n2", "n4"), voting = setOf("n1", "n2"))
         val reports = listOf(
-            RangeHolding(KeyRange.CLUSTER, 7, members, learning, membersIndex = 5, leader = "n1", term = 3),
-            RangeHolding(KeyRange(Long.MIN_VALUE, key, end = null), 0, learning, members, membersIndex = 0, leader = null, term = 0),
-            RangeHolding(KeyRange(2, Bytes.EMPTY, key), Long.MAX_VALUE, members, members, membersIndex = 9, leader = "n2", term = 1),
+            RangeHolding(KeyRange.CLUSTER, members, learning, membersIndex = 5, leader = "n1", term = 3),
+            RangeHolding(KeyRange(Long.MIN_VALUE, key, end = null), learning, members, membersIndex = 0, leader = null, term = 0),
+            RangeHolding(KeyRange(2, Bytes.EMPTY, key), members, members, membersIndex = 9, leader = "n2", term = 1),
         )
         val messages = listOf(
             NodeMessage.Holdings(incarnation = -1, revision = 4, part = 1, parts = 3, full = true, reports),

@@ -81,7 +81,7 @@ A cluster of five nodes also keeps three copies unless you set another number. S
 | One write can hold up to 4 MiB. | Nodes send each other every write in one message. |
 | A node can stay behind if the store is large and writes never slow down. | A node has to fetch all data between two snapshots. See the [design](docs/design.md#limits). |
 | Only the nodes that create a cluster share its data. A new node holds nothing until it takes the place of another one. | Ranges cannot move between nodes yet. See the [roadmap](docs/roadmap.md#more-nodes-than-copies). |
-| A server that joined later can only move to a new address while a majority of the others answers. To move one that created the cluster, change its `member` line on every server that did. | The cluster has to store the new address, and it cannot reach the server before that. |
+| A server that joined later can only move to a new address while a majority of the servers that keep the list of servers answers without it. To move one that created the cluster, change its `member` line on every server that did. | The cluster has to store the new address, and it cannot reach the server before that. |
 | Before you store data, start all nodes of a new cluster together until they have reached each other. | A node refuses one that lost its data only if the cluster has registered it or the two have met. Otherwise a node that lost its data and one that never ran could accept writes without the stored data, while the third is down. |
 | Nodes and clients must all run the same version. | Rolling upgrades have no design yet. |
 | Ranges cannot be merged. If old keys are deleted and new ones always sort after them, automatic splits leave more and more empty ranges behind. | Merging has no design yet. |

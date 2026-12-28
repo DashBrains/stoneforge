@@ -16,7 +16,7 @@ private val logger = LoggerFactory.getLogger(OwnRegistration::class.java)
  * a new address since its last start.
  *
  * A node with a new address asks the others to store it. It cannot do so alone, because the leader answers to the
- * old address. The own replica takes its turn as well, for a cluster in which no other node answers.
+ * old address. This node takes its turn as well, for a cluster in which no other node answers.
  *
  * The checks go on forever and run on [executor]. A write that got lost on the way can still arrive and bring
  * back an old address.
@@ -24,7 +24,7 @@ private val logger = LoggerFactory.getLogger(OwnRegistration::class.java)
 internal class OwnRegistration(
     private val own: ClusterNode,
     private val nodes: () -> NodeList,
-    /** Stores the record through the replica of this node. */
+    /** Stores the record from this node, through its own replica or through a node that has one. */
     private val register: (ClusterNode) -> CompletableFuture<NodeList>,
     /** Asks the node with the given ID to store the record. */
     private val askNode: (String, ClusterNode) -> CompletableFuture<NodeList>,

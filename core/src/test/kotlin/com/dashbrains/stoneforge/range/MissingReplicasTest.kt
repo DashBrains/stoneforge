@@ -106,7 +106,7 @@ class MissingReplicasTest {
     private fun report(vararg holdings: RangeHolding) = locations.update("n1", holdings.toList(), emptySet(), full = true)
 
     private fun holding(range: KeyRange, members: GroupMembers, firstMembers: GroupMembers = first) =
-        RangeHolding(range, appliedIndex = 5, firstMembers, members, membersIndex = 4, leader = "n1", term = 1)
+        RangeHolding(range, firstMembers, members, membersIndex = 4, leader = "n1", term = 1)
 
     private fun members(ids: String) = ids.split(" ").toSet().let { GroupMembers(it, voting = it) }
 

@@ -43,8 +43,8 @@ class RangeAdvertisementsTest {
         source.acknowledge("n2", acks.single())
         assertEquals(ranges[1], received.rangeOf(boundary))
 
-        source.publish(ranges.map { it.copy(appliedIndex = 10) })
-        assertEquals(2, sent.size, "advancing the data alone needs no report")
+        source.publish(ranges)
+        assertEquals(2, sent.size, "nothing has changed")
 
         val newLeader = ranges.toMutableList().apply { this[0] = first().copy(leader = "n2", term = 2) }
         blocked = true
@@ -117,6 +117,6 @@ class RangeAdvertisementsTest {
     private fun holding(range: KeyRange): RangeHolding {
         val members = GroupMembers(setOf("n1", "n2", "n3"), voting = setOf("n1", "n2", "n3"))
 
-        return RangeHolding(range, appliedIndex = 1, members, members, membersIndex = 0, leader = "n1", term = 1)
+        return RangeHolding(range, members, members, membersIndex = 0, leader = "n1", term = 1)
     }
 }

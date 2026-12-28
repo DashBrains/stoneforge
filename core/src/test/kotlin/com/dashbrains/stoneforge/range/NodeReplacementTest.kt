@@ -9,6 +9,7 @@ import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeList
 import io.microraft.executor.RaftNodeExecutor
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertContains
@@ -29,6 +30,7 @@ class NodeReplacementTest {
     private val removed = mutableListOf<String>()
     private val removalFailures = ArrayDeque<StoreException>()
     private var isStopping = false
+    private var isShutDown = false
     private val problems = ArrayDeque<String>()
     private val replacement = NodeReplacement(
         nodeId = "self",
@@ -43,7 +45,10 @@ class NodeReplacementTest {
         },
         isStopping = { isStopping },
         executor = object : RaftNodeExecutor {
-            override fun execute(task: Runnable) = loop.after(0, task::run)
+            override fun execute(task: Runnable) {
+                if (isShutDown) throw RejectedExecutionException()
+                loop.after(0, task::run)
+            }
             override fun submit(task: Runnable) = execute(task)
             override fun schedule(task: Runnable, delay: Long, timeUnit: TimeUnit) = loop.after(timeUnit.toMillis(delay), task::run)
         },
@@ -302,6 +307,20 @@ class NodeReplacementTest {
         assertEquals(listOf("dead"), removed)
         val waits = listOf("cluster range: waiting for the range to be available", "cluster range: waiting to confirm the last step")
         assertEquals(waits + "removed dead from the list of nodes", updates.drop(2))
+    }
+
+    /** The callback runs inside the second call. It waits for a thread that needs the same lock. */
+    @Test
+    fun `a caller that joins during the shutdown ends the others without holding the lock`() {
+        val first = start()
+        val fromCallback = first.handle { _, _ -> CompletableFuture.runAsync(replacement::close).get(5, TimeUnit.SECONDS) }
+        isShutDown = true
+
+        val second = start()
+
+        assertIs<StoreException.Unavailable>(failureOf(first))
+        assertIs<StoreException.Unavailable>(failureOf(second))
+        assertFalse(fromCallback.isCompletedExceptionally, "the lock was held")
     }
 
     private fun start(onProgress: (String) -> Unit = {}) = replacement.start("dead", "new", onProgress)

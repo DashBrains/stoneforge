@@ -17,8 +17,8 @@ class RangeLocationsTest {
 
     @Test
     fun `older reports do not widen a range or replace newer members or leaders`() {
-        val wide = report(KeyRange.ALL, applied = 6, leader = "n1", term = 5)
-        val narrow = report(KeyRange(1, Bytes.EMPTY, left), applied = 7, leader = "n2", term = 4)
+        val wide = report(KeyRange.ALL, leader = "n1", term = 5)
+        val narrow = report(KeyRange(1, Bytes.EMPTY, left), leader = "n2", term = 4)
             .copy(members = newMembers, membersIndex = 3)
         locations.update("n2", listOf(narrow), emptySet(), full = true)
         locations.update("n1", listOf(wide), emptySet(), full = true)
@@ -29,9 +29,20 @@ class RangeLocationsTest {
     }
 
     @Test
+    fun `a range keeps its narrowest end in whatever order the reports arrive`() {
+        locations.update("n1", listOf(report(KeyRange.ALL, leader = "n1", term = 5)), emptySet(), full = true)
+        locations.update("n2", listOf(report(KeyRange(1, Bytes.EMPTY, right), leader = "n1", term = 5)), emptySet(), full = true)
+        locations.update("n3", listOf(report(KeyRange(1, Bytes.EMPTY, left), leader = "n1", term = 5)), emptySet(), full = true)
+        assertEquals(KeyRange(1, Bytes.EMPTY, left), locations[1]?.range)
+
+        locations.update("n1", listOf(report(KeyRange(1, Bytes.EMPTY, right), leader = "n1", term = 5)), emptySet(), full = true)
+        assertEquals(KeyRange(1, Bytes.EMPTY, left), locations[1]?.range)
+    }
+
+    @Test
     fun `a later start takes precedence over a stale end and does not route through a gap`() {
-        val wide = report(KeyRange.ALL, applied = 5, leader = "n1", term = 3)
-        val middle = report(KeyRange(2, left, right), applied = 8, leader = "n3", term = 2)
+        val wide = report(KeyRange.ALL, leader = "n1", term = 3)
+        val middle = report(KeyRange(2, left, right), leader = "n3", term = 2)
         locations.update("n1", listOf(wide), emptySet(), full = true)
         locations.update("n3", listOf(middle), emptySet(), full = true)
 
@@ -45,8 +56,8 @@ class RangeLocationsTest {
 
     @Test
     fun `the range with the list of nodes is known but never found by a key`() {
-        val cluster = report(KeyRange.CLUSTER, applied = 3, leader = "n2", term = 1)
-        val all = report(KeyRange.ALL, applied = 5, leader = "n1", term = 3)
+        val cluster = report(KeyRange.CLUSTER, leader = "n2", term = 1)
+        val all = report(KeyRange.ALL, leader = "n1", term = 3)
         locations.update("n1", listOf(cluster), emptySet(), full = true)
         assertNull(locations.rangeOf(Bytes.EMPTY))
 
@@ -61,8 +72,8 @@ class RangeLocationsTest {
     /** Counting it for everybody would let one range without a majority stop the balancing of all others. */
     @Test
     fun `a range without a known leader counts for its voters only`() {
-        val lost = report(KeyRange(1, Bytes.EMPTY, left), applied = 5, leader = "n1", term = 3).copy(members = newMembers, leader = null)
-        val led = report(KeyRange(2, left, null), applied = 5, leader = "n1", term = 3)
+        val lost = report(KeyRange(1, Bytes.EMPTY, left), leader = "n1", term = 3).copy(members = newMembers, leader = null)
+        val led = report(KeyRange(2, left, null), leader = "n1", term = 3)
 
         locations.update("n1", listOf(lost, led), emptySet(), full = true)
 
@@ -71,7 +82,7 @@ class RangeLocationsTest {
 
     @Test
     fun `the list stays the same object until a report changes something`() {
-        val report = report(KeyRange.ALL, applied = 5, leader = "n1", term = 3)
+        val report = report(KeyRange.ALL, leader = "n1", term = 3)
         locations.update("n1", listOf(report), emptySet(), full = true)
         val before = locations.all
 
@@ -79,6 +90,6 @@ class RangeLocationsTest {
         assertSame(before, locations.all)
     }
 
-    private fun report(range: KeyRange, applied: Long, leader: String, term: Int) =
-        RangeHolding(range, applied, firstMembers, firstMembers, membersIndex = 0, leader, term)
+    private fun report(range: KeyRange, leader: String, term: Int) =
+        RangeHolding(range, firstMembers, firstMembers, membersIndex = 0, leader, term)
 }
