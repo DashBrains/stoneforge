@@ -16,6 +16,9 @@ import java.util.concurrent.TimeUnit
 internal const val MAX_READ_BATCH_KEYS = 1_024
 internal const val MAX_READ_BATCH_KEY_BYTES = 4 * 1024 * 1024
 
+/** Overlap network round trips while giving reads under load a chance to travel together. */
+private const val MAX_RUNNING_BATCHES = 4
+
 /** The first of these [keys] that fit in one request, and at least one. */
 internal fun readKeyPrefix(keys: List<Bytes>): List<Bytes> {
     require(keys.isNotEmpty()) { "a read needs at least one key" }
@@ -38,8 +41,8 @@ internal fun readKeyPrefix(keys: List<Bytes>): List<Bytes> {
 /**
  * Groups reads of single keys on one connection with one consistency.
  *
- * A read leaves at once if no other one is on its way. Reads that arrive before the answer leave
- * together after it. More requests at a time gave fewer reads per second in benchmarks.
+ * A read leaves at once while fewer than [MAX_RUNNING_BATCHES] batches run. Later reads wait for one
+ * of them to end and then leave together.
  *
  * [send] returns the values of a prefix of the keys, or `null` while there is no connection.
  */
@@ -51,7 +54,7 @@ internal class ReadBatcher(
     private val lock = Any()
     private val waiting = ArrayDeque<Read>()
 
-    /** One batch, or the parts of a batch whose answer ended early. */
+    /** The parts of a batch whose answer ended early can bring this above [MAX_RUNNING_BATCHES]. */
     private val running = mutableSetOf<Batch>()
     private var closed = false
     private var watchedDeadline: Deadline? = null
@@ -90,7 +93,7 @@ internal class ReadBatcher(
     }
 
     private fun takeBatch(): Batch? {
-        if (waiting.isEmpty() || running.isNotEmpty()) return null
+        if (waiting.isEmpty() || running.size >= MAX_RUNNING_BATCHES) return null
 
         val first = waiting.removeFirst()
         val reads = mutableListOf(first)

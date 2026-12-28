@@ -4,7 +4,10 @@ import io.microraft.exception.LaggingCommitIndexException
 import java.time.Duration
 import java.util.Random
 
-/** How long the newest check may go without an answer before the next one starts. */
+/** Overlap round trips while bounding the number of queries sent to the leader under load. */
+private const val MAX_RUNNING_CHECKS = 4
+
+/** How many ticks a check occupies a slot while the leader has not answered. */
 private const val ANSWER_TICKS = 10
 
 /** Keep this short. MicroRaft holds on to a wait until its time is over, even if the log got there long before. */
@@ -16,7 +19,10 @@ internal interface WaitingRead {
     /** The data now holds every write that was acknowledged before the read joined. The read no longer waits. */
     fun onCurrent()
 
-    /** A check that the read could have used failed. The read still waits, and hears of no further failure. */
+    /**
+     * A check that the read could have used failed, and no other one that runs can serve it. The read
+     * still waits, and hears of no further failure.
+     */
     fun onCheckFailed()
 }
 
@@ -40,16 +46,19 @@ internal class LeaderChecks(
     /** The reads in the order they joined, each with the number of the first check that it may use. */
     private val waiting = LinkedHashMap<WaitingRead, Long>()
 
+    /** Those of the [waiting] reads that have not heard of a failed check. */
+    private val hopeful = LinkedHashMap<WaitingRead, Long>()
+
     /** By the ID of the request. A late answer still counts, or a slow leader would never serve a read. */
     private val unanswered = mutableMapOf<Long, Check>()
 
     /** The answers that this node's log has not reached yet. Later ones have a higher number and a higher index. */
     private val answered = ArrayDeque<Answer>()
 
-    private var newestId = 0L
     private var newestNumber = 0L
+    private var tick = 0L
 
-    /** The highest number of a failed check. The reads that could have used it know. */
+    /** The highest number of a failed check. */
     private var failedNumber = 0L
     private var isAwaitingLog = false
 
@@ -57,39 +66,38 @@ internal class LeaderChecks(
     var lastFailure: Throwable? = null
         private set
 
-    /** The newest check, while it has no answer. */
-    private val running: Check? get() = unanswered[newestId]
-
     private val newestAnswer: Long get() = answered.lastOrNull()?.number ?: 0
 
     fun join(read: WaitingRead) {
         waiting[read] = newestNumber + 1
+        hopeful[read] = newestNumber + 1
         checkForNewReads()
     }
 
     /** Ends the wait of a [read] that needs no answer anymore. */
     fun leave(read: WaitingRead) {
+        val wasFirst = waiting.firstEntry()?.key === read
         waiting.remove(read)
-        if (waiting.isEmpty()) dropUnused()
+        hopeful.remove(read)
+        if (wasFirst) dropUnused()
     }
 
     fun onTick() {
+        tick++
         dropUnused()
-        val newest = running
-        newest?.let { it.ticks++ }
-        val isAnswerLikely = newest != null && newest.ticks < ANSWER_TICKS && newest.leader == raft.leaderId
-        val needsAnswer = (waiting.lastEntry()?.value ?: 0) > newestAnswer
 
-        if (needsAnswer && !isAnswerLikely) startCheck()
+        val needed = waiting.lastEntry()?.value ?: return
+        if (needed > newestAnswer) tryStartCheck(needed)
     }
 
     /** Takes the leader's answer to the request [id]. The network can repeat it, and only the first one counts. */
     fun onIndex(id: Long, index: Long) {
         val check = unanswered.remove(id) ?: return
-        lastFailure = null
+        if (check.number >= failedNumber) lastFailure = null
 
         // The reads of older checks may use this answer as well.
         unanswered.values.removeIf { it.number < check.number }
+        // A later check can reach the leader first and come back with a lower index.
         while (answered.isNotEmpty() && answered.last().index >= index) answered.removeLast()
         answered += Answer(check.number, index)
 
@@ -104,15 +112,17 @@ internal class LeaderChecks(
 
     /** Reads that a failed check could have served wait for the next tick instead, so that failures cannot cause a busy loop. */
     private fun checkForNewReads() {
-        val hasNewReads = (waiting.lastEntry()?.value ?: 0) > newestNumber
-        if (hasNewReads && running == null) startCheck()
+        val needed = waiting.lastEntry()?.value ?: return
+        if (needed > newestNumber) tryStartCheck(needed)
     }
 
-    private fun startCheck() {
-        val id = random.nextLong()
+    private fun tryStartCheck(needed: Long) {
+        val running = unanswered.values.filter { it.isRunning }
+        if (running.size >= MAX_RUNNING_CHECKS || running.any { it.number >= needed }) return
+
         val leader = raft.leaderId
-        newestId = id
-        unanswered[id] = Check(++newestNumber, leader)
+        val id = random.nextLong()
+        unanswered[id] = Check(++newestNumber, leader, raft.termNumber, expiresAt = tick + ANSWER_TICKS)
 
         when (leader) {
             null -> onFailure(id)
@@ -129,7 +139,11 @@ internal class LeaderChecks(
         while (answered.isNotEmpty() && answered.first().index <= applied) servedNumber = answered.removeFirst().number
 
         val served = waiting.entries.takeWhile { it.value <= servedNumber }.map { it.key }
-        served.forEach(waiting::remove)
+        for (read in served) {
+            waiting.remove(read)
+            hopeful.remove(read)
+        }
+        if (served.isNotEmpty()) dropUnused()
 
         // The next request can travel while the reads run.
         checkForNewReads()
@@ -157,18 +171,24 @@ internal class LeaderChecks(
         }
     }
 
-    /** Tells the reads that wait for check [number] or an older one, unless they have an answer or already know. */
+    /** Tells the reads that check [number] could have served, unless an answer or a running check can serve them. */
     private fun fail(number: Long, cause: Throwable?) {
-        lastFailure = cause
-        val knownNumber = maxOf(newestAnswer, failedNumber)
-        failedNumber = maxOf(failedNumber, number)
+        if (number >= failedNumber) {
+            lastFailure = cause
+            failedNumber = number
+        }
 
-        // From the end, because without a leader every new read fails a check while many old ones wait.
-        waiting.sequencedEntrySet().reversed()
-            .takeWhile { it.value > knownNumber }
+        val newestRunning = unanswered.values.filter { it.isRunning }.maxOfOrNull { it.number } ?: 0
+        val newestUseful = maxOf(newestAnswer, newestRunning)
+
+        // From the end, because many old reads can wait for a check that still runs.
+        val disappointed = hopeful.sequencedEntrySet().reversed()
+            .takeWhile { it.value > newestUseful }
             .filter { it.value <= number }
             .map { it.key }
-            .forEach(WaitingRead::onCheckFailed)
+
+        disappointed.forEach(hopeful::remove)
+        disappointed.forEach(WaitingRead::onCheckFailed)
     }
 
     /** Forgets the checks that are older than what every waiting read needs. */
@@ -179,9 +199,11 @@ internal class LeaderChecks(
         while (answered.isNotEmpty() && answered.first().number < firstNeeded) answered.removeFirst()
     }
 
-    private class Check(val number: Long, val leader: String?) {
-        var ticks = 0
-    }
+    /** A late answer still counts, but the check gives up its slot on timeout and when the leader or the term changes. */
+    private val Check.isRunning: Boolean
+        get() = expiresAt > tick && leader == raft.leaderId && term == raft.termNumber
+
+    private class Check(val number: Long, val leader: String?, val term: Int, val expiresAt: Long)
 
     private class Answer(val number: Long, val index: Long)
 }

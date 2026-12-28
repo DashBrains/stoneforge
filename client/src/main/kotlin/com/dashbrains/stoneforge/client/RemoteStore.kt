@@ -24,7 +24,7 @@ private const val RETRY_DELAY_MILLIS = 50L
 
 /**
  * A server needs about a second before it answers a best-effort read from its own data. The read can
- * wait as long before that, until the request before it is answered.
+ * also spend time in the queue if all batch slots are in use.
  */
 private const val MIN_READ_ATTEMPT_MILLIS = 2_500L
 
