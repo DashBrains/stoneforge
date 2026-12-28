@@ -108,7 +108,7 @@ class NodeReplicasTest {
         NodeDatabase.open(directory.resolve("data")).use { database ->
             val other = identity.copy(splitKeys = identity.splitKeys.drop(1))
             val runtime = RangeRuntime(RangeExecutors("test").forRouting(), System::nanoTime, Random())
-            assertFailsWith<IllegalStateException> { NodeReplicas.open(other, database, runtime) { range, _ -> error("it opened range ${range.id}") } }
+            assertFailsWith<IllegalStateException> { NodeReplicas.open(other, database, runtime) { range, _, _ -> error("it opened range ${range.id}") } }
         }
     }
 
@@ -160,15 +160,15 @@ class NodeReplicasTest {
 
         NodeDatabase.open(directory.resolve("data")).use { database ->
             val runtime = RangeRuntime(executors.forRouting(), System::nanoTime, Random())
-            val replicas = NodeReplicas.open(NodeIdentity("n1", setOf("n2"), emptyList()), database, runtime) { range, onRangesAdded ->
+            val replicas = NodeReplicas.open(NodeIdentity("n1", setOf("n2"), emptyList()), database, runtime) { range, onRangesAdded, _ ->
                 isOpening.countDown()
                 goOn.await(20, TimeUnit.SECONDS)
                 val own = ReplicaRuntime(executors.forRange(range), ReplicaTransport { _, _ -> null }, Clock.systemUTC(), Random())
                 Replica.open(ReplicaConfig("n1", emptySet(), range), database, own, onRangesAdded).also(added::complete)
             }
             replicas.start().get(10, TimeUnit.SECONDS)
-            val founder = GroupMembers(setOf("n2"), voting = setOf("n2"))
-            val withNew = GroupMembers(setOf("n1", "n2"), voting = setOf("n2"))
+            val founder = GroupMembers.first(setOf("n2"), voting = setOf("n2"))
+            val withNew = GroupMembers.first(setOf("n1", "n2"), voting = setOf("n2"))
             val report = RangeHolding(KeyRange.ALL, founder, withNew, 1, "n2", 1)
             replicas.receive("n2", NodeMessage.Holdings(incarnation = 1, revision = 1, part = 0, parts = 1, full = true, listOf(report))) {}
             assertTrue(isOpening.await(10, TimeUnit.SECONDS), "the node did not add the range")

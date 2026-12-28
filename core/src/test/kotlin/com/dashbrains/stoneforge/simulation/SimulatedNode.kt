@@ -6,6 +6,7 @@ import com.dashbrains.stoneforge.raft.PeerStream
 import com.dashbrains.stoneforge.raft.Replica
 import com.dashbrains.stoneforge.range.LeaderBalancer
 import com.dashbrains.stoneforge.range.NodeReplicas
+import com.dashbrains.stoneforge.range.RangeMoves
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import io.microraft.executor.RaftNodeExecutor
@@ -50,6 +51,21 @@ internal class SimulatedNode(
         override fun schedule(task: Runnable, delay: Long, timeUnit: TimeUnit) = runLater(timeUnit.toMillis(delay), task)
     }
 
+    val moves = RangeMoves(
+        nodes = { membership.nodes },
+        advance = { rangeId, plan -> replicas.advance(rangeId, plan) },
+        problemWith = { target ->
+            when {
+                membership.nodes[target]?.isRemoved == true -> CompletableFuture.failedFuture(IllegalArgumentException("$target was removed"))
+                cluster.node(target)?.isRunning != true -> CompletableFuture.completedFuture("$target does not answer")
+                else -> CompletableFuture.completedFuture(null)
+            }
+        },
+        isStopping = { !alive || replicas.isStopping },
+        executor = executor,
+        clock = cluster.loop.clock,
+    )
+
     /** Whether the node answers a weak read of the [key] from its own data. Otherwise it has to ask another node. */
     fun servesItself(key: Bytes): Boolean = replicas.all.any { key in it.range && it.canServe }
 
@@ -60,6 +76,7 @@ internal class SimulatedNode(
     fun stop() {
         balancer?.close()
         alive = false
+        moves.close()
         disk?.close()
     }
 

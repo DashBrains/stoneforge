@@ -11,6 +11,7 @@ internal object ReceivedDataCodec {
     fun encode(received: SnapshotContent.ReceivedData): ReceivedDataRecord {
         val record = ReceivedDataRecord.newBuilder().setAppliedIndex(received.appliedIndex)
         received.fileName?.let(record::setFile)
+        received.cutAt?.let { record.setCutAt(it.toByteString()) }
 
         for (range in received.following) {
             val following = ReceivedRangeRecord.newBuilder()
@@ -37,5 +38,6 @@ internal object ReceivedDataCodec {
                 firstMembers = if (it.hasFirstMembers()) GroupMembers.of(it.firstMembers) else null,
             )
         },
+        cutAt = if (record.hasCutAt()) record.cutAt.toBytes() else null,
     )
 }

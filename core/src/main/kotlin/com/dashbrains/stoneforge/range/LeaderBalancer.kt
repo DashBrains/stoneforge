@@ -26,10 +26,14 @@ private val logger = LoggerFactory.getLogger(LeaderBalancer::class.java)
  * Only a voter can lead a range, and the ranges have different voters. A node therefore compares itself only
  * with the voters of the ranges that it leads. It can still pass its surplus on to others, one node at a time.
  *
+ * It leaves a range alone that has more than [voterCount] voters. One of them is about to leave and has just handed the range over, or
+ * will do so soon.
+ *
  * Everything except [close] runs on [executor].
  */
 internal class LeaderBalancer(
     private val nodeId: String,
+    private val voterCount: Int,
     private val replicas: () -> List<Replica>,
     private val locations: RangeLocations,
     private val executor: RaftNodeExecutor,
@@ -85,7 +89,7 @@ internal class LeaderBalancer(
         if (ownRanges.isEmpty()) return
 
         val counts = locations.leaderCounts()
-        val ownRangesByVoter = ownRanges.flatMap { range -> (range.committedMembers.voting - nodeId).map { it to range } }.groupBy({ it.first }, { it.second })
+        val ownRangesByVoter = ownRanges.filter { it.committedMembers.voting.size <= voterCount }.flatMap { range -> (range.committedMembers.votingNodeIds - nodeId).map { it to range } }.groupBy({ it.first }, { it.second })
         val otherCounts = ownRangesByVoter.keys.shuffled(random).associateWith { counts[it] ?: 0 }
         val target = leadershipTargets(ownRanges.size, otherCounts)
             .firstOrNull { clock.millis() >= (retryAfter[it] ?: Long.MIN_VALUE) } ?: return

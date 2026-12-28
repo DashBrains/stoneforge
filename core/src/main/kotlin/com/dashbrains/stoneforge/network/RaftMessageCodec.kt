@@ -10,9 +10,9 @@ import com.dashbrains.stoneforge.network.proto.SnapshotRequest
 import com.dashbrains.stoneforge.network.proto.SnapshotResponse
 import com.dashbrains.stoneforge.raft.LogOperation
 import com.dashbrains.stoneforge.raft.LogRecordCodec
-import com.dashbrains.stoneforge.raft.NodeId
+import com.dashbrains.stoneforge.raft.ReplicaId
 import com.dashbrains.stoneforge.raft.SnapshotContent
-import com.dashbrains.stoneforge.raft.nodeId
+import com.dashbrains.stoneforge.raft.asReplica
 import com.dashbrains.stoneforge.raft.raftGroupId
 import com.dashbrains.stoneforge.raft.toRecord
 import com.dashbrains.stoneforge.raft.toView
@@ -36,8 +36,11 @@ internal object RaftMessageCodec {
 
     private val models = DefaultRaftModelFactory()
 
-    fun encode(message: RaftMessage): RaftContent {
-        val encoded = RaftContent.newBuilder().setTerm(message.term)
+    fun encode(message: RaftMessage, receiver: Long): RaftContent {
+        val encoded = RaftContent.newBuilder()
+            .setTerm(message.term)
+            .setSenderNumber(message.sender.asReplica.number)
+            .setReceiverNumber(receiver)
 
         when (message) {
             is AppendEntriesRequest -> encoded.setAppendRequest(encodeAppend(message))
@@ -76,7 +79,7 @@ internal object RaftMessageCodec {
 
     fun decode(from: String, rangeId: Long, content: RaftContent): RaftMessage {
         val groupId = raftGroupId(rangeId)
-        val sender = NodeId(from)
+        val sender = ReplicaId(from, content.senderNumber)
         val term = content.term
 
         return when (content.messageCase) {
@@ -156,7 +159,7 @@ internal object RaftMessageCodec {
         .setQuerySequenceNumber(request.querySequenceNumber)
         .setFlowControlSequenceNumber(request.flowControlSequenceNumber)
 
-    private fun decodeAppend(groupId: String, sender: NodeId, term: Int, request: AppendRequest): AppendEntriesRequest {
+    private fun decodeAppend(groupId: String, sender: ReplicaId, term: Int, request: AppendRequest): AppendEntriesRequest {
         val entries = request.entriesList.mapIndexed { position, record ->
             val entry = try {
                 LogRecordCodec.decodeAndKeep(record.toByteArray())
@@ -190,13 +193,13 @@ internal object RaftMessageCodec {
         .setSnapshotIndex(request.snapshotIndex)
         .setChunkCount(request.totalSnapshotChunkCount)
         .setHasChunk(request.snapshotChunk != null)
-        .addAllSnapshottedMembers(request.snapshottedMembers.map { it.nodeId })
+        .addAllSnapshottedMembers(request.snapshottedMembers.map { it.asReplica.toRecord() })
         .setMembers(request.groupMembersView.toRecord())
         .setMembersIndex(request.groupMembersView.logIndex)
         .setQuerySequenceNumber(request.querySequenceNumber)
         .setFlowControlSequenceNumber(request.flowControlSequenceNumber)
 
-    private fun decodeSnapshot(groupId: String, sender: NodeId, term: Int, request: SnapshotRequest): InstallSnapshotRequest {
+    private fun decodeSnapshot(groupId: String, sender: ReplicaId, term: Int, request: SnapshotRequest): InstallSnapshotRequest {
         val members = request.members.toView(request.membersIndex)
         val chunk = if (request.hasChunk) {
             models.createSnapshotChunkBuilder()
@@ -220,7 +223,7 @@ internal object RaftMessageCodec {
             .setSnapshotIndex(request.snapshotIndex)
             .setTotalSnapshotChunkCount(request.chunkCount)
             .setSnapshotChunk(chunk)
-            .setSnapshottedMembers(request.snapshottedMembersList.map(::NodeId))
+            .setSnapshottedMembers(request.snapshottedMembersList.map(ReplicaId::of))
             .setGroupMembersView(members)
             .setQuerySequenceNumber(request.querySequenceNumber)
             .setFlowControlSequenceNumber(request.flowControlSequenceNumber)

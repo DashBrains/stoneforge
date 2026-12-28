@@ -76,7 +76,7 @@ internal class PeerService(
         }
     }
 
-    override fun deliverTogether(responses: StreamObserver<SendResponse>): StreamObserver<PeerEnvelope> {
+    override fun deliverToReplicas(responses: StreamObserver<SendResponse>): StreamObserver<PeerEnvelope> {
         val stream = responses as ServerCallStreamObserver<SendResponse>
         stream.disableAutoRequest()
         stream.request(1)

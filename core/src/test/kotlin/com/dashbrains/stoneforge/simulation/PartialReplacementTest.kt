@@ -2,8 +2,8 @@ package com.dashbrains.stoneforge.simulation
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.WriteResult
+import com.dashbrains.stoneforge.raft.MembersStep
 import com.dashbrains.stoneforge.raft.Replacement
-import com.dashbrains.stoneforge.raft.ReplacementStep
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.storage.KeyRange
 import org.junit.jupiter.api.io.TempDir
@@ -52,7 +52,7 @@ class PartialReplacementTest {
         replacement.hostIds = { listOf("n4") }
         val last = cluster.ranges.single().id
         replacement.afterStep = { rangeId, step ->
-            if (rangeId == last && step is ReplacementStep.Promote) cluster.network.silentRanges = setOf(KeyRange.CLUSTER.id)
+            if (rangeId == last && step is MembersStep.Promote) cluster.network.silentRanges = setOf(KeyRange.CLUSTER.id)
         }
         replacement.start()
         cluster.loop.runFor(25_000)
@@ -129,14 +129,14 @@ class PartialReplacementTest {
         cluster.join(NEW_NODE)
         val new = cluster.runningNode(NEW_NODE)
         cluster.network.dropMessage = { _, to, _, message -> to == NEW_NODE && message is ReplicaMessage.Data }
-        assertEquals(ReplacementStep.AddLearner(NEW_NODE), cluster.step(range.id, dead))
+        assertEquals(MembersStep.AddLearner(NEW_NODE), cluster.step(range.id, dead))
         assertTrue(cluster.loop.runUntil(5_000) { new.held.isNotEmpty() })
         assertEquals(null, new.held.single().range.end)
 
         cluster.awaitCall { it.store.split(bytes("m")) }
         val upper = cluster.awaitRangeAt("m")
         // It is a member of the upper half from the start, like of the range that was cut.
-        assertIs<ReplacementStep.Wait>(cluster.step(upper, dead))
+        assertIs<MembersStep.Wait>(cluster.step(upper, dead))
         cluster.loop.runFor(3_000)
         assertEquals(listOf(range.id), new.held.map { it.range.id }, "the new node opened a range over the keys of another one")
 
@@ -169,7 +169,7 @@ class PartialReplacementTest {
 
         val write = new.store.put(key, bytes("late"))
         assertTrue(cluster.loop.runUntil(1_000) { hasAnswered })
-        assertEquals(ReplacementStep.AddLearner(NEW_NODE), cluster.step(range.id, dead))
+        assertEquals(MembersStep.AddLearner(NEW_NODE), cluster.step(range.id, dead))
         assertTrue(cluster.loop.runUntil(4_500) { new.held.any { it.range.id == range.id && it.canServe } }, "the range did not come in time")
         assertFalse(write.isDone)
 
@@ -194,14 +194,14 @@ class PartialReplacementTest {
     /** Takes all steps in one range and leaves the others alone. */
     private fun SimulatedCluster.replaceIn(rangeId: Long, dead: String) {
         repeat(200) {
-            if (step(rangeId, dead) is ReplacementStep.Done) return
+            if (step(rangeId, dead) is MembersStep.Done) return
             loop.runFor(200)
         }
 
         error("the range is not complete")
     }
 
-    private fun SimulatedCluster.step(rangeId: Long, dead: String): ReplacementStep =
+    private fun SimulatedCluster.step(rangeId: Long, dead: String): MembersStep =
         awaitCall { it.replicas.advance(rangeId, Replacement(dead, NEW_NODE)) }
 
     /** Returns the ID of the range that starts at [key] once every node knows it. */

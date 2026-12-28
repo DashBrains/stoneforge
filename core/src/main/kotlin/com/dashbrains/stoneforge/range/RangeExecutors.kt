@@ -37,8 +37,15 @@ internal class RangeExecutors(private val nodeId: String) {
     /** Whether the caller is a task of this node, or a callback that one of its tasks completed. */
     val isCurrentThread: Boolean get() = executors.any { it.isCurrentThread }
 
-    /** Returns a new executor. Call this once for each range. */
+    /** Returns a new executor. Call this once for each replica. */
     fun forRange(range: KeyRange): RaftNodeExecutor = RangeExecutor("stoneforge-$nodeId-range-${range.label}").also(executors::add)
+
+    /** Ends an executor from [forRange] after the tasks that it already has. None of them may use the database anymore. */
+    fun release(executor: RaftNodeExecutor) {
+        val released = executor as RangeExecutor
+        executors -= released
+        released.thread.shutdown()
+    }
 
     /** Returns the one executor for work that belongs to no single range. */
     fun forUpkeep(): RaftNodeExecutor = upkeep

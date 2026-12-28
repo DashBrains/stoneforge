@@ -98,13 +98,14 @@ internal class RemoteReads(
                 sent.mapNotNullTo(attempted) { unanswered[it]?.target }
             }
 
-            val members = location.members
+            val members = location.members.nodeIds
+            val voters = location.members.votingNodeIds
             // In random order, so that the nodes without a copy do not all ask the same one.
-            val holders = (members.all intersect locations.holdersOf(rangeId)).shuffled(random) + members.all
+            val holders = (members intersect locations.holdersOf(rangeId)).shuffled(random) + members
             val candidates = when (consistency) {
-                Consistency.STRONG -> listOfNotNull(location.leader) + members.voting
+                Consistency.STRONG -> listOfNotNull(location.leader) + voters
                 Consistency.EVENTUAL -> holders
-                Consistency.BEST_EFFORT -> if (fallback) holders else listOfNotNull(location.leader) + members.voting
+                Consistency.BEST_EFFORT -> if (fallback) holders else listOfNotNull(location.leader) + voters
             }
             for (target in candidates) {
                 if (target == nodeId || !attempted.add(target)) continue

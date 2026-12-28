@@ -36,9 +36,10 @@ message MembersChangeRecord {
   }
 
   MembersRecord members = 1;
-  // The node that the change is about.
+  // The replica that the change is about.
   string node_id = 2;
   Kind kind = 3;
+  uint64 number = 4;
 }
 
 message WriteRecord {
@@ -60,7 +61,9 @@ message MutationRecord {
 
 message TermRecord {
   uint32 term = 1;
+  // The replica that got the vote.
   optional string voted_for = 2;
+  uint64 voted_for_number = 3;
 }
 
 // Says whose data this is. A node writes it before anything else. A node that joins a cluster first writes it
@@ -125,16 +128,35 @@ message RangeRecord {
   bytes start = 1;
   // The first key after the range. Absent for the last range.
   optional bytes end = 2;
-  // Nobody may use the data. Either it is a mixture of old and received data, because a crash interrupted its
-  // replacement, which the next start repeats. Or this node became a member of the range later and has not received any yet.
+  // The data is a mixture of old and received data, because a crash interrupted its replacement. Nobody may use it
+  // until the next start has repeated that.
   bool half_replaced = 3;
+  // This node became a member of the range later and has not received any data yet.
+  bool awaits_first_data = 4;
+  // The number of this node's replica. See ReplicaRecord.
+  uint64 replica_number = 5;
+}
+
+// The highest number of a replica of one range that this node had and deleted. The key holds the ID of the range.
+// It stays forever, so that a late report cannot make the node create the same replica again.
+message RemovedReplicaRecord {
+  uint64 number = 1;
+}
+
+// One member of a range. A node that leaves a range and comes back gets a higher number, because its new replica
+// remembers nothing of what the earlier one has confirmed.
+message ReplicaRecord {
+  string node_id = 1;
+  // 0 for the members that a range starts with. Those that join later get one that the range has not used before.
+  uint64 number = 2;
+  // The others only receive the log.
+  bool is_voting = 3;
 }
 
 message MembersRecord {
-  repeated string members = 1;
-  repeated string voting_members = 2;
-  // The addresses of the members, before the cluster kept a list of its nodes.
-  reserved 3;
+  // The IDs of the nodes, before members had numbers, and the addresses, before the cluster kept a list of its nodes.
+  reserved 1, 2, 3;
+  repeated ReplicaRecord replicas = 4;
 }
 
 // Says that the log up to an index is replaced by the applied data. The key holds the index.
@@ -153,6 +175,9 @@ message ReceivedDataRecord {
   // The ranges that splits have cut off since this node last applied an entry of the range. The
   // first one starts where the data above ends.
   repeated ReceivedRangeRecord following = 3;
+  // Where the data ends if the sender did not hold the range that follows. This node then gives up the keys from there on,
+  // and gets that range from its own members. Absent if the data covers all keys that this node had.
+  optional bytes cut_at = 4;
 }
 
 // A range that this node gets together with the data of the range it was cut from. It ends where the

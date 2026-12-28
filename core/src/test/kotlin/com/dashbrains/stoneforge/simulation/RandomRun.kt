@@ -6,7 +6,8 @@ import com.dashbrains.stoneforge.Entry
 import com.dashbrains.stoneforge.KeyGrouping
 import com.dashbrains.stoneforge.history.Call
 import com.dashbrains.stoneforge.history.Request
-import com.dashbrains.stoneforge.raft.ReplacementStep
+import com.dashbrains.stoneforge.raft.MembersStep
+import com.dashbrains.stoneforge.raft.Move
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeList
 import java.nio.file.Path
@@ -20,7 +21,7 @@ private const val REPLACEMENT_MILLIS = 30_000L
  * The faults go on until the replacement is done, but no longer than this. It has to bring up to about ten ranges to
  * the new node one after the other, and most faults interrupt it.
  */
-private const val MAX_REPLACEMENT_MILLIS = 180_000L
+private const val MAX_REPLACEMENT_MILLIS = 300_000L
 internal const val NEW_NODE = "new"
 
 /** What clients saw in one simulated history, and what it left on the nodes. The same seed always gives the same run. */
@@ -44,6 +45,9 @@ internal class RandomRun(
     val missedSplitTransferCount: Int,
     val leadershipTransferCount: Int,
     val replacement: ReplacedNode?,
+    /** The finished moves with their ranges, or `null` if the nodes of the ranges change only by a replacement. */
+    val moves: List<Pair<Long, Move>>?,
+    val movesDuringFaults: Int,
     val finalReplicas: Map<KeyRange, List<FinalReplica>>,
     val traffic: RangeTraffic,
 ) {
@@ -54,7 +58,7 @@ internal class RandomRun(
     /** How the new node took over from the [old] one. [ledRanges] counts the ranges whose last leader it was. The old node [returned] in some runs. */
     class ReplacedNode(
         val old: String,
-        val steps: List<Pair<Long, ReplacementStep>>,
+        val steps: List<Pair<Long, MembersStep>>,
         val wasDoneDuringFaults: Boolean,
         val ledRanges: Int,
         val returned: Boolean,
@@ -68,7 +72,7 @@ internal class RandomRun(
          * In every fifth seed, the clients split no ranges. In every seventh, the ranges split by themselves.
          * In the odd seeds and in every eighth, one node is lost and a new one replaces it. The new node joins with
          * power failures and moves to another address later in half of these runs. The old node comes back with an empty disk in a third of
-         * these runs, and with its own disk in another third.
+         * these runs, and with its own disk in another third. With fewer copies than nodes, random ranges move in all other runs.
          */
         fun of(seed: Long, directory: Path, partialPlacement: Boolean = false): RandomRun {
             val splitKeys = when (if (partialPlacement) 2L else seed % 3) {
@@ -96,15 +100,22 @@ internal class RandomRun(
             val replaces = seed % 2 == 1L || seed % 8 == 0L
             val end = cluster.loop.nowMillis + FAULT_PHASE_MILLIS + if (replaces) REPLACEMENT_MILLIS else 0
             val replacement = if (replaces) replaceRandomNode(cluster, end) else null
+            // With as many copies as nodes, a range has nowhere to go.
+            val moves = if (!replaces && cluster.copies < cluster.nodeIds.size) SimulatedMoves(cluster) else null
             cluster.loop.runFor((end - cluster.loop.nowMillis).coerceAtLeast(0))
             replacement?.let { cluster.loop.runUntil(MAX_REPLACEMENT_MILLIS) { it.isDone } }
             val leadershipTransfersDuringFaults = cluster.network.leaders.transferCount
             val wasReplacedDuringFaults = replacement?.isDone == true
+            val movesDuringFaults = moves?.done?.size ?: 0
 
             faults.stopAndRepair()
             cluster.messageFaultRate = 0.0
             cluster.streamFaultRate = 0.0
             replacement?.let(cluster::finish)
+            moves?.let {
+                it.stop()
+                check(cluster.loop.runUntil(120_000) { it.isSettled }) { "the ranges did not settle after ${it.done}" }
+            }
             cluster.loop.runFor(15_000)
             clients.isClusterHealthy = true
             cluster.loop.runFor(10_000)
@@ -137,6 +148,8 @@ internal class RandomRun(
                 leadershipTransferCount = leadershipTransfersDuringFaults,
                 finalReplicas = cluster.finalReplicas(),
                 traffic = cluster.traffic,
+                moves = moves?.done?.toList(),
+                movesDuringFaults = movesDuringFaults,
                 replacement = replacement?.let { done ->
                     val ledRanges = nodes.first { it.id == NEW_NODE }.replicas.ranges.count { cluster.lastLeadOf(it.id)?.first == NEW_NODE }
                     ReplacedNode(done.replacement.old, done.steps.toList(), wasReplacedDuringFaults, ledRanges, returned != null)

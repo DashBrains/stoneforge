@@ -16,7 +16,7 @@ internal fun deliverToPeer(address: InetSocketAddress, envelope: PeerEnvelope): 
 
     try {
         val requests = PeerGrpc.newStub(channel).withWaitForReady().withDeadlineAfter(10, TimeUnit.SECONDS)
-            .deliverTogether(object : StreamObserver<SendResponse> {
+            .deliverToReplicas(object : StreamObserver<SendResponse> {
                 override fun onNext(response: SendResponse) {
                     result.complete(response.refusal)
                 }

@@ -2,7 +2,7 @@ package com.dashbrains.stoneforge.range
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.StoreException
-import com.dashbrains.stoneforge.raft.ReplacementStep
+import com.dashbrains.stoneforge.raft.MembersStep
 import com.dashbrains.stoneforge.simulation.EventLoop
 import com.dashbrains.stoneforge.storage.ClusterNode
 import com.dashbrains.stoneforge.storage.KeyRange
@@ -57,15 +57,15 @@ class NodeReplacementTest {
 
     @Test
     fun `waits before repeating each transient answer and reports only changes`() {
-        first.answer(ReplacementStep.Wait("new does not have the data yet"))
-        first.answer(ReplacementStep.Wait("new does not have the data yet"))
+        first.answer(MembersStep.Wait("new does not have the data yet"))
+        first.answer(MembersStep.Wait("new does not have the data yet"))
         first.fail(StoreException.Unavailable())
         first.fail(StoreException.Unavailable())
         first.fail(StoreException.OutcomeUnknown())
-        first.answer(ReplacementStep.Wait("only one voter answers"))
-        first.answer(ReplacementStep.AddLearner("new"))
-        first.answer(ReplacementStep.Remove("dead"))
-        first.answer(ReplacementStep.Promote("new"))
+        first.answer(MembersStep.Wait("only one voter answers"))
+        first.answer(MembersStep.AddLearner("new"))
+        first.answer(MembersStep.Remove("dead"))
+        first.answer(MembersStep.Promote("new"))
         val updates = mutableListOf<String>()
         val result = start {
             updates += it
@@ -101,7 +101,7 @@ class NodeReplacementTest {
 
     @Test
     fun `a refused step ends the replacement with its reason`() {
-        first.answer(ReplacementStep.Refused("both nodes already vote"))
+        first.answer(MembersStep.Refused("both nodes already vote"))
         val result = start()
         loop.runFor(1_000)
 
@@ -115,7 +115,7 @@ class NodeReplacementTest {
         val later = FakeRange(KeyRange(2, Bytes.ofUtf8("z"), null))
         val split = FakeRange(KeyRange(90, Bytes.ofUtf8("m"), later.range.start))
         val updates = mutableListOf<String>()
-        first.answer(ReplacementStep.Done(end = split.range.start))
+        first.answer(MembersStep.Done(end = split.range.start))
         ranges = listOf(cluster, first, later)
 
         val result = start { updates += it }
@@ -154,12 +154,12 @@ class NodeReplacementTest {
     @Test
     fun `a range that is split after it was finished leaves no gap`() {
         val middle = FakeRange(KeyRange(2, Bytes.ofUtf8("g"), Bytes.ofUtf8("m")))
-        val inFlight = CompletableFuture<ReplacementStep>()
+        val inFlight = CompletableFuture<MembersStep>()
         middle.steps += inFlight
         ranges = listOf(cluster, first, middle)
         val result = start()
         loop.runFor(1_000)
-        inFlight.complete(ReplacementStep.Done(middle.range.end))
+        inFlight.complete(MembersStep.Done(middle.range.end))
         loop.runFor(0)
 
         result.join()
@@ -167,14 +167,14 @@ class NodeReplacementTest {
 
     @Test
     fun `cancellation stops after the current step and a later call can continue`() {
-        val inFlight = CompletableFuture<ReplacementStep>()
+        val inFlight = CompletableFuture<MembersStep>()
         first.steps += inFlight
         val result = start()
         loop.runFor(0)
         assertTrue(result.cancel(false))
         assertFalse(inFlight.isCancelled)
 
-        inFlight.complete(ReplacementStep.AddLearner("new"))
+        inFlight.complete(MembersStep.AddLearner("new"))
         loop.runFor(1_000)
         assertEquals(listOf(1L), calls)
 
@@ -186,7 +186,7 @@ class NodeReplacementTest {
 
     @Test
     fun `close fails the replacement even while a step is still in flight`() {
-        val inFlight = CompletableFuture<ReplacementStep>()
+        val inFlight = CompletableFuture<MembersStep>()
         first.steps += inFlight
         val result = start()
         loop.runFor(0)
@@ -195,14 +195,14 @@ class NodeReplacementTest {
         assertIs<StoreException.Unavailable>(failureOf(result))
         assertIs<StoreException.Unavailable>(failureOf(start()))
 
-        inFlight.complete(ReplacementStep.Wait("new does not have the data yet"))
+        inFlight.complete(MembersStep.Wait("new does not have the data yet"))
         loop.runFor(1_000)
         assertEquals(listOf(1L), calls)
     }
 
     @Test
     fun `a stopping node fails a pending retry`() {
-        first.answer(ReplacementStep.Wait("new does not have the data yet"))
+        first.answer(MembersStep.Wait("new does not have the data yet"))
         val result = start()
         loop.runFor(0)
 
@@ -249,7 +249,7 @@ class NodeReplacementTest {
 
     @Test
     fun `joins an identical call while refusing a different replacement`() {
-        first.answer(ReplacementStep.Wait("new does not have the data yet"))
+        first.answer(MembersStep.Wait("new does not have the data yet"))
         val firstUpdates = mutableListOf<String>()
         val otherUpdates = mutableListOf<String>()
         val result = start { firstUpdates += it }
@@ -267,7 +267,7 @@ class NodeReplacementTest {
 
     @Test
     fun `the replacement goes on while one of its callers still waits`() {
-        repeat(3) { first.answer(ReplacementStep.Wait("new does not have the data yet")) }
+        repeat(3) { first.answer(MembersStep.Wait("new does not have the data yet")) }
         val gone = start()
         val staying = start()
         loop.runFor(0)
@@ -339,19 +339,19 @@ class NodeReplacementTest {
     private fun failureOf(result: CompletableFuture<Unit>): Throwable? = result.handle { _, failure -> failure }.getNow(null)
 
     private inner class FakeRange(val range: KeyRange) {
-        val steps = ArrayDeque<CompletableFuture<ReplacementStep>>()
+        val steps = ArrayDeque<CompletableFuture<MembersStep>>()
 
-        fun answer(step: ReplacementStep) {
+        fun answer(step: MembersStep) {
             steps += CompletableFuture.completedFuture(step)
         }
 
         fun fail(failure: StoreException) {
-            steps += CompletableFuture.failedFuture<ReplacementStep>(failure)
+            steps += CompletableFuture.failedFuture<MembersStep>(failure)
         }
 
-        fun advance(): CompletableFuture<ReplacementStep> {
+        fun advance(): CompletableFuture<MembersStep> {
             if (!range.isCluster) calls += range.id
-            return steps.removeFirstOrNull() ?: CompletableFuture.completedFuture(ReplacementStep.Done(range.end))
+            return steps.removeFirstOrNull() ?: CompletableFuture.completedFuture(MembersStep.Done(range.end))
         }
     }
 }

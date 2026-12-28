@@ -2,8 +2,8 @@ package com.dashbrains.stoneforge.simulation
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Consistency
+import com.dashbrains.stoneforge.raft.MembersStep
 import com.dashbrains.stoneforge.raft.Replacement
-import com.dashbrains.stoneforge.raft.ReplacementStep
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.range.NodeReplacement
 import com.dashbrains.stoneforge.range.RangeHolding
@@ -36,7 +36,7 @@ class ReplacementSimulationTest {
         val replacement = cluster.replace(dead, "n4")
         cluster.finish(replacement)
 
-        val expected = listOf(ReplacementStep.AddLearner("n4"), ReplacementStep.Remove(dead), ReplacementStep.Promote("n4"))
+        val expected = listOf(MembersStep.AddLearner("n4"), MembersStep.Remove(dead), MembersStep.Promote("n4"))
         for (range in cluster.finalReplicas().keys) assertEquals(expected, replacement.stepsIn(range.id), range.label)
         assertEquals(3, cluster.dataTransfers.size, "not every range came by itself: ${cluster.dataTransfers}")
         cluster.requireFullCopies(keys)
@@ -112,12 +112,12 @@ class ReplacementSimulationTest {
         val sender = cluster.runningNodes.single { it != leader }
         val earlier = Replacement(dead, "n4")
         val later = Replacement(dead, "n5")
-        val delayed = ReplicaMessage.ReplacementRequest(1, earlier, membersIndex = 0)
+        val delayed = ReplicaMessage.MembersRequest(1, earlier, membersIndex = 0)
 
-        assertIs<ReplacementStep.AddLearner>(cluster.await(leader.replica.advance(later)))
+        assertIs<MembersStep.AddLearner>(cluster.await(leader.replica.advance(later)))
         leader.replica.receive(sender.id, delayed)
 
-        assertFalse(cluster.loop.runUntil(2_000) { later.new !in leader.replica.effectiveMembers.all })
+        assertFalse(cluster.loop.runUntil(2_000) { later.new !in leader.replica.effectiveMembers.nodeIds })
     }
 
     /** Shows what the list and the known peers protect from. One disk is lost for good, and one node restarts once. */
@@ -236,7 +236,7 @@ class ReplacementSimulationTest {
             cluster.finish(cluster.replace(old, "n4"))
 
             val replicas = checkNotNull(cluster.node(old)).replicas
-            assertTrue(replicas.all.all { old in it.effectiveMembers.voting }, "the old node has its own removal in its log")
+            assertTrue(replicas.all.all { old in it.effectiveMembers.votingNodeIds }, "the old node has its own removal in its log")
             assertTrue(cluster.loop.runUntil(3_000, replicas.stopped::isDone), "the old node goes on")
             cluster.lose(old)
             cluster.requireFullCopies(keys)
@@ -256,7 +256,7 @@ class ReplacementSimulationTest {
             cluster.loop.runFor(60_000)
             wrong.isPaused = true
 
-            assertEquals<List<Any>>(listOf(ReplacementStep.AddLearner("n4")), wrong.steps.map { it.second })
+            assertEquals<List<Any>>(listOf(MembersStep.AddLearner("n4")), wrong.steps.map { it.second })
             cluster.finish(cluster.replace(dead, "n4"))
             cluster.requireFullCopies(keys)
         }

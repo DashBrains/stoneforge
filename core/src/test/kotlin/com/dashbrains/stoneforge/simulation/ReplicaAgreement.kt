@@ -25,7 +25,7 @@ internal class ReplicaAgreement {
             val index = replica.appliedIndex
             if (index == node.lastCheckedIndexes[range.id] || !replica.isRunning) continue
             // A new member of a range has its replica before it has the data.
-            if (RangeList.isHalfReplaced(node.database, range)) {
+            if (RangeList.find(node.database, range.id)?.isUsable != true) {
                 if (replica.canServe) throw AssertionError("${node.id} serves ${range.label} without its data")
                 continue
             }

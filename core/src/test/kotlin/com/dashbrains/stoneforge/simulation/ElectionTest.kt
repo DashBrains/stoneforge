@@ -2,7 +2,7 @@ package com.dashbrains.stoneforge.simulation
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.WriteResult
-import com.dashbrains.stoneforge.raft.NodeId
+import com.dashbrains.stoneforge.raft.ReplicaId
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.raft.RocksRaftStore
 import com.dashbrains.stoneforge.raft.put
@@ -100,8 +100,8 @@ class ElectionTest {
     }
 
     private fun raiseTerm(cluster: SimulatedCluster, id: String) = NodeDatabase.open(directory.resolve("$id-1")).use { database ->
-        val state = DefaultRaftModelFactory().createRaftTermPersistentStateBuilder().setTerm(50).setVotedFor(NodeId(id)).build()
+        val state = DefaultRaftModelFactory().createRaftTermPersistentStateBuilder().setTerm(50).setVotedFor(ReplicaId(id, 0)).build()
 
-        RocksRaftStore(database, cluster.ranges.single(), id, cluster.nodeIds.toSet()).persistAndFlushTerm(state)
+        RocksRaftStore(database, cluster.ranges.single(), ReplicaId(id, 0), cluster.nodeIds.toSet()).persistAndFlushTerm(state)
     }
 }

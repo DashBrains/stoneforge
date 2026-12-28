@@ -45,6 +45,10 @@ internal class LeaderCalls(
         private var isInDoubt = false
         private var isAttemptDue = false
 
+        /** Whether this node gives up its replica. The call then makes no new attempt from here. */
+        protected var isLeaving = false
+            private set
+
         private var lastFailure: Throwable? = null
 
         override fun begin() = attempt()
@@ -92,6 +96,11 @@ internal class LeaderCalls(
         private fun onRefusal(hadNoEffect: Boolean) {
             closeRequest()
             onFailure(if (hadNoEffect) StoreException.Unavailable() else StoreException.OutcomeUnknown())
+        }
+
+        override fun leave() {
+            isLeaving = true
+            if (!isInDoubt) super.leave()
         }
 
         override fun giveUp() = fail(if (isInDoubt) StoreException.OutcomeUnknown() else StoreException.Unavailable(lastFailure))
@@ -148,6 +157,8 @@ internal class LeaderCalls(
 
         protected fun tryAgain(failure: StoreException.Unavailable) {
             isInDoubt = false
+            if (isLeaving) return leave()
+
             lastFailure = failure.cause
             isAttemptDue = true
         }

@@ -60,6 +60,3 @@ internal data class KeyRange(val id: Long, val start: Bytes, val end: Bytes?) {
             require(entrySize(splitKey, null) <= Write.MAX_BYTES) { "a split key can hold up to ${Write.MAX_BYTES} bytes, got ${splitKey.size}" }
     }
 }
-
-/** The range does not hold a key of the call, for example because of a split. The call had no effect here. */
-internal class OutsideRangeException : RuntimeException("a key lies outside the range", null, false, false)

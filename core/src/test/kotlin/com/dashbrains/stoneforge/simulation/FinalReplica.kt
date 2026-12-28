@@ -35,9 +35,10 @@ private fun withoutInstanceId(entry: Entry): Entry {
 /** Whether exactly the voters of a range have it, and have all applied the same entries. */
 internal fun List<FinalReplica>.isComplete(voterCount: Int): Boolean {
     val holders = map { it.nodeId }.toSet()
-    val expected = GroupMembers(all = holders, voting = holders)
+    val members = first().committed
 
-    return size == voterCount && all { it.committed == expected && it.effective == expected } && map { it.index }.toSet().size == 1
+    return size == voterCount && members.nodeIds == holders && members.votingNodeIds == holders &&
+        all { it.committed == members && it.effective == members } && map { it.index }.toSet().size == 1
 }
 
 /** Everything on the disk of the node, whichever range it belongs to. */

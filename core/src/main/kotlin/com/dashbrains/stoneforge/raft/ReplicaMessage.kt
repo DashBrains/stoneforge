@@ -3,19 +3,21 @@ package com.dashbrains.stoneforge.raft
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Consistency
 import com.dashbrains.stoneforge.range.RangeHolding
+import com.dashbrains.stoneforge.storage.DataScope
 import com.dashbrains.stoneforge.storage.StatePart
 import io.microraft.model.message.RaftMessage
 
 /** What replicas send each other. Any message except a [ChangeRequest] can be repeated. All can be lost, delayed or reordered. */
 internal sealed interface ReplicaMessage {
-    data class Raft(val message: RaftMessage) : ReplicaMessage
+    /** The [message] is only for the replica of the target node that has the number [receiver]. */
+    data class Raft(val message: RaftMessage, val receiver: Long) : ReplicaMessage
 
     /**
      * Asks for the part of the receiver's data that starts at [start]. An empty key starts a new
      * transfer. The answers cover the keys up to [end], also if the receiver has cut its range before.
-     * With [onlyThisRange], they cover only what the receiver still holds of the range.
+     * With another [scope] than all, they can end before.
      */
-    data class DataRequest(val transferId: Long, val start: Bytes, val end: Bytes?, val onlyThisRange: Boolean = false) : ReplicaMessage
+    data class DataRequest(val transferId: Long, val start: Bytes, val end: Bytes?, val scope: DataScope = DataScope.ALL) : ReplicaMessage
 
     /**
      * All parts with the same [viewId] show the data as it was at one moment. A sender that restarted
@@ -37,9 +39,9 @@ internal sealed interface ReplicaMessage {
     data class ChangeAnswer(override val callId: Long, val result: ChangeResult) : Call
 
     /** Only a leader with the same membership revision may take the next step. */
-    data class ReplacementRequest(override val callId: Long, val replacement: Replacement, val membersIndex: Long) : Call
+    data class MembersRequest(override val callId: Long, val plan: MembersPlan, val membersIndex: Long) : Call
 
-    data class ReplacementAnswer(override val callId: Long, val step: ReplacementStep) : Call
+    data class MembersAnswer(override val callId: Long, val step: MembersStep) : Call
 
     /** Asks the leader up to which log entry a node must have applied the log to see every acknowledged write. */
     data class ReadIndexRequest(override val callId: Long) : Call
@@ -72,7 +74,7 @@ internal class PeerStream
 /** Only requests get a refusal. Answering an answer would create a loop between missing replicas. */
 internal fun ReplicaMessage.refusal(): ReplicaMessage.CallFailed? = when (this) {
     is ReplicaMessage.ChangeRequest -> ReplicaMessage.CallFailed(callId, hadNoEffect = true)
-    is ReplicaMessage.ReplacementRequest -> ReplicaMessage.CallFailed(callId, hadNoEffect = true)
+    is ReplicaMessage.MembersRequest -> ReplicaMessage.CallFailed(callId, hadNoEffect = true)
     is ReplicaMessage.ReadIndexRequest -> ReplicaMessage.CallFailed(callId, hadNoEffect = true)
     is ReplicaMessage.ReadRequest -> ReplicaMessage.CallFailed(callId, hadNoEffect = true)
     else -> null

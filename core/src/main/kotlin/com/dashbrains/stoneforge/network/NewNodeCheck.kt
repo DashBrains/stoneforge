@@ -41,7 +41,7 @@ internal class NewNodeCheck(
         val result = CompletableFuture<String?>()
         val place = "${address.hostString}:${address.port}"
 
-        val requests = PeerGrpc.newStub(channel).withDeadlineAfter(ANSWER_TIMEOUT_SECONDS, TimeUnit.SECONDS).deliverTogether(
+        val requests = PeerGrpc.newStub(channel).withDeadlineAfter(ANSWER_TIMEOUT_SECONDS, TimeUnit.SECONDS).deliverToReplicas(
             object : StreamObserver<SendResponse> {
                 override fun onNext(response: SendResponse) {
                     result.complete(if (response.refusal == Refusal.NONE) null else "$newNodeId at $place refuses node ${identity.nodeId}")

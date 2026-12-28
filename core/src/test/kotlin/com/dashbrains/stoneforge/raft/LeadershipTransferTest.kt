@@ -15,8 +15,8 @@ import kotlin.test.assertTrue
 
 class LeadershipTransferTest {
 
-    private val leader = NodeId("leader")
-    private val follower = NodeId("follower")
+    private val leader = ReplicaId("leader", 0)
+    private val follower = ReplicaId("follower", 0)
     private val now = 10_000L
 
     @Test
@@ -31,7 +31,7 @@ class LeadershipTransferTest {
         assertFalse(report(response = now - 2_001).canTransferLeadershipTo(follower, now))
         assertFalse(report(response = now + 1).canTransferLeadershipTo(follower, now))
         assertFalse(report(match = 0, commit = 1, lastIndex = 1).canTransferLeadershipTo(follower, now))
-        assertFalse(report().canTransferLeadershipTo(NodeId("absent"), now))
+        assertFalse(report().canTransferLeadershipTo(ReplicaId("absent", 0), now))
     }
 
     @Test
@@ -52,7 +52,7 @@ class LeadershipTransferTest {
         commit: Long = 10,
         lastIndex: Long = 10,
         snapshotIndex: Long = 0,
-        committedVoters: Set<NodeId> = setOf(leader, follower),
+        committedVoters: Set<ReplicaId> = setOf(leader, follower),
     ): RaftNodeReportImpl {
         val members = setOf(leader, follower)
         val committed = RaftGroupMembersState(0, members, committedVoters, leader)

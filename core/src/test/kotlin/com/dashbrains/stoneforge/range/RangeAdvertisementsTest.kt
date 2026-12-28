@@ -115,7 +115,7 @@ class RangeAdvertisementsTest {
     }
 
     private fun holding(range: KeyRange): RangeHolding {
-        val members = GroupMembers(setOf("n1", "n2", "n3"), voting = setOf("n1", "n2", "n3"))
+        val members = GroupMembers.first(setOf("n1", "n2", "n3"), voting = setOf("n1", "n2", "n3"))
 
         return RangeHolding(range, members, members, membersIndex = 0, leader = "n1", term = 1)
     }

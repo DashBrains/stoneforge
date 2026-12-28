@@ -17,6 +17,7 @@ import com.dashbrains.stoneforge.raft.TICK_MILLIS
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.MAX_ANSWER_BYTES
 import com.dashbrains.stoneforge.storage.OutsideRangeException
+import com.dashbrains.stoneforge.storage.RangeLeftException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 
@@ -120,7 +121,7 @@ internal class RangedStore(
     private fun <T> inRangeOf(key: Bytes, deadline: Long, call: (RangeStore, CallTime) -> CompletableFuture<T>): CompletableFuture<T> =
         RangeCall(key, deadline, call).also { it.attempt(rangeOf(key)) }.result
 
-    /** One call, which goes to the range of [key] and moves on when that range has lost the key. */
+    /** One call, which goes to the range of [key] and moves on when that range has lost the key or this node its replica. */
     private inner class RangeCall<T>(
         private val key: Bytes,
         private val deadline: Long,
@@ -143,6 +144,8 @@ internal class RangedStore(
                 when (failure) {
                     null -> result.complete(value)
                     is OutsideRangeException -> waitForChange(refused = asked)
+                    // The nodes that keep the range still give it the same bounds.
+                    is RangeLeftException -> waitForChange(refused = null)
                     else -> result.completeExceptionally(failure)
                 }
             }

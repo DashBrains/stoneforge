@@ -6,7 +6,7 @@ import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Scan
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
-import com.dashbrains.stoneforge.raft.NodeId
+import com.dashbrains.stoneforge.raft.ReplicaId
 import com.dashbrains.stoneforge.raft.RocksRaftStore
 import com.dashbrains.stoneforge.raft.SnapshotContent
 import com.dashbrains.stoneforge.raft.membersView
@@ -82,7 +82,7 @@ class InterruptedInstallationTest {
                 }
             }
         }
-        val members = GroupMembers(all = setOf("n1"), voting = setOf("n1"))
+        val members = GroupMembers.first(setOf("n1"), voting = setOf("n1"))
         val following = listOf(ReceivedRange(77, bytes("m"), FIRST_SPLIT_INDEX, names[1], members), ReceivedRange(9, bytes("t"), FIRST_SPLIT_INDEX, names[2], members))
 
         return SnapshotContent.ReceivedData(SNAPSHOT_INDEX, names[0], following)
@@ -90,9 +90,9 @@ class InterruptedInstallationTest {
 
     /** What MicroRaft stores before it installs the data. */
     private fun recordSnapshot(database: NodeDatabase, received: SnapshotContent.ReceivedData) {
-        val store = RocksRaftStore(database, KeyRange.ALL, "n1", setOf("n1"))
+        val store = RocksRaftStore(database, KeyRange.ALL, ReplicaId("n1", 0), setOf("n1"))
         store.persistAndFlushTerm(DefaultRaftModelFactory().createRaftTermPersistentStateBuilder().setTerm(1).build())
-        store.persistSnapshotChunk(snapshotChunk(SNAPSHOT_INDEX, term = 1, received, membersView(listOf(NodeId("n1")))))
+        store.persistSnapshotChunk(snapshotChunk(SNAPSHOT_INDEX, term = 1, received, membersView(listOf(ReplicaId("n1", 0)))))
         store.flush()
     }
 

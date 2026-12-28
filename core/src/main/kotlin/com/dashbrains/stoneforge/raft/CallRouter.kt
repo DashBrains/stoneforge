@@ -4,7 +4,9 @@ import com.dashbrains.stoneforge.Consistency
 import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.storage.AppliedState
+import com.dashbrains.stoneforge.storage.CallMovedException
 import com.dashbrains.stoneforge.storage.OutsideRangeException
+import com.dashbrains.stoneforge.storage.RangeLeftException
 import io.microraft.executor.RaftNodeExecutor
 import java.util.Random
 import java.util.concurrent.CompletableFuture
@@ -14,7 +16,8 @@ import java.util.concurrent.CompletableFuture
  * reads use this node's own data. A strong read first waits until [LeaderChecks] calls that data
  * current. The router also serves the requests of other nodes while this node leads.
  *
- * Calls fail with [OutsideRangeException] once this node knows that the range does not hold their keys.
+ * Calls fail with [OutsideRangeException] once this node knows that the range does not hold their keys, and with
+ * [RangeLeftException] once this node gives up its replica.
  *
  * Everything except the call entry points runs on [executor].
  */
@@ -25,7 +28,7 @@ internal class CallRouter(
     private val executor: RaftNodeExecutor,
     private val random: Random,
     private val send: (target: String, message: ReplicaMessage) -> PeerStream?,
-    private val advanceHere: (Replacement, Long) -> CompletableFuture<ReplacementStep>,
+    private val advanceHere: (MembersPlan, Long) -> CompletableFuture<MembersStep>,
 ) : AutoCloseable {
 
     private val checks = LeaderChecks(nodeId, raft, random, ownData::appliedIndex) { target, message -> send(target, message) != null }
@@ -34,8 +37,8 @@ internal class CallRouter(
 
     fun change(change: LogOperation.Change, time: CallTime): CompletableFuture<WriteResult> = pending.start(ChangeCall(change, time))
 
-    fun advance(replacement: Replacement, membersIndex: Long, time: CallTime): CompletableFuture<ReplacementStep> =
-        pending.start(ReplacementCall(replacement, membersIndex, time))
+    fun advance(plan: MembersPlan, membersIndex: Long, time: CallTime): CompletableFuture<MembersStep> =
+        pending.start(MembersCall(plan, membersIndex, time))
 
     fun <T> read(consistency: Consistency, time: CallTime, operation: (AppliedState) -> T): CompletableFuture<T> = when (consistency) {
         Consistency.STRONG -> pending.start(StrongRead(operation, time))
@@ -44,7 +47,7 @@ internal class CallRouter(
             CompletableFuture.completedFuture(ownData.read(operation))
         } catch (failure: StoreException) {
             CompletableFuture.failedFuture(failure)
-        } catch (moved: OutsideRangeException) {
+        } catch (moved: CallMovedException) {
             CompletableFuture.failedFuture(moved)
         }
     }
@@ -54,8 +57,8 @@ internal class CallRouter(
             is ReplicaMessage.ChangeRequest -> raft.replicate(message.change).whenComplete { result, failure ->
                 reply(sender, message.callId, failure) { ReplicaMessage.ChangeAnswer(message.callId, result) }
             }
-            is ReplicaMessage.ReplacementRequest -> advanceHere(message.replacement, message.membersIndex).whenComplete { step, failure ->
-                reply(sender, message.callId, failure) { ReplicaMessage.ReplacementAnswer(message.callId, step) }
+            is ReplicaMessage.MembersRequest -> advanceHere(message.plan, message.membersIndex).whenComplete { step, failure ->
+                reply(sender, message.callId, failure) { ReplicaMessage.MembersAnswer(message.callId, step) }
             }
             is ReplicaMessage.ReadIndexRequest -> raft.confirmLead().whenComplete { confirmed, failure ->
                 val answer = if (failure == null) {
@@ -65,7 +68,7 @@ internal class CallRouter(
                 }
                 send(sender, answer)
             }
-            is ReplicaMessage.ChangeAnswer, is ReplicaMessage.ReplacementAnswer -> changes.receive(sender, 0, message)
+            is ReplicaMessage.ChangeAnswer, is ReplicaMessage.MembersAnswer -> changes.receive(sender, 0, message)
             is ReplicaMessage.ReadIndex -> checks.onIndex(message.callId, message.index)
             is ReplicaMessage.CallFailed -> if (!changes.receive(sender, 0, message)) checks.onFailure(message.callId)
             is ReplicaMessage.ReadRequest, is ReplicaMessage.ReadAnswer, is ReplicaMessage.ReadMoved -> Unit
@@ -73,6 +76,9 @@ internal class CallRouter(
     }
 
     fun connectionLost(stream: PeerStream) = changes.connectionLost(stream)
+
+    /** See [PendingCalls.leave]. */
+    fun leave(): CompletableFuture<Unit> = pending.leave()
 
     override fun close() = pending.close()
 
@@ -95,7 +101,8 @@ internal class CallRouter(
             is ChangeResult.Done -> finish(answer.result)
             ChangeResult.KeysMoved -> {
                 isMoved = true
-                moveOn()
+                // A node that gives up its replica may never apply the split.
+                if (isLeaving) leave() else moveOn()
             }
         }
 
@@ -109,16 +116,19 @@ internal class CallRouter(
         }
     }
 
-    private inner class ReplacementCall(private val replacement: Replacement, private val membersIndex: Long, time: CallTime) :
-        LeaderCalls.LeaderCall<ReplacementStep, ReplacementStep>(changes, time, 0, raft::leaderId) {
+    private inner class MembersCall(private val plan: MembersPlan, private val membersIndex: Long, time: CallTime) :
+        LeaderCalls.LeaderCall<MembersStep, MembersStep>(changes, time, 0, raft::leaderId) {
 
-        override fun performHere() = advanceHere(replacement, membersIndex)
+        /** The caller decides where to ask next. */
+        override fun leftFailure() = StoreException.Unavailable()
 
-        override fun decode(answer: ReplicaMessage.Call) = (answer as? ReplicaMessage.ReplacementAnswer)?.step
+        override fun performHere() = advanceHere(plan, membersIndex)
 
-        override fun request(id: Long) = ReplicaMessage.ReplacementRequest(id, replacement, membersIndex)
+        override fun decode(answer: ReplicaMessage.Call) = (answer as? ReplicaMessage.MembersAnswer)?.step
 
-        override fun accept(answer: ReplacementStep) = finish(answer)
+        override fun request(id: Long) = ReplicaMessage.MembersRequest(id, plan, membersIndex)
+
+        override fun accept(answer: MembersStep) = finish(answer)
     }
 
     private open inner class StrongRead<T>(private val operation: (AppliedState) -> T, time: CallTime) :
@@ -142,7 +152,7 @@ internal class CallRouter(
                 ownData.read(operation)
             } catch (failure: StoreException) {
                 return fail(failure)
-            } catch (moved: OutsideRangeException) {
+            } catch (moved: CallMovedException) {
                 return fail(moved)
             }
 

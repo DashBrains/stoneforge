@@ -31,13 +31,13 @@ internal sealed interface LogOperation {
         override val keys: List<Bytes> get() = listOf(key)
     }
 
-    /** Changes the part of [nodeId] and leaves [result] as the members of the range. MicroRaft makes it and applies it by itself. */
-    data class MembersChange(val result: GroupMembers, val nodeId: String, val kind: MembershipChangeMode) : LogOperation, UpdateRaftGroupMembersOp {
-        override fun getMembers(): Collection<RaftEndpoint> = result.endpoints
+    /** Changes the part of [replica] and leaves [result] as the members of the range. MicroRaft makes it and applies it by itself. */
+    data class MembersChange(val result: GroupMembers, val replica: ReplicaId, val kind: MembershipChangeMode) : LogOperation, UpdateRaftGroupMembersOp {
+        override fun getMembers(): Collection<RaftEndpoint> = result.all
 
-        override fun getVotingMembers(): Collection<RaftEndpoint> = result.votingEndpoints
+        override fun getVotingMembers(): Collection<RaftEndpoint> = result.voting
 
-        override fun getEndpoint(): RaftEndpoint = NodeId(nodeId)
+        override fun getEndpoint(): RaftEndpoint = replica
 
         override fun getMode(): MembershipChangeMode = kind
     }

@@ -204,15 +204,32 @@ internal class SimulatedClients(
     }
 
     private fun attemptWeakOnHolder(node: SimulatedNode, requests: List<Request>, consistency: Consistency) {
+        val holders = requests.map { request -> request to node.replicas.all.first { request.firstKey in it.range } }
+        val mustAnswer = isClusterHealthy
         var answers: List<Any?>? = null
-        node.execute(requests, consistency) { values, _ -> answers = values }
+        var failure: Throwable? = null
+        node.execute(requests, consistency) { values, cause ->
+            answers = values
+            failure = cause
+        }
+
+        fun requireAnswers(hasMoved: Boolean) {
+            if (!node.isServing || hasMoved && !mustAnswer && failure is StoreException.Unavailable) return
+
+            val received = checkNotNull(answers) { "$consistency read on ${node.id} got no answer: $failure" }
+            val isComplete = received.size == requests.size || hasMoved && !mustAnswer && received.isNotEmpty()
+            check(isComplete) { "$consistency read on ${node.id} got ${received.size} answers to $requests" }
+            requireExplained(node, requests.zip(received), consistency)
+            weakReadCount++
+        }
 
         loop.after(if (consistency == Consistency.EVENTUAL) 0 else BEST_EFFORT_TIMEOUT_MILLIS) {
-            if (node.isServing) {
-                val received = checkNotNull(answers) { "$consistency read on ${node.id} got no answer" }
-                check(received.size == requests.size) { "$consistency read on ${node.id} got ${received.size} answers to $requests" }
-                requireExplained(node, requests.zip(received), consistency)
-                weakReadCount++
+            // The read goes on elsewhere if a split moved a key meanwhile, or if the range left the node. It waits once more there.
+            val hasMoved = holders.any { (request, holder) -> !holder.canServe || request.firstKey !in holder.range }
+            if (answers == null && hasMoved) {
+                loop.after(REMOTE_BEST_EFFORT_TIMEOUT_MILLIS - BEST_EFFORT_TIMEOUT_MILLIS) { requireAnswers(hasMoved = true) }
+            } else {
+                requireAnswers(hasMoved)
             }
             issueNext()
         }

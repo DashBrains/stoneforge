@@ -2,7 +2,7 @@ package com.dashbrains.stoneforge.simulation
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Consistency
-import com.dashbrains.stoneforge.raft.ReplacementStep
+import com.dashbrains.stoneforge.raft.MembersStep
 import com.dashbrains.stoneforge.storage.KeyRange
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
@@ -36,7 +36,7 @@ class MissedSplitReplacementTest {
         cluster.join("n6")
 
         val replacement = SimulatedReplacement(cluster, dead, "n6")
-        replacement.afterStep = { rangeId, step -> if (rangeId == lowerId && step is ReplacementStep.Promote) replacement.isPaused = true }
+        replacement.afterStep = { rangeId, step -> if (rangeId == lowerId && step is MembersStep.Promote) replacement.isPaused = true }
         // The node that is away does not know both ranges, so it must not run the replacement.
         replacement.hostIds = { holders().map { it.id } }
         replacement.start()

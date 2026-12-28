@@ -13,8 +13,8 @@ import com.dashbrains.stoneforge.range.LeaderBalancer
 import com.dashbrains.stoneforge.range.RangeSplitter
 import com.dashbrains.stoneforge.range.SplitData
 import com.dashbrains.stoneforge.storage.AppliedState
+import com.dashbrains.stoneforge.storage.CallMovedException
 import com.dashbrains.stoneforge.storage.KeyRange
-import com.dashbrains.stoneforge.storage.OutsideRangeException
 import java.util.Random
 import java.util.concurrent.CompletableFuture
 import kotlin.test.assertEquals
@@ -35,6 +35,7 @@ internal class SimulatedUpkeep(private val cluster: SimulatedCluster, private va
     private fun startBalancer(node: SimulatedNode) {
         val balancer = LeaderBalancer(
             nodeId = node.id,
+            voterCount = minOf(cluster.copies, cluster.founders.size),
             replicas = node.replicas::activeReplicas,
             locations = node.replicas.locations,
             executor = node.executor,
@@ -74,7 +75,7 @@ internal class SimulatedUpkeep(private val cluster: SimulatedCluster, private va
                     call.response = WriteResult.Applied
                     call.end = loop.historyStep()
                 }
-                is StoreException.Unavailable, is OutsideRangeException -> automaticSplits -= call
+                is StoreException.Unavailable, is CallMovedException -> automaticSplits -= call
                 is StoreException.OutcomeUnknown -> call.isOutcomeUnknown = true
                 else -> loop.after(0) { throw AssertionError("automatic split failed", failure) }
             }

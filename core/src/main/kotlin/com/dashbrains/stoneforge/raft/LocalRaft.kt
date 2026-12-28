@@ -33,7 +33,7 @@ internal class LocalRaft(private val node: RaftNode) {
      * Changes the part of [member] in this range, and completes once that is committed. It works only while this
      * node leads and the members are still those of the entry at [membersIndex]. It fails like [replicate].
      */
-    fun changeMember(member: NodeId, mode: MembershipChangeMode, membersIndex: Long): CompletableFuture<Unit> {
+    fun changeMember(member: ReplicaId, mode: MembershipChangeMode, membersIndex: Long): CompletableFuture<Unit> {
         val result = CompletableFuture<Unit>()
 
         node.changeMembership(member, mode, membersIndex).whenComplete { _, cause ->

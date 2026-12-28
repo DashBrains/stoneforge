@@ -235,7 +235,7 @@ internal class PeerConnections(
             stream.set(opened)
             var stub = PeerGrpc.newStub(channel).withOnReadyThreshold(MAX_WAITING_BYTES)
             if (opened.probe) stub = stub.withDeadlineAfter(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            opened.requests = stub.deliverTogether(opened) as ClientCallStreamObserver<PeerEnvelope>
+            opened.requests = stub.deliverToReplicas(opened) as ClientCallStreamObserver<PeerEnvelope>
             if (!opened.probe) {
                 logger.info("node {} connected to {}", nodeId, peerId)
                 opened.share(nodes())

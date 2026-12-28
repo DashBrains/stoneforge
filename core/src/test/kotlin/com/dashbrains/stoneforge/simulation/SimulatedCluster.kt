@@ -166,7 +166,7 @@ internal class SimulatedCluster(
             sendToNode = { target, message -> network.send(node, target, message) },
         )
 
-        return NodeReplicas.open(identity, node.database, routing) { range, onRangesAdded ->
+        return NodeReplicas.open(identity, node.database, routing) { range, onRangesAdded, holdersUpToEndOf ->
             val transport = ReplicaTransport { target, message -> network.send(node, target, range.id, message) }
 
             onReplicaOpened(node, range)
@@ -176,7 +176,7 @@ internal class SimulatedCluster(
                     maxDataPartBytes = 1, maxLogBatchBytes, voterCount = identity.votersPerRange,
                 ),
                 node.database,
-                ReplicaRuntime(node.executor, transport, loop.clock, Random(random.nextLong())),
+                ReplicaRuntime(node.executor, transport, loop.clock, Random(random.nextLong()), holdersUpToEndOf),
                 onRangesAdded,
                 onDataChanged = { state -> if (range.isCluster) node.membership.learn(NodeRecords.read(state)) },
             )

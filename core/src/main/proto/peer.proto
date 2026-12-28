@@ -11,8 +11,8 @@ option java_multiple_files = true;
 
 service Peer {
   // Carries messages in one direction. The receiver answers on its own stream.
-  // Replaces Deliver, which carried a single message at a time. An older node would not find any in these.
-  rpc DeliverTogether(stream PeerEnvelope) returns (SendResponse);
+  // Replaces DeliverTogether, whose Raft messages did not say which replica of a node they are from and for.
+  rpc DeliverToReplicas(stream PeerEnvelope) returns (SendResponse);
   // Adds a new node to the list of nodes, or changes the address of one that is in it. Any member can answer.
   // Repeating the call is harmless.
   rpc Join(JoinRequest) returns (JoinResponse);
@@ -92,6 +92,7 @@ message PeerMessage {
     RangeReadAnswerMessage range_read_answer = 23;
     KeysMovedMessage range_read_moved = 24;
     RangeHoldingsAckMessage range_holdings_ack = 25;
+    MoveRequestMessage move_request = 26;
   }
   // The range that the message is about. The internal range has the ID 0. The ranges from the settings
   // count from 1. The others have random IDs.
@@ -112,6 +113,9 @@ message RaftContent {
     ElectionResponse vote_response = 10;
     ElectionRequest trigger_election = 11;
   }
+  // The numbers of the two replicas. See ReplicaRecord. A node ignores a message for a replica that it no longer has.
+  uint64 sender_number = 12;
+  uint64 receiver_number = 13;
 }
 
 message AppendRequest {
@@ -144,7 +148,9 @@ message SnapshotRequest {
   uint32 chunk_count = 4;
   // The chunk itself says nothing more, because the data travels in DataMessage.
   bool has_chunk = 5;
-  repeated string snapshotted_members = 6;
+  // The IDs of the nodes, before members had numbers.
+  reserved 6;
+  repeated com.dashbrains.stoneforge.raft.ReplicaRecord snapshotted_members = 11;
   com.dashbrains.stoneforge.raft.MembersRecord members = 7;
   uint64 members_index = 8;
   uint64 query_sequence_number = 9;
@@ -180,6 +186,9 @@ message DataRequestMessage {
   // Set by a node that never held anything of the range. The answer holds nothing but this range, even if
   // the sender has cut it.
   bool only_this_range = 5;
+  // Set once every voter has refused. The answer may then end before the end above, where the first range starts that
+  // the sender does not hold. The node gets the others from their own members.
+  bool accepts_less = 6;
 }
 
 // A part of the data. It never holds entries of two ranges.
@@ -256,6 +265,13 @@ message ReplacementRequestMessage {
   reserved 3;
   uint64 members_index = 4;
   string new_node_id = 5;
+}
+
+message MoveRequestMessage {
+  fixed64 call_id = 1;
+  string from_node_id = 2;
+  string to_node_id = 3;
+  uint64 members_index = 4;
 }
 
 message ReplacementAnswerMessage {

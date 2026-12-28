@@ -9,16 +9,16 @@ class GroupMembersTest {
 
     @Test
     fun `a record keeps the members and who of them votes`() {
-        val members = GroupMembers(setOf("n1", "n2", "n4"), voting = setOf("n1", "n2"))
+        val members = GroupMembers.first(setOf("n1", "n2", "n4"), voting = setOf("n1", "n2"))
 
         assertEquals(members, GroupMembers.of(MembersRecord.parseFrom(members.toRecord().toByteArray())))
     }
 
     @Test
     fun `two lists differ if someone votes in only one of them`() {
-        val members = GroupMembers(setOf("n1", "n2"), voting = setOf("n1"))
+        val members = GroupMembers.first(setOf("n1", "n2"), voting = setOf("n1"))
 
-        assertNotEquals(GroupMembers(setOf("n1", "n2"), voting = setOf("n1", "n2")), members)
-        assertNotEquals(GroupMembers(setOf("n1"), voting = setOf("n1")), members)
+        assertNotEquals(GroupMembers.first(setOf("n1", "n2"), voting = setOf("n1", "n2")), members)
+        assertNotEquals(GroupMembers.first(setOf("n1"), voting = setOf("n1")), members)
     }
 }

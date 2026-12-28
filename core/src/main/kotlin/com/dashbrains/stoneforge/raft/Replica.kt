@@ -14,8 +14,10 @@ import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.NodeList
 import com.dashbrains.stoneforge.storage.NodeRecords
-import com.dashbrains.stoneforge.storage.OutsideRangeException
+import com.dashbrains.stoneforge.storage.RangeLeftException
+import com.dashbrains.stoneforge.storage.RangeList
 import com.dashbrains.stoneforge.storage.ReceivedFile
+import com.dashbrains.stoneforge.storage.RemovedReplicas
 import io.microraft.RaftNode
 import io.microraft.RaftNodeStatus
 import io.microraft.RaftRole
@@ -26,12 +28,10 @@ import io.microraft.model.message.RaftMessage
 import io.microraft.persistence.RestoredRaftState
 import io.microraft.report.RaftNodeReport
 import io.microraft.report.RaftNodeReport.RaftNodeReportReason
-import io.opentelemetry.api.trace.Span
-import io.opentelemetry.api.trace.StatusCode
+import org.rocksdb.WriteBatch
 import org.slf4j.LoggerFactory
 import java.util.Random
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.CompletionException
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 
@@ -46,9 +46,11 @@ internal fun raftGroupId(rangeId: Long): String = "range-${KeyRange.labelOf(rang
  */
 internal class Replica private constructor(
     private val config: ReplicaConfig,
+    /** Which replica of the range this is. No other one on this node or elsewhere ever has the same ID. */
+    val id: ReplicaId,
     private val state: AppliedState,
-    database: NodeDatabase,
-    store: RocksRaftStore,
+    private val database: NodeDatabase,
+    private val store: RocksRaftStore,
     restored: RestoredRaftState,
     private val runtime: ReplicaRuntime,
 ) : RangeStore {
@@ -56,15 +58,15 @@ internal class Replica private constructor(
     /** Completes when the replica no longer takes part in the cluster, whether [stop] or a failure caused it. */
     val stopped = CompletableFuture<Unit>()
 
-    private val tracer = runtime.openTelemetry.getTracer("com.dashbrains.stoneforge")
+    private val spans = CallSpans(runtime.openTelemetry, config.nodeId, config.range)
 
-    private val stateMachine = ReplicatedStateMachine(state, database.receivedDirectory, store::putFirstState, ::stopAfterFailedApply) { committedMembers }
+    private val stateMachine = ReplicatedStateMachine(state, database.receivedDirectory, store, ::stopAfterFailedApply) { committedMembers }
 
     private val node: RaftNode = RaftNode.newBuilder()
         .setGroupId(raftGroupId(config.range.id))
         .setConfig(config.raft)
         .setExecutor(runtime.executor)
-        .setTransport(RaftTransport(runtime.transport, config.maxLogBatchBytes, onStopped = ::onStopped))
+        .setTransport(RaftTransport(runtime.transport, config.maxLogBatchBytes, mayElect = { !state.awaitsData }, onStopped = ::onStopped))
         .setClock(runtime.clock)
         .setRandom(runtime.random)
         .setStore(store)
@@ -75,9 +77,9 @@ internal class Replica private constructor(
         .build()
 
     private val local = LocalRaft(node)
-    private val membersChanges = MembersChanges(node, local, config, runtime.clock) { state.range.end }
+    private val membersChanges = MembersChanges(node, local, config, runtime.clock, { state.range }, runtime.holdersUpToEndOf)
     private val router = CallRouter(
-        config.nodeId, local, OwnData(state) { canServe }, runtime.executor, runtime.random,
+        config.nodeId, local, OwnData(state, ::refusal), runtime.executor, runtime.random,
         runtime.transport::send, membersChanges::advance,
     )
 
@@ -102,25 +104,34 @@ internal class Replica private constructor(
     @Volatile
     private var isStopping = false
 
+    /** Set once this node gives up the replica, because it is no longer a member. */
+    @Volatile
+    private var isLeaving = false
+
+    /** Whether the replica stopped because this node gave it up, and not because of a failure. */
+    @Volatile
+    var hasLeft = false
+        private set
+
     /**
      * Whether the start has finished. Before that, MicroRaft may still have to install received data,
      * and a new transfer would delete it.
      */
     @Volatile
-    private var hasStarted = false
+    var hasStarted = false
+        private set
 
     /** Whether this node's data may be read. That does not need Raft, so a range that a split has just created serves at once. */
     private val isServing: Boolean get() = !isStopping && isRunning
 
-    /**
-     * Whether this node became a member of the range later and has none of its data yet. Its empty database does
-     * not mean that the keys are absent, so nobody may read it. A voter has either been there from the start or
-     * got the data before it could vote.
-     */
-    private val isNew: Boolean get() = state.appliedIndex == 0L && NodeId(config.nodeId) !in node.effectiveMembers.votingMembers
+    /** Whether this replica takes calls. Otherwise another node has to answer them. A replica without data cannot know which keys are absent. */
+    val canServe: Boolean get() = isServing && !isLeaving && !state.awaitsData
 
-    /** Whether this replica takes calls. Otherwise another node has to answer them. */
-    val canServe: Boolean get() = isServing && !isNew
+    private fun refusal(): RuntimeException? = when {
+        canServe -> null
+        isLeaving -> RangeLeftException()
+        else -> StoreException.Unavailable()
+    }
 
     override val range: KeyRange get() = state.range
 
@@ -150,24 +161,62 @@ internal class Replica private constructor(
     val leaderId: String? get() = local.leaderId
 
     /** Whether this node believes that it leads the range. Another one can have taken over already. */
-    val isLeading: Boolean get() = hasStarted && isServing && leaderId == config.nodeId
+    val isLeading: Boolean get() = hasStarted && canServe && leaderId == config.nodeId
 
     /** Whether this node leads and [target] could take over soon. */
     private fun canTransferLeadershipTo(target: String): CompletableFuture<Boolean> =
-        node.report.thenApply { isServing && it.result.canTransferLeadershipTo(NodeId(target), runtime.clock.millis()) }
+        node.report.thenApply { report ->
+            val member = report.result.committedMembers.toGroupMembers().replicaOf(target)
+            isServing && member != null && report.result.canTransferLeadershipTo(member, runtime.clock.millis())
+        }
 
     /**
      * Hands the range to [target]. The result is `false`, and nothing has happened, if the target is
      * not ready. Writes of this range wait until the target leads or the transfer fails.
      */
     fun transferLeadershipTo(target: String): CompletableFuture<Boolean> = canTransferLeadershipTo(target).thenCompose { isReady ->
-        if (isReady) node.transferLeadership(NodeId(target)).thenApply { true } else CompletableFuture.completedFuture(false)
+        val member = committedMembers.replicaOf(target)
+        if (isReady && member != null) node.transferLeadership(member).thenApply { true } else CompletableFuture.completedFuture(false)
     }
 
     fun start(): CompletableFuture<Unit> = node.start().thenApply { hasStarted = true }
 
     /** Stops taking part in the cluster. The caller still owns the database and closes it afterwards. */
     fun stop(): CompletableFuture<Unit> = termination
+
+    /**
+     * Prepares to delete this replica. It takes no calls from now on, and those that wait go on elsewhere. The result completes when
+     * no change waits for its answer anymore, which takes no longer than a call. Then [stop] it.
+     */
+    fun leave(): CompletableFuture<Unit> {
+        isLeaving = true
+
+        return CompletableFuture.supplyAsync(router::leave, runtime.executor::execute).thenCompose { it }
+    }
+
+    /**
+     * Deletes everything that this node stores about the range after [stop], and leaves a note that keeps this replica from
+     * coming back. A crash leaves either all of it or only the note. It fails if the database does.
+     */
+    fun delete(): CompletableFuture<Unit> = CompletableFuture.supplyAsync({
+        try {
+            database.exclusively(range) { deleteStoredState() }
+            // Only now, because a snapshot record can name a file that the next start would need.
+            ReceivedFile.deleteOthers(database.receivedDirectory, range, keep = emptySet())
+        } finally {
+            runtime.release()
+        }
+    }, runtime.executor::execute)
+
+    private fun deleteStoredState() {
+        WriteBatch().use { batch ->
+            state.delete(batch)
+            store.delete(batch)
+            RemovedReplicas.put(batch, database, range.id, id.number)
+            database.write(batch)
+        }
+        database.sync()
+    }
 
     /** Starts once, because the executor takes no more tasks after its shutdown. */
     private val termination: CompletableFuture<Unit> by lazy {
@@ -180,6 +229,7 @@ internal class Replica private constructor(
             } catch (failure: Exception) {
                 logger.error("node {} could not clean up the data transfers of range {}", config.nodeId, config.range.label, failure)
             }
+            hasLeft = isLeaving && isRunning
             released.complete(Unit)
         }
 
@@ -187,17 +237,19 @@ internal class Replica private constructor(
     }
 
     fun receive(sender: String, message: ReplicaMessage) = when (message) {
-        is ReplicaMessage.Raft -> receive(message.message)
+        // Raft counts what a replica has confirmed. This one cannot answer for an earlier or a later one of this node.
+        is ReplicaMessage.Raft -> if (message.receiver == id.number) receive(message.message) else Unit
         is ReplicaMessage.DataRequest -> runWhileActive { dataSender.onRequest(sender, message) }
         is ReplicaMessage.Data -> runWhileActive { dataReceiver.onData(sender, message) }
         is ReplicaMessage.DataExpired -> runWhileActive { dataReceiver.onExpired(sender, message) }
         is ReplicaMessage.Call -> runtime.executor.execute {
-            if (!hasStarted || !canServe) {
-                message.refusal()?.let { send(sender, it) }
-            } else if (message is ReplicaMessage.ReadRequest) {
-                serveRead(this, message) { send(sender, it) }
-            } else {
-                ifActive { router.receive(sender, message) }
+            // An answer still ends the call that waits for it.
+            val refusal = if (hasStarted && canServe) null else message.refusal()
+
+            when {
+                refusal != null -> send(sender, refusal)
+                message is ReplicaMessage.ReadRequest -> serveRead(this, message) { send(sender, it) }
+                else -> ifActive { router.receive(sender, message) }
             }
         }
     }
@@ -218,8 +270,8 @@ internal class Replica private constructor(
 
         when {
             // MicroRaft must not start with a log that this node cannot apply. See DataReceiver.fetchFirst.
-            isFromLeader && isNew -> runWhileActive {
-                if (!isNew) return@runWhileActive receive(message)
+            isFromLeader && state.awaitsData -> runWhileActive {
+                if (!state.awaitsData) return@runWhileActive receive(message)
 
                 heldMessage = message
                 dataReceiver.fetchFirst(message.sender.nodeId)
@@ -254,27 +306,27 @@ internal class Replica private constructor(
     }
 
     override fun get(key: Bytes, consistency: Consistency, time: CallTime): CompletableFuture<Bytes?> =
-        traced("get", consistency) { router.read(consistency, time) { it.get(key) } }
+        spans.traced("get", consistency) { router.read(consistency, time) { it.get(key) } }
 
     override fun getMany(keys: List<Bytes>, consistency: Consistency, time: CallTime): CompletableFuture<List<Bytes?>> =
-        traced("getMany", consistency) { router.read(consistency, time) { it.getMany(keys) } }
+        spans.traced("getMany", consistency) { router.read(consistency, time) { it.getMany(keys) } }
 
     override fun scan(scan: Scan, consistency: Consistency, time: CallTime): CompletableFuture<ScanPage> =
-        traced("scan", consistency) { router.read(consistency, time) { it.scan(scan) } }
+        spans.traced("scan", consistency) { router.read(consistency, time) { it.scan(scan) } }
 
     override fun write(write: Write, time: CallTime): CompletableFuture<WriteResult> =
-        traced("write") { router.change(LogOperation.ApplyWrite(write), time) }
+        spans.traced("write") { router.change(LogOperation.ApplyWrite(write), time) }
 
     override fun split(key: Bytes, time: CallTime): CompletableFuture<Unit> {
-        return traced("split", finish = { }) { router.change(LogOperation.Split(key, newRangeId(runtime.random)), time) }
+        return spans.traced("split", finish = { }) { router.change(LogOperation.Split(key, newRangeId(runtime.random)), time) }
     }
 
     /**
-     * Asks the leader to take one step of [replacement] and returns the step once it is committed.
+     * Asks the leader to take one step of [plan] and returns the step once it is committed.
      * The caller can repeat this after any [StoreException].
      */
-    fun advance(replacement: Replacement): CompletableFuture<ReplacementStep> =
-        router.advance(replacement, membersIndex = node.committedMembers.logIndex, CallTime())
+    fun advance(plan: MembersPlan): CompletableFuture<MembersStep> =
+        router.advance(plan, membersIndex = node.committedMembers.logIndex, CallTime())
 
     /** A strong read of the range as a whole. No change of the data runs during the [operation]. */
     fun <T> readState(operation: (AppliedState) -> T): CompletableFuture<T> = router.read(Consistency.STRONG, CallTime(), operation)
@@ -308,30 +360,6 @@ internal class Replica private constructor(
         node.terminate()
     }
 
-    /**
-     * Runs [call] in a span. It completes a new future rather than returning a dependent stage,
-     * because a dependent stage would hand callers a [CompletionException] around the failure.
-     */
-    private fun <T> traced(name: String, consistency: Consistency? = null, call: () -> CompletableFuture<T>): CompletableFuture<T> =
-        traced(name, consistency, finish = { it }, call)
-
-    private fun <T, R> traced(name: String, consistency: Consistency? = null, finish: (T) -> R, call: () -> CompletableFuture<T>): CompletableFuture<R> {
-        val span = tracer.spanBuilder("stoneforge.$name")
-            .setAttribute("stoneforge.node", config.nodeId)
-            .setAttribute("stoneforge.range", config.range.label)
-            .startSpan()
-        consistency?.let { span.setAttribute("stoneforge.consistency", it.name.lowercase()) }
-        val result = CompletableFuture<R>()
-
-        call().whenComplete { value, failure ->
-            span.finish(failure)
-
-            if (failure == null) result.complete(finish(value)) else result.completeExceptionally(failure)
-        }
-
-        return result
-    }
-
     companion object {
         /**
          * Creates the replica from what [database] holds. Call [start] to join the cluster. When the
@@ -345,18 +373,19 @@ internal class Replica private constructor(
             onRangesAdded: (List<KeyRange>) -> Unit = {},
             onDataChanged: (AppliedState) -> Unit = {},
         ): Replica {
-            val store = RocksRaftStore(database, config.range, config.nodeId, config.founders)
+            val id = ReplicaId(config.nodeId, RangeList.find(database, config.range.id)?.number ?: 0)
+            val store = RocksRaftStore(database, config.range, id, config.founders)
             val restored = store.restore()
             val state = AppliedState(database, config.range, onRangesAdded, onDataChanged)
-            if (state.hasData) onDataChanged(state)
+            if (state.hasData && state.appliedIndex > 0) onDataChanged(state)
 
             ReceivedFile.deleteOthers(database.receivedDirectory, config.range, keep = restored.dataToInstall(state)?.fileNames.orEmpty())
             logger.info(
-                "opening range {} on {}, voting={}, snapshotIndex={}, logEntries={}, appliedIndex={}",
-                config.range.label, config.nodeId, restored.localEndpointPersistentState.isVoting, restored.snapshotEntry?.index ?: 0, restored.logEntries.size, state.appliedIndex,
+                "opening range {} on {}, awaitsData={}, voting={}, snapshotIndex={}, logEntries={}, appliedIndex={}",
+                config.range.label, id, state.awaitsData, restored.localEndpointPersistentState.isVoting, restored.snapshotEntry?.index ?: 0, restored.logEntries.size, state.appliedIndex,
             )
 
-            return Replica(config, state, database, store, restored, runtime)
+            return Replica(config, id, state, database, store, restored, runtime)
         }
     }
 }
@@ -370,14 +399,4 @@ private fun RestoredRaftState.dataToInstall(state: AppliedState): SnapshotConten
     val chunk = (snapshot.operation as List<*>).single() as SnapshotChunk
 
     return chunk.operation as? SnapshotContent.ReceivedData
-}
-
-private fun Span.finish(failure: Throwable?) {
-    // A call that moves on to another range has a span there.
-    if (failure != null && failure !is OutsideRangeException) {
-        recordException(failure)
-        setStatus(StatusCode.ERROR)
-    }
-
-    end()
 }

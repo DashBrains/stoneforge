@@ -23,7 +23,7 @@ internal class ObservedLeaders {
     /** [hasFetchedData] says whether some node had already fetched the data of the range. */
     fun observe(sender: SimulatedNode, to: String, rangeId: Long, message: RaftMessage, hasFetchedData: Boolean) {
         if (message is TriggerLeaderElectionRequest) {
-            val isVoter = to in sender.replicas[rangeId].committedMembers.voting
+            val isVoter = to in sender.replicas[rangeId].committedMembers.votingNodeIds
             requests += LeadershipRequest(rangeId, to, hasFetchedData, isVoter)
         }
         // Only a transfer starts a non-sticky election. Count it once its candidate becomes leader.
