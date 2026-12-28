@@ -68,6 +68,13 @@ internal class ReceivedFile(private val path: Path) : AutoCloseable {
             .filter { it.name.startsWith(prefixOf(range)) && it.name !in keep }
             .forEach(Files::delete)
 
+        /** Deletes what is left of ranges that are not among the [held] ones. A crash can come right after this node has given one up. */
+        fun deleteForeign(directory: Path, held: Collection<KeyRange>) {
+            val labels = held.mapTo(mutableSetOf(), KeyRange::label)
+
+            directory.listDirectoryEntries().filter { it.name.substringBefore('-') !in labels }.forEach(Files::delete)
+        }
+
         private fun prefixOf(range: KeyRange) = "${range.label}-"
     }
 }

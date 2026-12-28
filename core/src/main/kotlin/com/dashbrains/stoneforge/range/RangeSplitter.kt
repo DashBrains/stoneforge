@@ -4,8 +4,8 @@ import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.raft.CallTime
 import com.dashbrains.stoneforge.raft.Replica
+import com.dashbrains.stoneforge.storage.CallMovedException
 import com.dashbrains.stoneforge.storage.KeyRange
-import com.dashbrains.stoneforge.storage.OutsideRangeException
 import io.microraft.executor.RaftNodeExecutor
 import org.rocksdb.RocksDBException
 import org.slf4j.LoggerFactory
@@ -110,7 +110,7 @@ internal class RangeSplitter(
     }
 
     private fun logUnexpected(range: KeyRange, failure: Throwable?) {
-        if (failure == null || failure is StoreException || failure is OutsideRangeException) return
+        if (failure == null || failure is StoreException || failure is CallMovedException) return
 
         logger.error("could not split range {}", range.label, failure)
     }

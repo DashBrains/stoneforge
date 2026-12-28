@@ -2,9 +2,9 @@ package com.dashbrains.stoneforge.raft
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.storage.AppliedState
+import com.dashbrains.stoneforge.storage.DataScope
 import com.dashbrains.stoneforge.storage.GroupMembers
 import com.dashbrains.stoneforge.storage.KeyRange
-import com.dashbrains.stoneforge.storage.NO_DATA_INDEX
 import com.dashbrains.stoneforge.storage.ReceivedFile
 import com.dashbrains.stoneforge.storage.ReceivedRange
 import io.microraft.model.impl.DefaultRaftModelFactory
@@ -53,6 +53,13 @@ internal class DataReceiver(
     private val unableSources = mutableSetOf<String>()
 
     /**
+     * Whether no voter could send everything that this node had. The range was cut, and the upper part has moved to other nodes. This
+     * node then accepts less, and gives up the keys that are missing. It can, because a node only leaves a
+     * range once the others have the data. If this node is a member of the upper range, it gets that from there.
+     */
+    private var acceptsLess = false
+
+    /**
      * Asks the [leader] for the first data of this range, unless that is on its way already. The caller repeats this
      * until the data is there, and keeps the messages of the leader from MicroRaft meanwhile.
      *
@@ -99,7 +106,7 @@ internal class DataReceiver(
             if (data.part.nextKey == null) {
                 current.pieces.last().file.finish()
                 val offer = current.offer
-                if (offer == null) finishFirst(current, data.part.viewEnd) else finish(current, offer)
+                if (offer == null) finishFirst(current, data.part.viewEnd) else finish(current, offer, data.part.viewEnd)
             } else {
                 current.nextKey = data.part.nextKey
                 request(current)
@@ -121,13 +128,14 @@ internal class DataReceiver(
         if (next != null && (next <= start || !KeyRange.isBefore(next, current.range.end))) {
             throw IOException("the data ends outside the requested interval")
         }
-        val end = next ?: if (current.isFirst) data.part.viewEnd else current.range.end
+        val end = next ?: if (current.scope == DataScope.ALL) current.range.end else data.part.viewEnd
         val isInside = data.part.entries.all { it.key >= start && KeyRange.isBefore(it.key, end) }
         val isOwn = data.part.rangeId == current.range.id || !current.isFirst && current.pieces.isNotEmpty()
         val isEndInside = end == current.range.end || end != null && end > current.range.start && KeyRange.isBefore(end, current.range.end)
 
         if (!isInside || !isOwn || !isEndInside) throw IOException("the data does not belong to the range")
-        if (data.part.appliedIndex == NO_DATA_INDEX) throw IOException("the sender has no data itself")
+        // A leader has applied at least the entry that began its term.
+        if (data.part.appliedIndex == 0L) throw IOException("the sender has no data itself")
     }
 
     /** Returns the piece that the [data] continues, which is a new one where the next range starts. */
@@ -159,7 +167,8 @@ internal class DataReceiver(
 
         // Random, because a restarted node must not reuse the number of a transfer that is still running.
         val id = random.nextLong()
-        val started = Transfer(id, state.range, source, offer)
+        val scope = if (offer == null) DataScope.ONLY_RANGE else if (acceptsLess) DataScope.WHAT_IS_HELD else DataScope.ALL
+        val started = Transfer(id, state.range, source, scope, offer)
         transfer = started
         logger.info("fetching data of range {} from {} for {}", state.range.label, source, offer?.let { "the snapshot at ${it.snapshotIndex}" } ?: "the first time")
         request(started)
@@ -177,11 +186,14 @@ internal class DataReceiver(
         val leader = offer.sender.nodeId
         val sources = listOf(leader) + offer.groupMembersView.votingMembers.map { it.nodeId }.filter { it != leader && it != nodeId }
 
-        return sources.firstOrNull { it !in unableSources } ?: leader.also { unableSources.clear() }
+        return sources.firstOrNull { it !in unableSources } ?: leader.also {
+            unableSources.clear()
+            acceptsLess = true
+        }
     }
 
     private fun request(current: Transfer) =
-        send(current.source, ReplicaMessage.DataRequest(current.id, current.nextKey, current.range.end, onlyThisRange = current.isFirst))
+        send(current.source, ReplicaMessage.DataRequest(current.id, current.nextKey, current.range.end, current.scope))
 
     private fun retryUntilDone(current: Transfer): Unit = runAfterSeconds(RETRY_SECONDS) {
         if (transfer !== current) return@runAfterSeconds
@@ -205,14 +217,17 @@ internal class DataReceiver(
         install(FirstData(piece.appliedIndex, piece.storedFileName, end))
     }
 
-    private fun finish(current: Transfer, latest: InstallSnapshotRequest) {
+    private fun finish(current: Transfer, latest: InstallSnapshotRequest, end: Bytes?) {
         val own = current.pieces.first()
         val following = current.pieces.drop(1).map { it.toReceivedRange() }
-        val received = SnapshotContent.ReceivedData(own.appliedIndex, own.storedFileName, following)
+        val received = SnapshotContent.ReceivedData(own.appliedIndex, own.storedFileName, following, cutAt = end.takeIf { it != current.range.end })
         transfer = null
         handedOver = received
         when {
-            received.appliedIndex >= latest.snapshotIndex -> unableSources.clear()
+            received.appliedIndex >= latest.snapshotIndex -> {
+                unableSources.clear()
+                acceptsLess = false
+            }
             // Unlike the leader, this one may stay behind, so the next request goes to another voter.
             current.source != latest.sender.nodeId -> unableSources += current.source
         }
@@ -261,7 +276,7 @@ internal class DataReceiver(
     }
 
     /** The [range] is what this node had when the transfer began. Without an [offer], it brings the first data of a new member. */
-    private class Transfer(val id: Long, val range: KeyRange, val source: String, var offer: InstallSnapshotRequest?) {
+    private class Transfer(val id: Long, val range: KeyRange, val source: String, val scope: DataScope, var offer: InstallSnapshotRequest?) {
         val isFirst = offer == null
         var nextKey = Bytes.EMPTY
 

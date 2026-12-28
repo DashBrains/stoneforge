@@ -10,8 +10,18 @@ import java.nio.ByteBuffer
 
 private val PREFIX = "range/".encodeToByteArray()
 
-/** A range on this node. While it [isHalfReplaced], nobody may use its data. A node that became a member later has none at first. */
-internal data class LocalRange(val range: KeyRange, val isHalfReplaced: Boolean)
+/**
+ * A range on this node, of which it has the replica [number]. While the data [isHalfReplaced], nobody may use it. A node
+ * that became a member later [awaitsData], and its empty replica does not mean that the keys are absent.
+ */
+internal data class LocalRange(
+    val range: KeyRange,
+    val number: Long = 0,
+    val isHalfReplaced: Boolean = false,
+    val awaitsData: Boolean = false,
+) {
+    val isUsable: Boolean get() = !isHalfReplaced && !awaitsData
+}
 
 /**
  * The ranges of a node, one record for each. There are gaps between them if other nodes hold the rest. Every
@@ -20,22 +30,25 @@ internal data class LocalRange(val range: KeyRange, val isHalfReplaced: Boolean)
  */
 internal object RangeList {
 
-    fun put(batch: WriteBatch, database: NodeDatabase, range: KeyRange, isHalfReplaced: Boolean = false) {
+    fun put(batch: WriteBatch, database: NodeDatabase, local: LocalRange) {
         val record = RangeRecord.newBuilder()
-            .setStart(ByteString.copyFrom(range.start.toByteArray()))
-            .setHalfReplaced(isHalfReplaced)
-        range.end?.let { record.setEnd(ByteString.copyFrom(it.toByteArray())) }
+            .setStart(ByteString.copyFrom(local.range.start.toByteArray()))
+            .setHalfReplaced(local.isHalfReplaced)
+            .setAwaitsFirstData(local.awaitsData)
+            .setReplicaNumber(local.number)
+        local.range.end?.let { record.setEnd(ByteString.copyFrom(it.toByteArray())) }
 
-        batch.put(database.metadata, keyOf(range.id), record.build().toByteArray())
+        batch.put(database.metadata, keyOf(local.range.id), record.build().toByteArray())
     }
 
-    /** Whether this node has a record of [range]. */
-    fun holds(database: NodeDatabase, range: KeyRange): Boolean = record(database, range) != null
+    fun delete(batch: WriteBatch, database: NodeDatabase, rangeId: Long) = batch.delete(database.metadata, keyOf(rangeId))
 
-    fun isHalfReplaced(database: NodeDatabase, range: KeyRange): Boolean = record(database, range)?.halfReplaced ?: false
+    /** Returns what this node holds of the range, or `null` if it has no replica of it. */
+    fun find(database: NodeDatabase, rangeId: Long): LocalRange? {
+        val key = keyOf(rangeId)
 
-    private fun record(database: NodeDatabase, range: KeyRange): RangeRecord? =
-        database.rocks.get(database.metadata, keyOf(range.id))?.let(RangeRecord::parseFrom)
+        return database.rocks.get(database.metadata, key)?.let { decode(key, it) }
+    }
 
     /** Returns the ranges in key order, as they were at [snapshot] or as they are now. */
     fun read(database: NodeDatabase, snapshot: Snapshot? = null): List<LocalRange> {
@@ -68,7 +81,10 @@ internal object RangeList {
         val record = RangeRecord.parseFrom(value)
         val end = if (record.hasEnd()) Bytes.of(record.end.toByteArray()) else null
 
-        return LocalRange(KeyRange(id, Bytes.of(record.start.toByteArray()), end), record.halfReplaced)
+        return LocalRange(
+            KeyRange(id, Bytes.of(record.start.toByteArray()), end), record.replicaNumber,
+            isHalfReplaced = record.halfReplaced, awaitsData = record.awaitsFirstData,
+        )
     }
 
     /** Two local ranges cannot apply changes to the same key. */

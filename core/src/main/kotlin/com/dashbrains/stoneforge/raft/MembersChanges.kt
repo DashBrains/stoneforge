@@ -1,7 +1,7 @@
 package com.dashbrains.stoneforge.raft
 
-import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.StoreException
+import com.dashbrains.stoneforge.storage.KeyRange
 import io.microraft.MembershipChangeMode
 import io.microraft.RaftNode
 import io.microraft.RaftRole
@@ -19,13 +19,15 @@ internal class MembersChanges(
     private val local: LocalRaft,
     private val config: ReplicaConfig,
     private val clock: Clock,
-    /** Where the range ends after the last applied entry. */
-    private val currentEnd: () -> Bytes?,
+    /** The range as of the last applied entry. */
+    private val currentRange: () -> KeyRange,
+    /** Returns the nodes that have reported the range with this end. */
+    private val holdersUpToEndOf: (KeyRange) -> Set<String>,
 ) {
 
-    /** The revision also keeps a delayed request from interfering with a later replacement. */
-    fun advance(replacement: Replacement, membersIndex: Long): CompletableFuture<ReplacementStep> {
-        val result = CompletableFuture<ReplacementStep>()
+    /** The revision keeps a delayed request from interfering with a later change. */
+    fun advance(plan: MembersPlan, membersIndex: Long): CompletableFuture<MembersStep> {
+        val result = CompletableFuture<MembersStep>()
 
         node.report.whenComplete { ordered, failure ->
             val report = ordered?.result
@@ -33,8 +35,15 @@ internal class MembersChanges(
             if (report == null || report.role != RaftRole.LEADER || report.committedMembers.logIndex != membersIndex) {
                 result.completeExceptionally(StoreException.Unavailable(failure))
             } else {
-                val step = replacement.nextStep(viewOf(report))
-                if (step == ReplacementStep.Remove(config.nodeId)) handOver(report, result) else take(step, report.committedMembers.logIndex, result)
+                val view = viewOf(report)
+                val step = plan.nextStep(view)
+                if (step == MembersStep.Remove(config.nodeId)) {
+                    val move = plan as? Move
+                    val candidates = if (move == null) view.voters else view.voters intersect view.caughtUp
+                    handOver(report, candidates, move?.to, result)
+                } else {
+                    take(step, report, result)
+                }
             }
         }
 
@@ -46,27 +55,36 @@ internal class MembersChanges(
      * its log. If this one restarted with it as a voter, it would count its own vote, which the others no longer
      * do, and could win an election without the newest writes. MicroRaft cannot restore it as a learner.
      */
-    private fun handOver(report: RaftNodeReport, result: CompletableFuture<ReplacementStep>) {
-        val target = report.committedMembers.votingMembers.firstOrNull { report.canTransferLeadershipTo(it as NodeId, clock.millis()) }
-            ?: return result.finish(ReplacementStep.Wait("no other voter can take over the range from ${config.nodeId}"))
+    private fun handOver(report: RaftNodeReport, candidates: Set<String>, preferred: String?, result: CompletableFuture<MembersStep>) {
+        val now = clock.millis()
+        val ready = report.committedMembers.votingMembers.filter {
+            it.nodeId in candidates && it != node.localEndpoint && report.canTransferLeadershipTo(it.asReplica, now)
+        }
+        val target = ready.firstOrNull { it.nodeId == preferred } ?: ready.firstOrNull()
+            ?: return result.finish(MembersStep.Wait("no other voter can take over the range from ${config.nodeId}"))
 
         node.transferLeadership(target).whenComplete { _, failure ->
-            if (failure == null) result.finish(ReplacementStep.Wait("${config.nodeId} led the range until now")) else result.completeExceptionally(StoreException.Unavailable(failure))
+            if (failure == null) result.finish(MembersStep.Wait("${config.nodeId} led the range until now")) else result.completeExceptionally(StoreException.Unavailable(failure))
         }
     }
 
-    private fun CompletableFuture<ReplacementStep>.finish(step: ReplacementStep) {
+    private fun CompletableFuture<MembersStep>.finish(step: MembersStep) {
         complete(step)
     }
 
     /** MicroRaft refuses the change if the members are no longer those of the entry at [membersIndex]. */
-    private fun take(step: ReplacementStep, membersIndex: Long, result: CompletableFuture<ReplacementStep>) {
+    private fun take(step: MembersStep, report: RaftNodeReport, result: CompletableFuture<MembersStep>) {
+        val members = report.committedMembers.toGroupMembers()
+        val membersIndex = report.committedMembers.logIndex
         val (member, mode) = when (step) {
-            is ReplacementStep.AddLearner -> NodeId(step.nodeId) to MembershipChangeMode.ADD_LEARNER
-            is ReplacementStep.Promote -> NodeId(step.nodeId) to MembershipChangeMode.ADD_OR_PROMOTE_TO_FOLLOWER
-            is ReplacementStep.Remove -> NodeId(step.nodeId) to MembershipChangeMode.REMOVE_MEMBER
-            is ReplacementStep.Wait, is ReplacementStep.Refused, is ReplacementStep.Done -> return result.finish(step)
+            // Every replica that the node had before was removed by a change up to that entry, so its number is lower.
+            is MembersStep.AddLearner -> ReplicaId(step.nodeId, membersIndex + 1).takeIf { members.replicaOf(step.nodeId) == null } to MembershipChangeMode.ADD_LEARNER
+            is MembersStep.Promote -> members.replicaOf(step.nodeId) to MembershipChangeMode.ADD_OR_PROMOTE_TO_FOLLOWER
+            is MembersStep.Remove -> members.replicaOf(step.nodeId) to MembershipChangeMode.REMOVE_MEMBER
+            is MembersStep.Wait, is MembersStep.Refused, is MembersStep.Done -> return result.finish(step)
         }
+
+        if (member == null) return result.finish(MembersStep.Refused("the members do not allow the step $step"))
 
         local.changeMember(member, mode, membersIndex).whenComplete { _, failure ->
             if (failure == null) result.finish(step) else result.completeExceptionally(failure)
@@ -79,12 +97,16 @@ internal class MembersChanges(
         val oldestAnswer = clock.millis() - TimeUnit.SECONDS.toMillis(config.raft.leaderHeartbeatTimeoutSecs)
         val oldestEntry = report.log.commitIndex - config.raft.commitCountToTakeSnapshot / MISSING_ENTRY_DIVISOR
 
+        val members = report.committedMembers.toGroupMembers()
+        val range = currentRange()
+
         return LeaderView(
-            members = report.committedMembers.toGroupMembers(),
-            firstMembers = report.initialMembers.toGroupMembers(),
+            members = members.nodeIds,
+            voters = members.votingNodeIds,
             voterCount = config.voterCount,
-            end = currentEnd(),
-            caughtUp = matchIndexes.filterValues { it >= oldestEntry }.keys.map { it.nodeId }.toSet(),
+            splitsApplied = holdersUpToEndOf(range) + config.nodeId,
+            end = range.end,
+            caughtUp = matchIndexes.filterValues { it >= oldestEntry }.keys.map { it.nodeId }.toSet() + config.nodeId,
             answering = report.heartbeatTimestamps.filter { (member, time) -> member in matchIndexes && time >= oldestAnswer }.keys
                 .map { it.nodeId }.toSet() + config.nodeId,
         )

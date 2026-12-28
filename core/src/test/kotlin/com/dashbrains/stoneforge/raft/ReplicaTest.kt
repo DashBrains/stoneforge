@@ -119,7 +119,7 @@ class ReplicaTest {
 
         // Until the start finishes, the received file still has to be installed.
         replica.receive("n2", dataRequest)
-        replica.receive("n2", ReplicaMessage.Raft(snapshotOffer("n2", snapshotIndex = 10, term = 2)))
+        replica.receive("n2", ReplicaMessage.Raft(snapshotOffer("n2", snapshotIndex = 10, term = 2), receiver = 0))
         loop.runFor(100)
         assertEquals(emptyList(), sent)
 
@@ -257,7 +257,7 @@ class ReplicaTest {
 
     /** Leaves the database as a crash would, after it recorded received data but before it installed it. */
     private fun prepareUninstalledData() {
-        val store = RocksRaftStore(database, KeyRange.ALL, "n1", setOf("n1", "n2", "n3"))
+        val store = RocksRaftStore(database, KeyRange.ALL, ReplicaId("n1", 0), setOf("n1", "n2", "n3"))
         store.persistSnapshotChunk(snapshotChunk(index = 5, term = 1, SnapshotContent.ReceivedData(7, "1-data.sst")))
         store.flush()
 
@@ -284,6 +284,6 @@ class ReplicaTest {
             .setTracerProvider(SdkTracerProvider.builder().addSpanProcessor(SimpleSpanProcessor.create(spans)).build())
             .build()
 
-        return Replica.open(config, database, ReplicaRuntime(executor, transport, loop.clock, Random(1), telemetry))
+        return Replica.open(config, database, ReplicaRuntime(executor, transport, loop.clock, Random(1), openTelemetry = telemetry))
     }
 }

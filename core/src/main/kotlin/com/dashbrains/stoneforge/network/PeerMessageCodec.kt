@@ -17,9 +17,12 @@ import com.dashbrains.stoneforge.network.proto.WriteRequestMessage
 import com.dashbrains.stoneforge.raft.ChangeResult
 import com.dashbrains.stoneforge.raft.LogOperation
 import com.dashbrains.stoneforge.raft.LogRecordCodec
+import com.dashbrains.stoneforge.raft.Move
+import com.dashbrains.stoneforge.raft.Replacement
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.raft.toByteString
 import com.dashbrains.stoneforge.raft.toBytes
+import com.dashbrains.stoneforge.storage.DataScope
 import com.dashbrains.stoneforge.storage.GroupMembers
 import com.dashbrains.stoneforge.storage.StatePart
 
@@ -33,14 +36,17 @@ internal object PeerMessageCodec {
             is ReplicaMessage.ReadRequest -> encoded.setRangeReadRequest(RangeMessageCodec.encode(message))
             is ReplicaMessage.ReadAnswer -> encoded.setRangeReadAnswer(RangeMessageCodec.encode(message))
             is ReplicaMessage.ReadMoved -> encoded.setRangeReadMoved(KeysMovedMessage.newBuilder().setCallId(message.callId))
-            is ReplicaMessage.Raft -> encoded.setRaft(RaftMessageCodec.encode(message.message))
+            is ReplicaMessage.Raft -> encoded.setRaft(RaftMessageCodec.encode(message.message, message.receiver))
             is ReplicaMessage.DataRequest -> encoded.setDataRequest(encode(message))
             is ReplicaMessage.Data -> encoded.setData(encode(message))
             is ReplicaMessage.DataExpired -> encoded.setDataExpired(DataExpiredMessage.newBuilder().setTransferId(message.transferId))
             is ReplicaMessage.ChangeRequest -> encode(message, encoded)
             is ReplicaMessage.ChangeAnswer -> encode(message, encoded)
-            is ReplicaMessage.ReplacementRequest -> encoded.setReplacementRequest(ReplacementMessageCodec.encode(message))
-            is ReplicaMessage.ReplacementAnswer -> encoded.setReplacementAnswer(ReplacementMessageCodec.encode(message))
+            is ReplicaMessage.MembersRequest -> when (val plan = message.plan) {
+                is Replacement -> encoded.setReplacementRequest(ReplacementMessageCodec.encode(message, plan))
+                is Move -> encoded.setMoveRequest(ReplacementMessageCodec.encode(message, plan))
+            }
+            is ReplicaMessage.MembersAnswer -> encoded.setReplacementAnswer(ReplacementMessageCodec.encode(message))
             is ReplicaMessage.ReadIndexRequest -> encoded.setReadIndexRequest(ReadIndexRequestMessage.newBuilder().setCallId(message.callId))
             is ReplicaMessage.ReadIndex -> encoded.setReadIndex(
                 ReadIndexMessage.newBuilder().setCallId(message.callId).setIndex(message.index),
@@ -58,9 +64,10 @@ internal object PeerMessageCodec {
         PeerMessage.ContentCase.RANGE_READ_REQUEST -> RangeMessageCodec.decode(message.rangeReadRequest)
         PeerMessage.ContentCase.RANGE_READ_ANSWER -> RangeMessageCodec.decode(message.rangeReadAnswer)
         PeerMessage.ContentCase.RANGE_READ_MOVED -> ReplicaMessage.ReadMoved(message.rangeReadMoved.callId)
-        PeerMessage.ContentCase.RAFT -> ReplicaMessage.Raft(RaftMessageCodec.decode(from, message.rangeId, message.raft))
+        PeerMessage.ContentCase.RAFT -> ReplicaMessage.Raft(RaftMessageCodec.decode(from, message.rangeId, message.raft), message.raft.receiverNumber)
         PeerMessage.ContentCase.DATA_REQUEST -> message.dataRequest.run {
-            ReplicaMessage.DataRequest(transferId, start.toBytes(), if (hasEnd()) end.toBytes() else null, onlyThisRange)
+            val scope = if (onlyThisRange) DataScope.ONLY_RANGE else if (acceptsLess) DataScope.WHAT_IS_HELD else DataScope.ALL
+            ReplicaMessage.DataRequest(transferId, start.toBytes(), if (hasEnd()) end.toBytes() else null, scope)
         }
         PeerMessage.ContentCase.DATA -> decode(message.data)
         PeerMessage.ContentCase.DATA_EXPIRED -> ReplicaMessage.DataExpired(message.dataExpired.transferId)
@@ -72,6 +79,7 @@ internal object PeerMessageCodec {
         PeerMessage.ContentCase.KEYS_MOVED -> ReplicaMessage.ChangeAnswer(message.keysMoved.callId, ChangeResult.KeysMoved)
         PeerMessage.ContentCase.REPLACEMENT_REQUEST -> ReplacementMessageCodec.decode(message.replacementRequest)
         PeerMessage.ContentCase.REPLACEMENT_ANSWER -> ReplacementMessageCodec.decode(message.replacementAnswer)
+        PeerMessage.ContentCase.MOVE_REQUEST -> ReplacementMessageCodec.decode(message.moveRequest)
         PeerMessage.ContentCase.READ_INDEX_REQUEST -> ReplicaMessage.ReadIndexRequest(message.readIndexRequest.callId)
         PeerMessage.ContentCase.READ_INDEX -> message.readIndex.run { ReplicaMessage.ReadIndex(callId, index) }
         PeerMessage.ContentCase.CALL_FAILED -> message.callFailed.run { ReplicaMessage.CallFailed(callId, hadNoEffect) }
@@ -81,7 +89,8 @@ internal object PeerMessageCodec {
 
     private fun encode(request: ReplicaMessage.DataRequest): DataRequestMessage {
         val encoded = DataRequestMessage.newBuilder().setTransferId(request.transferId).setStart(request.start.toByteString())
-            .setOnlyThisRange(request.onlyThisRange)
+            .setOnlyThisRange(request.scope == DataScope.ONLY_RANGE)
+            .setAcceptsLess(request.scope == DataScope.WHAT_IS_HELD)
         request.end?.let { encoded.setEnd(it.toByteString()) }
 
         return encoded.build()

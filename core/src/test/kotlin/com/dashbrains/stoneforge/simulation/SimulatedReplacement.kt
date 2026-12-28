@@ -1,8 +1,8 @@
 package com.dashbrains.stoneforge.simulation
 
 import com.dashbrains.stoneforge.StoreException
+import com.dashbrains.stoneforge.raft.MembersStep
 import com.dashbrains.stoneforge.raft.Replacement
-import com.dashbrains.stoneforge.raft.ReplacementStep
 import com.dashbrains.stoneforge.range.NodeReplacement
 import com.dashbrains.stoneforge.range.RangeHolding
 import java.util.concurrent.CompletableFuture
@@ -22,13 +22,13 @@ internal class SimulatedReplacement(private val cluster: SimulatedCluster, old: 
     val replacement = Replacement(old, new)
 
     /** The committed steps with the range that they changed. */
-    val steps = mutableListOf<Pair<Long, ReplacementStep>>()
+    val steps = mutableListOf<Pair<Long, MembersStep>>()
 
     /** What the hosts reported, with their IDs. */
     val progress = mutableListOf<Pair<String, String>>()
 
     /** Runs right after a step was committed. */
-    var afterStep: (rangeId: Long, step: ReplacementStep) -> Unit = { _, _ -> }
+    var afterStep: (rangeId: Long, step: MembersStep) -> Unit = { _, _ -> }
 
     var isDone = false
         private set
@@ -47,7 +47,7 @@ internal class SimulatedReplacement(private val cluster: SimulatedCluster, old: 
 
     fun start() = tick()
 
-    fun stepsIn(rangeId: Long): List<ReplacementStep> = steps.filter { it.first == rangeId }.map { it.second }
+    fun stepsIn(rangeId: Long): List<MembersStep> = steps.filter { it.first == rangeId }.map { it.second }
 
     private fun tick() {
         if (isDone) return
@@ -103,10 +103,10 @@ internal class SimulatedReplacement(private val cluster: SimulatedCluster, old: 
             driver.close()
         }
 
-        private fun advance(rangeId: Long, replacement: Replacement): CompletableFuture<ReplacementStep> {
+        private fun advance(rangeId: Long, replacement: Replacement): CompletableFuture<MembersStep> {
             val answer = host.replicas.advance(rangeId, replacement)
             answer.thenAccept { step ->
-                val isChange = step is ReplacementStep.AddLearner || step is ReplacementStep.Remove || step is ReplacementStep.Promote
+                val isChange = step is MembersStep.AddLearner || step is MembersStep.Remove || step is MembersStep.Promote
                 if (!isChange) return@thenAccept
 
                 steps += rangeId to step

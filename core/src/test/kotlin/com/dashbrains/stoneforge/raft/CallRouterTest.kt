@@ -265,19 +265,19 @@ internal class CallRouterTest : FollowerTest() {
     private fun elect() {
         val builders = { term: Int, isPreVote: Boolean ->
             if (isPreVote) {
-                models.createPreVoteResponseBuilder().setGroupId(raftGroupId(1)).setSender(NodeId("n3")).setTerm(term).setGranted(true).build()
+                models.createPreVoteResponseBuilder().setGroupId(raftGroupId(1)).setSender(ReplicaId("n3", 0)).setTerm(term).setGranted(true).build()
             } else {
-                models.createVoteResponseBuilder().setGroupId(raftGroupId(1)).setSender(NodeId("n3")).setTerm(term).setGranted(true).build()
+                models.createVoteResponseBuilder().setGroupId(raftGroupId(1)).setSender(ReplicaId("n3", 0)).setTerm(term).setGranted(true).build()
             }
         }
         raftMessages.clear()
         assertEquals(true, loop.runUntil(10_000) { raftMessages.any { it is PreVoteRequest } }, "the node started no election")
-        replica.receive("n3", ReplicaMessage.Raft(builders(raftMessages.last { it is PreVoteRequest }.term, true)))
+        replica.receive("n3", ReplicaMessage.Raft(builders(raftMessages.last { it is PreVoteRequest }.term, true), receiver = 0))
         assertEquals(true, loop.runUntil(1_000) { raftMessages.any { it is VoteRequest } }, "the node asked for no vote")
-        replica.receive("n3", ReplicaMessage.Raft(builders(raftMessages.last { it is VoteRequest }.term, false)))
+        replica.receive("n3", ReplicaMessage.Raft(builders(raftMessages.last { it is VoteRequest }.term, false), receiver = 0))
     }
 
-    private fun loggedWrites(): List<Long> = RocksRaftStore(database, KeyRange.ALL, "n1", setOf("n1", "n2", "n3")).restore().logEntries
+    private fun loggedWrites(): List<Long> = RocksRaftStore(database, KeyRange.ALL, ReplicaId("n1", 0), setOf("n1", "n2", "n3")).restore().logEntries
         .filter { it.operation is LogOperation.ApplyWrite }.map { it.index }
 
     private fun failureOf(call: CompletableFuture<*>): Throwable? = call.handle { _, failure -> failure }.getNow(null)

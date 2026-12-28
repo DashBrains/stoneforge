@@ -10,7 +10,7 @@ import io.microraft.report.RaftGroupMembers
 private val models = DefaultRaftModelFactory()
 
 internal fun groupMembersOf(members: Collection<RaftEndpoint>, votingMembers: Collection<RaftEndpoint>) =
-    GroupMembers(members.mapTo(linkedSetOf()) { it.nodeId }, votingMembers.mapTo(linkedSetOf()) { it.nodeId })
+    GroupMembers(members.mapTo(linkedSetOf()) { it.asReplica }, votingMembers.mapTo(linkedSetOf()) { it.asReplica })
 
 internal fun RaftGroupMembers.toGroupMembers(): GroupMembers = groupMembersOf(members, votingMembers)
 
@@ -22,10 +22,6 @@ internal fun MembersRecord.toView(logIndex: Long): RaftGroupMembersView = GroupM
 
 internal fun GroupMembers.toView(logIndex: Long): RaftGroupMembersView = models.createRaftGroupMembersViewBuilder()
     .setLogIndex(logIndex)
-    .setMembers(endpoints)
-    .setVotingMembers(votingEndpoints)
+    .setMembers(all)
+    .setVotingMembers(voting)
     .build()
-
-internal val GroupMembers.endpoints: List<NodeId> get() = all.map(::NodeId)
-
-internal val GroupMembers.votingEndpoints: List<NodeId> get() = endpoints.filter { it.value in voting }

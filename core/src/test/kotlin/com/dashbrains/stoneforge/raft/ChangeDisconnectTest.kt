@@ -113,7 +113,7 @@ internal class ChangeDisconnectTest : FollowerTest() {
         val split = replica.split(key)
         assertIs<LogOperation.Split>(awaitRequest<ReplicaMessage.ChangeRequest>().change)
         val step = replica.advance(Replacement("n3", "n4"))
-        awaitRequest<ReplicaMessage.ReplacementRequest>()
+        awaitRequest<ReplicaMessage.MembersRequest>()
 
         replica.connectionLost(leaderStream)
         loop.runFor(1_000)

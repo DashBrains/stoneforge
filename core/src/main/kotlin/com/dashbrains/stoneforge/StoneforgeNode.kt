@@ -18,6 +18,7 @@ import com.dashbrains.stoneforge.range.NodeReplicas
 import com.dashbrains.stoneforge.range.OwnRegistration
 import com.dashbrains.stoneforge.range.RangeExecutors
 import com.dashbrains.stoneforge.range.RangeHolding
+import com.dashbrains.stoneforge.range.RangeMoves
 import com.dashbrains.stoneforge.range.RangeRuntime
 import com.dashbrains.stoneforge.range.RangeSplitter
 import com.dashbrains.stoneforge.range.SplitData
@@ -61,6 +62,7 @@ class StoneforgeNode private constructor(
     internal val nodes: StoredNodeList,
     internal val replicas: NodeReplicas,
     private val replacement: NodeReplacement,
+    private val moves: RangeMoves,
     /** What runs from time to time. It ends together with the replicas. */
     private val upkeep: List<AutoCloseable>,
     private val server: Server,
@@ -90,6 +92,8 @@ class StoneforgeNode private constructor(
         onProgress: (String) -> Unit = {},
     ): CompletableFuture<Unit> = replacement.start(deadNodeId, newNodeId, onProgress)
 
+    internal fun moveRange(rangeId: Long, from: String, to: String): CompletableFuture<Unit> = moves.move(rangeId, from, to)
+
     /**
      * Stops the node and waits until its data is safe to open again. A callback of a call or of
      * [stopped] can run on a thread of the node, which cannot wait for itself. Close the node on
@@ -102,6 +106,7 @@ class StoneforgeNode private constructor(
         check(!executors.isCurrentThread) { "a callback cannot close the node it runs on, use another thread" }
 
         replacement.close()
+        moves.close()
         closeOnce(timeoutSeconds)
     }
 
@@ -165,13 +170,15 @@ class StoneforgeNode private constructor(
                     executors.forRouting(), System::nanoTime, random,
                     streams = transportConnections::streams, send = transportConnections::send, sendToNode = transportConnections::send,
                 )
-                val running = NodeReplicas.open(identity, database, routing) { range, onRangesAdded ->
+                val running = NodeReplicas.open(identity, database, routing) { range, onRangesAdded, holdersUpToEndOf ->
                     val transport = ReplicaTransport { target, message -> transportConnections.send(target, range.id, message) }
+
+                    val executor = executors.forRange(range)
 
                     Replica.open(
                         ReplicaConfig(options.nodeId, identity.firstMembersOf(range), range, raft, voterCount = identity.votersPerRange),
                         database,
-                        ReplicaRuntime(executors.forRange(range), transport, clock, random, options.openTelemetry),
+                        ReplicaRuntime(executor, transport, clock, random, holdersUpToEndOf, options.openTelemetry, release = { executors.release(executor) }),
                         onRangesAdded,
                         onDataChanged = { state -> if (range.isCluster) nodes.offer(NodeRecords.read(state)) },
                     )
@@ -213,20 +220,30 @@ class StoneforgeNode private constructor(
                 peerServer.start()
                 logger.info("node {} listens for other nodes on {}", options.nodeId, address)
 
+                val newNodeCheck = NewNodeCheck(identity, nodes::current, directory::reachableAddress)
                 val replacement = NodeReplacement(
                     nodeId = identity.nodeId,
                     founders = identity.members,
                     nodes = nodes::current,
                     ranges = { running.locations.all.map(RangeHolding::range) },
                     advance = running::advance,
-                    problemWith = NewNodeCheck(identity, nodes::current, directory::reachableAddress)::problemWith,
+                    problemWith = newNodeCheck::problemWith,
                     remove = registry::remove,
+                    isStopping = { running.isStopping },
+                    executor = upkeep,
+                    clock = clock,
+                )
+                val moves = RangeMoves(
+                    nodes = nodes::current,
+                    advance = running::advance,
+                    problemWith = newNodeCheck::problemWith,
                     isStopping = { running.isStopping },
                     executor = upkeep,
                     clock = clock,
                 )
                 val balancer = LeaderBalancer(
                     nodeId = identity.nodeId,
+                    voterCount = identity.votersPerRange,
                     replicas = running::activeReplicas,
                     locations = running.locations,
                     executor = upkeep,
@@ -246,6 +263,7 @@ class StoneforgeNode private constructor(
                 val upkeepTasks = listOf(balancer, registration)
                 running.stopped.thenRun {
                     replacement.close()
+                    moves.close()
                     upkeepTasks.forEach(AutoCloseable::close)
                     transportConnections.close()
                     peerServer.shutdownNow()
@@ -266,7 +284,7 @@ class StoneforgeNode private constructor(
                     ).start()
                 }
 
-                return StoneforgeNode(database, executors, transportConnections, peers, nodes, running, replacement, upkeepTasks, peerServer)
+                return StoneforgeNode(database, executors, transportConnections, peers, nodes, running, replacement, moves, upkeepTasks, peerServer)
             } catch (failure: Throwable) {
                 try {
                     server?.let { stopServer(it, STOP_TIMEOUT_SECONDS) }

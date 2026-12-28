@@ -8,12 +8,12 @@ import com.dashbrains.stoneforge.raft.CallTime
 import com.dashbrains.stoneforge.raft.ChangeResult
 import com.dashbrains.stoneforge.raft.LeaderCalls
 import com.dashbrains.stoneforge.raft.LogOperation
+import com.dashbrains.stoneforge.raft.MembersPlan
+import com.dashbrains.stoneforge.raft.MembersStep
 import com.dashbrains.stoneforge.raft.PeerStream
 import com.dashbrains.stoneforge.raft.PendingCalls
 import com.dashbrains.stoneforge.raft.RangeRead
 import com.dashbrains.stoneforge.raft.RangeReadResult
-import com.dashbrains.stoneforge.raft.Replacement
-import com.dashbrains.stoneforge.raft.ReplacementStep
 import com.dashbrains.stoneforge.raft.Replica
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.raft.TICK_MILLIS
@@ -94,8 +94,8 @@ internal class RangeRouting(
     fun readNodes(): CompletableFuture<NodeList> =
         reads.read(KeyRange.CLUSTER.id, RangeRead.Nodes, Consistency.STRONG, CallTime()) { (it as RangeReadResult.Nodes).list }
 
-    /** Asks the leader of a range to take one step of [replacement]. See [Replica.advance]. */
-    fun advance(rangeId: Long, replacement: Replacement): CompletableFuture<ReplacementStep> = pending.start(RemoteStep(rangeId, replacement))
+    /** Asks the leader of a range to take one step of [plan]. See [Replica.advance]. */
+    fun advance(rangeId: Long, plan: MembersPlan): CompletableFuture<MembersStep> = pending.start(RemoteStep(rangeId, plan))
 
     /** Calls [onHandled] once the [message] is handled, so that the sender waits while this node is behind. */
     fun receive(sender: String, message: NodeMessage, onHandled: () -> Unit) = executeAnd(onHandled) {
@@ -113,7 +113,7 @@ internal class RangeRouting(
      */
     fun awaits(message: ReplicaMessage): Boolean = when (message) {
         is ReplicaMessage.ReadAnswer, is ReplicaMessage.ReadMoved -> reads.awaits(message.callId)
-        is ReplicaMessage.ChangeAnswer, is ReplicaMessage.ReplacementAnswer -> changes.awaits(message.callId)
+        is ReplicaMessage.ChangeAnswer, is ReplicaMessage.MembersAnswer -> changes.awaits(message.callId)
         is ReplicaMessage.CallFailed -> changes.awaits(message.callId) || reads.awaits(message.callId)
         else -> false
     }
@@ -132,7 +132,7 @@ internal class RangeRouting(
 
     /** This node can have become the leader since the call began. */
     private fun changeHere(rangeId: Long, change: LogOperation.Change): CompletableFuture<ChangeResult> {
-        val replica = replicas().find { it.range.id == rangeId } ?: return CompletableFuture.failedFuture(StoreException.Unavailable())
+        val replica = replicas().find { it.range.id == rangeId && it.canServe } ?: return CompletableFuture.failedFuture(StoreException.Unavailable())
         val result = CompletableFuture<ChangeResult>()
         replica.changeHere(change).whenComplete { answer, failure ->
             execute { if (failure == null) result.complete(answer) else result.completeExceptionally(failure) }
@@ -161,16 +161,16 @@ internal class RangeRouting(
         false
     }
 
-    private inner class RemoteStep(rangeId: Long, private val replacement: Replacement) :
-        LeaderCalls.LeaderCall<ReplacementStep, ReplacementStep>(changes, CallTime(), rangeId, { leaderOf(rangeId) }) {
+    private inner class RemoteStep(rangeId: Long, private val plan: MembersPlan) :
+        LeaderCalls.LeaderCall<MembersStep, MembersStep>(changes, CallTime(), rangeId, { leaderOf(rangeId) }) {
 
         /** Taken once, so that a request which waits for a leader cannot act on members that the caller has not seen. */
         private val membersIndex = locations[rangeId]?.membersIndex ?: 0
 
-        override fun decode(answer: ReplicaMessage.Call) = (answer as? ReplicaMessage.ReplacementAnswer)?.step
+        override fun decode(answer: ReplicaMessage.Call) = (answer as? ReplicaMessage.MembersAnswer)?.step
 
-        override fun request(id: Long) = ReplicaMessage.ReplacementRequest(id, replacement, membersIndex)
+        override fun request(id: Long) = ReplicaMessage.MembersRequest(id, plan, membersIndex)
 
-        override fun accept(answer: ReplacementStep) = finish(answer)
+        override fun accept(answer: MembersStep) = finish(answer)
     }
 }

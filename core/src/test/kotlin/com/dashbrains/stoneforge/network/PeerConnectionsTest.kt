@@ -6,7 +6,7 @@ import com.dashbrains.stoneforge.StoneforgeNode
 import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.network.proto.PeerEnvelope
 import com.dashbrains.stoneforge.network.proto.PeerMessage
-import com.dashbrains.stoneforge.raft.NodeId
+import com.dashbrains.stoneforge.raft.ReplicaId
 import com.dashbrains.stoneforge.raft.PeerStream
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.raft.raftGroupId
@@ -159,7 +159,7 @@ class PeerConnectionsTest {
         val placementHash = identityOf("n1", splitKeys = emptyList()).placementHash()
         startServer("n2", splitKeys = emptyList())
         val heartbeat = DefaultRaftModelFactory().createAppendEntriesRequestBuilder()
-            .setGroupId(raftGroupId(1)).setSender(NodeId("n2")).setTerm(1)
+            .setGroupId(raftGroupId(1)).setSender(ReplicaId("n2", 0)).setTerm(1)
             .setPreviousLogTerm(0).setPreviousLogIndex(0).setCommitIndex(0).setLogEntries(emptyList())
             .setQuerySequenceNumber(0).setFlowControlSequenceNumber(0).build()
 
@@ -170,7 +170,7 @@ class PeerConnectionsTest {
             ).use { leader ->
                 val readyBy = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
                 while (true) {
-                    leader.send("n1", rangeId = 1, ReplicaMessage.Raft(heartbeat))
+                    leader.send("n1", rangeId = 1, ReplicaMessage.Raft(heartbeat, receiver = 0))
                     val reply = received.poll(50, TimeUnit.MILLISECONDS)?.message as? ReplicaMessage.Raft
                     if (reply?.message is AppendEntriesSuccessResponse) break
                     assertTrue(System.nanoTime() < readyBy, "the follower never acknowledged the leader")

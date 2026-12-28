@@ -3,10 +3,8 @@ package com.dashbrains.stoneforge.raft
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.storage.AppliedState
 import com.dashbrains.stoneforge.storage.GroupMembers
-import com.dashbrains.stoneforge.storage.KeyRange
 import io.microraft.impl.statemachine.InternalCommitAware
 import io.microraft.statemachine.StateMachine
-import org.rocksdb.WriteBatch
 import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.nio.file.Files
@@ -14,11 +12,6 @@ import java.nio.file.Path
 import java.util.function.Consumer
 
 private val logger = LoggerFactory.getLogger(ReplicatedStateMachine::class.java)
-
-/** Adds to a batch what the Raft group of a new range starts with. See [RocksRaftStore.putFirstState]. */
-internal fun interface FirstRaftState {
-    fun add(batch: WriteBatch, newRange: KeyRange, members: GroupMembers?)
-}
 
 /**
  * Applies committed log entries to [state]. Reads of user data do not pass through here.
@@ -30,7 +23,7 @@ internal fun interface FirstRaftState {
 internal class ReplicatedStateMachine(
     private val state: AppliedState,
     private val receivedDirectory: Path,
-    private val addRaftState: FirstRaftState,
+    private val newRanges: NewRanges,
     private val onApplyFailure: (Throwable) -> Unit,
     /** The members of the range as of the entry that is being applied. */
     private val currentMembers: () -> GroupMembers,
@@ -68,10 +61,13 @@ internal class ReplicatedStateMachine(
         snapshotChunkConsumer.accept(SnapshotContent.AppliedData)
     }
 
-    /** MicroRaft also calls this on every restart, usually when the data already covers the snapshot. */
+    /**
+     * MicroRaft also calls this on every restart, usually when the data already covers the snapshot. A replica that
+     * awaits its first data can have a snapshot too, which says where the log of a range starts that a split created.
+     */
     override fun installSnapshot(commitIndex: Long, snapshotChunks: List<Any>) {
         requireNoFailure()
-        if (commitIndex <= state.appliedIndex) return
+        if (commitIndex <= state.appliedIndex || state.awaitsData) return
 
         val files = stopOnFailure {
             val received = snapshotChunks.single() as? SnapshotContent.ReceivedData
@@ -80,8 +76,9 @@ internal class ReplicatedStateMachine(
             }
 
             val following = received.following.associateBy { it.id }
-            state.replaceWith(received.fileName?.let(receivedDirectory::resolve), received.appliedIndex, received.following) { batch, range ->
-                addRaftState.add(batch, range, following.getValue(range.id).firstMembers)
+            val foreign = received.following.filterNot { newRanges.isMember(it.id, it.firstMembers) }.mapTo(mutableSetOf()) { it.id }
+            state.replaceWith(received.fileName?.let(receivedDirectory::resolve), received.appliedIndex, received.following, foreign, received.cutAt) { batch, range ->
+                newRanges.putFirstState(batch, range, following.getValue(range.id).firstMembers)
             }
             received.fileNames.map(receivedDirectory::resolve)
         }
@@ -142,11 +139,12 @@ internal class ReplicatedStateMachine(
         }
     }
 
-    /** The new range has the members that the old one has at this entry, which is the same on every node. */
+    /** The new range is on the nodes that keep the old one at this entry, which is the same on every node. */
     private fun split(index: Long, split: LogOperation.Split) {
-        val members = currentMembers()
+        val members = currentMembers().afterSplit()
+        if (!newRanges.isMember(split.newRangeId, members)) return state.cutOff(index, split.key)
 
-        state.split(index, split.key, split.newRangeId) { batch, range -> addRaftState.add(batch, range, members) }
+        state.split(index, split.key, split.newRangeId) { batch, range -> newRanges.putFirstState(batch, range, members) }
     }
 
     private fun <T> stopOnFailure(change: () -> T): T = try {

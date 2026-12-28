@@ -34,7 +34,7 @@ class DataTransferTest {
 
     private val loop = EventLoop()
     private var term = 1
-    private val members = GroupMembers(setOf("n1", "n4"), voting = setOf("n1"))
+    private val members = GroupMembers.first(setOf("n1", "n4"), voting = setOf("n1"))
     private val sent = mutableListOf<ReplicaMessage>()
     private val targets = mutableListOf<String>()
     private val passedOn = mutableListOf<InstallSnapshotRequest>()
@@ -273,7 +273,7 @@ class DataTransferTest {
     /** Asking the leader again would lead back to the same outdated voter each time. */
     @Test
     fun `the receiver asks the next voter when the data of one is too old`() {
-        val offer = snapshotOffer("n1", snapshotIndex = 10, term = 1, membersView(listOf("n1", "n2", "n3", "n4").map(::NodeId)))
+        val offer = snapshotOffer("n1", snapshotIndex = 10, term = 1, membersView(listOf("n1", "n2", "n3", "n4").map { ReplicaId(it, 0) }))
         receiver.onOffer(offer)
         receiver.onExpired("n1", ReplicaMessage.DataExpired(lastRequest().transferId))
         receiver.onOffer(offer)

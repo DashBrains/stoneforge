@@ -12,9 +12,10 @@ import com.dashbrains.stoneforge.network.proto.RaftContent
 import com.dashbrains.stoneforge.raft.ChangeResult
 import com.dashbrains.stoneforge.raft.LogOperation
 import com.dashbrains.stoneforge.raft.LogRecordCodec
-import com.dashbrains.stoneforge.raft.NodeId
+import com.dashbrains.stoneforge.raft.MembersStep
+import com.dashbrains.stoneforge.raft.Move
 import com.dashbrains.stoneforge.raft.Replacement
-import com.dashbrains.stoneforge.raft.ReplacementStep
+import com.dashbrains.stoneforge.raft.ReplicaId
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.raft.raftGroupId
 import com.dashbrains.stoneforge.raft.snapshotOffer
@@ -22,6 +23,7 @@ import com.dashbrains.stoneforge.raft.testMembers
 import com.dashbrains.stoneforge.raft.toGroupMembers
 import com.dashbrains.stoneforge.raft.toView
 import com.dashbrains.stoneforge.range.RangeHolding
+import com.dashbrains.stoneforge.storage.DataScope
 import com.dashbrains.stoneforge.storage.ClusterNode
 import com.dashbrains.stoneforge.storage.GroupMembers
 import com.dashbrains.stoneforge.storage.KeyRange
@@ -45,9 +47,9 @@ import kotlin.test.assertTrue
 class PeerMessageCodecTest {
 
     private val models = DefaultRaftModelFactory()
-    private val sender = NodeId("n1")
+    private val sender = ReplicaId("n1", 7)
     private val key = Bytes.ofUtf8("key")
-    private val members = GroupMembers(setOf("n1", "n4"), voting = setOf("n1"))
+    private val members = GroupMembers(setOf(ReplicaId("n1", 0), ReplicaId("n4", 9)), voting = setOf(ReplicaId("n1", 0)))
 
     @Test
     fun `keeps every field of a Raft message`() {
@@ -70,7 +72,7 @@ class PeerMessageCodecTest {
         )
 
         for (message in messages) {
-            val received = overTheNetwork(ReplicaMessage.Raft(message)) as ReplicaMessage.Raft
+            val received = overTheNetwork(ReplicaMessage.Raft(message, receiver = 5)) as ReplicaMessage.Raft
             assertEquals(message.toString(), received.message.toString())
         }
     }
@@ -98,7 +100,7 @@ class PeerMessageCodecTest {
             .setFlowControlSequenceNumber(7)
             .build()
 
-        val received = (overTheNetwork(ReplicaMessage.Raft(request)) as ReplicaMessage.Raft).message as AppendEntriesRequest
+        val received = (overTheNetwork(ReplicaMessage.Raft(request, receiver = 5)) as ReplicaMessage.Raft).message as AppendEntriesRequest
 
         assertEquals(request.toString(), received.toString())
         assertEquals(listOf(10L, 11L, 12L), received.logEntries.map { it.index })
@@ -121,10 +123,10 @@ class PeerMessageCodecTest {
     fun `tells the notice of a snapshot from the offer of its data`() {
         val notice = models.createInstallSnapshotRequestBuilder().setGroupId(raftGroupId(1)).setSender(sender).setTerm(3)
             .setSenderLeader(true).setSnapshotTerm(2).setSnapshotIndex(5).setTotalSnapshotChunkCount(1).setSnapshotChunk(null)
-            .setSnapshottedMembers(listOf(NodeId("n2"))).setGroupMembersView(testMembers)
+            .setSnapshottedMembers(listOf(ReplicaId("n2", 0))).setGroupMembersView(testMembers)
             .setQuerySequenceNumber(6).setFlowControlSequenceNumber(7).build()
 
-        val received = (overTheNetwork(ReplicaMessage.Raft(notice)) as ReplicaMessage.Raft).message as InstallSnapshotRequest
+        val received = (overTheNetwork(ReplicaMessage.Raft(notice, receiver = 5)) as ReplicaMessage.Raft).message as InstallSnapshotRequest
 
         assertEquals(notice.toString(), received.toString())
         assertNull(received.snapshotChunk)
@@ -135,7 +137,8 @@ class PeerMessageCodecTest {
         val entries = listOf(Entry(Bytes.EMPTY, key), Entry(key, Bytes.EMPTY))
         val messages = listOf(
             ReplicaMessage.DataRequest(-1, key, end = key),
-            ReplicaMessage.DataRequest(-1, Bytes.EMPTY, end = null, onlyThisRange = true),
+            ReplicaMessage.DataRequest(-1, Bytes.EMPTY, end = null, DataScope.ONLY_RANGE),
+            ReplicaMessage.DataRequest(-1, Bytes.EMPTY, end = null, DataScope.WHAT_IS_HELD),
             ReplicaMessage.Data(-1, viewId = -2, key, StatePart(-1, 5, entries, nextKey = key)),
             ReplicaMessage.Data(1, viewId = 2, Bytes.EMPTY, StatePart(1, 5, emptyList(), nextKey = null)),
             ReplicaMessage.Data(1, viewId = 2, key, StatePart(1, 0, emptyList(), nextKey = null, firstMembers = members)),
@@ -148,19 +151,19 @@ class PeerMessageCodecTest {
 
     @Test
     fun `keeps the members wherever they travel`() {
-        val change = LogOperation.MembersChange(members, "n4", MembershipChangeMode.ADD_LEARNER)
+        val change = LogOperation.MembersChange(members, ReplicaId("n4", 9), MembershipChangeMode.ADD_LEARNER)
         val entry = models.createLogEntryBuilder().setIndex(10).setTerm(3).setOperation(change).build()
         val append = models.createAppendEntriesRequestBuilder().setGroupId(raftGroupId(1)).setSender(sender).setTerm(4).setPreviousLogTerm(2)
             .setPreviousLogIndex(9).setCommitIndex(8).setLogEntries(listOf(entry)).setQuerySequenceNumber(6).setFlowControlSequenceNumber(7).build()
         val offer = models.createInstallSnapshotRequestBuilder().setGroupId(raftGroupId(1)).setSender(sender).setTerm(3)
             .setSenderLeader(true).setSnapshotTerm(2).setSnapshotIndex(5).setTotalSnapshotChunkCount(1).setSnapshotChunk(null)
-            .setSnapshottedMembers(listOf(NodeId("n2"))).setGroupMembersView(members.toView(logIndex = 4))
+            .setSnapshottedMembers(listOf(ReplicaId("n2", 0))).setGroupMembersView(members.toView(logIndex = 4))
             .setQuerySequenceNumber(6).setFlowControlSequenceNumber(7).build()
         val data = ReplicaMessage.Data(1, viewId = 2, key, StatePart(1, 5, emptyList(), nextKey = null, firstMembers = members))
 
-        val receivedAppend = (overTheNetwork(ReplicaMessage.Raft(append)) as ReplicaMessage.Raft).message as AppendEntriesRequest
+        val receivedAppend = (overTheNetwork(ReplicaMessage.Raft(append, receiver = 5)) as ReplicaMessage.Raft).message as AppendEntriesRequest
         val receivedChange = receivedAppend.logEntries.single().operation as LogOperation.MembersChange
-        val receivedOffer = (overTheNetwork(ReplicaMessage.Raft(offer)) as ReplicaMessage.Raft).message as InstallSnapshotRequest
+        val receivedOffer = (overTheNetwork(ReplicaMessage.Raft(offer, receiver = 5)) as ReplicaMessage.Raft).message as InstallSnapshotRequest
         val receivedData = overTheNetwork(data) as ReplicaMessage.Data
 
         assertEquals(change, receivedChange)
@@ -188,22 +191,35 @@ class PeerMessageCodecTest {
     }
 
     @Test
+    fun `a move request uses its own wire field and keeps the membership revision`() {
+        val request = ReplicaMessage.MembersRequest(19, Move("n1", "n2"), membersIndex = 78)
+        val encoded = PeerMessageCodec.encode(12, request)
+        val received = PeerMessage.parseFrom(encoded.toByteArray())
+
+        assertEquals(12L, received.rangeId)
+        assertEquals(26, received.contentCase.number)
+        assertEquals(PeerMessage.ContentCase.MOVE_REQUEST, received.contentCase)
+        assertEquals(request, PeerMessageCodec.decode("n3", received))
+    }
+
+    @Test
     fun `keeps the request and every possible answer to a replacement step`() {
-        val request = ReplicaMessage.ReplacementRequest(27, Replacement("n3", "n4"), membersIndex = 60)
+        val request = ReplicaMessage.MembersRequest(27, Replacement("n3", "n4"), membersIndex = 60)
         val steps = listOf(
-            ReplacementStep.AddLearner("n4"),
-            ReplacementStep.Promote("n4"),
-            ReplacementStep.Remove("n3"),
-            ReplacementStep.Wait("n4 does not have the data yet"),
-            ReplacementStep.Refused("both n3 and n4 already vote in this range"),
-            ReplacementStep.Done(end = null),
-            ReplacementStep.Done(end = Bytes.EMPTY),
-            ReplacementStep.Done(end = key),
+            MembersStep.AddLearner("n4"),
+            MembersStep.Promote("n4"),
+            MembersStep.Remove("n3"),
+            MembersStep.Wait("n4 does not have the data yet"),
+            MembersStep.Refused("both n3 and n4 already vote in this range"),
+            MembersStep.Done(end = null),
+            MembersStep.Done(end = Bytes.EMPTY),
+            MembersStep.Done(end = key),
         )
 
+        assertEquals(PeerMessage.ContentCase.REPLACEMENT_REQUEST, PeerMessageCodec.encode(12, request).contentCase)
         assertEquals(request, overTheNetwork(request))
         for (step in steps) {
-            val answer = ReplicaMessage.ReplacementAnswer(27, step)
+            val answer = ReplicaMessage.MembersAnswer(27, step)
             assertEquals(answer, overTheNetwork(answer))
         }
     }
@@ -222,10 +238,20 @@ class PeerMessageCodecTest {
     @Test
     fun `a Raft message belongs to the group of its range`() {
         val vote = models.createVoteResponseBuilder().setGroupId(raftGroupId(7)).setSender(sender).setTerm(3).setGranted(true).build()
-        val encoded = PeerMessageCodec.encode(7, ReplicaMessage.Raft(vote))
+        val encoded = PeerMessageCodec.encode(7, ReplicaMessage.Raft(vote, receiver = 5))
 
         assertEquals(7, encoded.rangeId)
         assertEquals(raftGroupId(7), (PeerMessageCodec.decode("n1", encoded) as ReplicaMessage.Raft).message.groupId)
+    }
+
+    @Test
+    fun `a Raft message names the replica that sent it and the one that it is for`() {
+        val vote = models.createVoteResponseBuilder().setGroupId(raftGroupId(7)).setSender(sender).setTerm(3).setGranted(true).build()
+
+        val received = overTheNetwork(ReplicaMessage.Raft(vote, receiver = 5)) as ReplicaMessage.Raft
+
+        assertEquals(sender, received.message.sender)
+        assertEquals(5, received.receiver)
     }
 
     @Test
@@ -251,7 +277,7 @@ class PeerMessageCodecTest {
 
     @Test
     fun `keeps every field of a report and of its acknowledgment`() {
-        val learning = GroupMembers(setOf("n1", "n2", "n4"), voting = setOf("n1", "n2"))
+        val learning = GroupMembers.first(setOf("n1", "n2", "n4"), voting = setOf("n1", "n2"))
         val reports = listOf(
             RangeHolding(KeyRange.CLUSTER, members, learning, membersIndex = 5, leader = "n1", term = 3),
             RangeHolding(KeyRange(Long.MIN_VALUE, key, end = null), learning, members, membersIndex = 0, leader = null, term = 0),

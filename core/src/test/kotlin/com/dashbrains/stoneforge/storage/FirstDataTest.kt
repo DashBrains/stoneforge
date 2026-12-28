@@ -4,6 +4,7 @@ import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Entry
 import com.dashbrains.stoneforge.Scan
 import com.dashbrains.stoneforge.range.MissingReplicas
+import com.dashbrains.stoneforge.range.NewReplica
 import com.dashbrains.stoneforge.range.RangeHolding
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
@@ -22,12 +23,12 @@ class FirstDataTest {
     lateinit var directory: Path
 
     private val range = KeyRange(id = 7, Bytes.ofUtf8("c"), end = Bytes.ofUtf8("x"))
-    private val members = GroupMembers(setOf("n1", "n2", "n3"), voting = setOf("n1", "n2", "n3"))
+    private val members = GroupMembers.first(setOf("n1", "n2", "n3"), voting = setOf("n1", "n2", "n3"))
     private val original by lazy { directory.resolve("original") }
     private val database by lazy { NodeDatabase.open(original) }
     private var changes = 0
     private val state by lazy {
-        MissingReplicas.store(database, listOf(RangeHolding(range, members, members, membersIndex = 9, leader = "n1", term = 3)))
+        MissingReplicas.store(database, listOf(NewReplica(RangeHolding(range, members, members, membersIndex = 9, leader = "n1", term = 3), number = 9)))
         AppliedState(database, range, onDataChanged = { changes++ })
     }
 
@@ -39,7 +40,7 @@ class FirstDataTest {
         assertFalse(state.hasData)
         assertFailsWith<IllegalStateException>("a missing key is not an absent one") { state.get(range.start) }
         assertNull(state.openView(range.end))
-        assertNull(state.openView(range.end, onlyThisRange = true))
+        assertNull(state.openView(range.end, DataScope.ONLY_RANGE))
     }
 
     /** The range was split on the leader after the report that made this node open it. */
@@ -50,7 +51,7 @@ class FirstDataTest {
         state.fillWith(received("c", "d"), index = 40, end)
 
         assertEquals(range.copy(end = end), state.range)
-        assertEquals(listOf(LocalRange(state.range, isHalfReplaced = false)), RangeList.read(database))
+        assertEquals(listOf(LocalRange(state.range, number = 9)), RangeList.read(database))
         assertEquals(40, state.appliedIndex)
         assertEquals(listOf("c", "d"), keysOf(state))
         assertEquals(1, changes)
@@ -74,7 +75,7 @@ class FirstDataTest {
         val after = copyNow("after")
 
         NodeDatabase.open(between).use { recovered ->
-            assertEquals(listOf(LocalRange(range, isHalfReplaced = true)), RangeList.read(recovered))
+            assertEquals(listOf(LocalRange(range, number = 9, isHalfReplaced = true, awaitsData = true)), RangeList.read(recovered))
             val state = AppliedState(recovered, range)
             assertFalse(state.hasData)
 

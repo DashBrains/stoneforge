@@ -40,7 +40,9 @@ internal data class RangeHolding(
 internal class RangeLocations {
 
     private val facts = mutableMapOf<Long, RangeHolding>()
-    private val holdings = mutableMapOf<String, Set<Long>>()
+
+    /** The ends of the ranges that each node has reported last, by their IDs. */
+    private val holdings = mutableMapOf<String, Map<Long, Bytes?>>()
 
     @Volatile
     private var view = View(emptyMap(), TreeMap(), emptyMap())
@@ -58,18 +60,24 @@ internal class RangeLocations {
         return candidate?.takeIf { key in it.range }
     }
 
-    fun holdersOf(rangeId: Long): Set<String> = view.holders[rangeId].orEmpty()
+    fun holdersOf(rangeId: Long): Set<String> = view.holders[rangeId]?.keys.orEmpty()
+
+    /**
+     * Returns the nodes that have applied every split that made [range] end where it does. A split only moves the end
+     * forward, so an old report never names a node too early.
+     */
+    fun holdersUpToEndOf(range: KeyRange): Set<String> = view.holders[range.id].orEmpty().filterValues { it == range.end }.keys
 
     /**
      * Returns how many ranges each node leads. A range whose leader is unknown counts for each of its voters, because
      * any of them could lead it. The internal range does not count.
      */
     fun leaderCounts(): Map<String, Int> =
-        view.byStart.values.flatMap { range -> range.leader?.let(::listOf) ?: range.members.voting }.groupingBy { it }.eachCount()
+        view.byStart.values.flatMap { range -> range.leader?.let(::listOf) ?: range.members.votingNodeIds }.groupingBy { it }.eachCount()
 
     fun update(sender: String, reports: List<RangeHolding>, removed: Set<Long>, full: Boolean) {
         val last = holdings[sender].orEmpty()
-        val present = (if (full) emptySet() else last - removed) + reports.map { it.range.id }
+        val present = (if (full) emptyMap() else last - removed) + reports.associate { it.range.id to it.range.end }
         var changed = present != last
         holdings[sender] = present
 
@@ -84,9 +92,9 @@ internal class RangeLocations {
         if (!changed) return
 
         val byStart = facts.values.filterNot { it.range.isCluster }.associateByTo(TreeMap()) { it.range.start }
-        val holders = mutableMapOf<Long, MutableSet<String>>()
+        val holders = mutableMapOf<Long, MutableMap<String, Bytes?>>()
         for ((node, ranges) in holdings) {
-            for (id in ranges) holders.getOrPut(id, ::mutableSetOf).add(node)
+            for ((id, end) in ranges) holders.getOrPut(id, ::mutableMapOf)[node] = end
         }
         // Retain the latest bounds through outages, even if nobody currently reports holding the range.
         view = View(facts.toMap(), byStart, holders)
@@ -95,7 +103,7 @@ internal class RangeLocations {
     private class View(
         val byId: Map<Long, RangeHolding>,
         val byStart: TreeMap<Bytes, RangeHolding>,
-        val holders: Map<Long, Set<String>>,
+        val holders: Map<Long, Map<String, Bytes?>>,
     ) {
         val all = listOfNotNull(byId[KeyRange.CLUSTER.id]) + byStart.values
     }

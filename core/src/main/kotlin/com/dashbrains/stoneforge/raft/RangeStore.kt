@@ -8,6 +8,7 @@ import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.OutsideRangeException
+import com.dashbrains.stoneforge.storage.RangeLeftException
 import java.util.concurrent.CompletableFuture
 
 /** How often a waiting call looks whether it can go on. */
@@ -27,8 +28,8 @@ internal class CallTime(var ticksLeft: Int = CALL_TICKS) {
 
 /**
  * The calls that one range answers. They are those of the whole store, except that a call fails with
- * [OutsideRangeException] if the range does not hold all of its keys. It had no effect then, and the
- * caller must look up the new placement before trying again.
+ * [OutsideRangeException] if the range does not hold all of its keys, and with [RangeLeftException] if this node
+ * gives up its replica. It had no effect then, and the caller must look up the new placement before trying again.
  */
 internal interface RangeStore {
     /** The keys that the range holds at the moment. A split moves the end. */

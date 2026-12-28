@@ -2,20 +2,16 @@ package com.dashbrains.stoneforge.storage
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.Condition
-import com.dashbrains.stoneforge.Entry
 import com.dashbrains.stoneforge.Mutation
 import com.dashbrains.stoneforge.Scan
 import com.dashbrains.stoneforge.ScanPage
 import com.dashbrains.stoneforge.Write
 import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.entrySize
-import org.rocksdb.IngestExternalFileOptions
 import org.rocksdb.ReadOptions
 import org.rocksdb.WriteBatch
 import java.nio.ByteBuffer
-import java.nio.file.Files
 import java.nio.file.Path
-import kotlin.io.path.name
 
 /** An answer with values ends with the one that brings it to this size. */
 internal const val MAX_ANSWER_BYTES = 1024 * 1024
@@ -46,22 +42,31 @@ internal class AppliedState(
 ) {
 
     private val data = database.dataOf(range)
+    private val keys = StoredKeys(database, data)
 
     /** Its end changes only while no read runs, and after [onRangesAdded]. Whoever sees the new end therefore also finds the new ranges. */
     @Volatile
     var range: KeyRange = range
         private set
 
+    private val stored = RangeList.find(database, range.id) ?: LocalRange(range)
+
     /** Set by the first step of a replacement and cleared by the last. It changes only while no read runs. */
-    private var isHalfReplaced = RangeList.isHalfReplaced(database, range)
+    @Volatile
+    private var isHalfReplaced = stored.isHalfReplaced
+
+    /** Whether this node became a member of the range later and has not received any data yet. */
+    @Volatile
+    var awaitsData = stored.awaitsData
+        private set
 
     /** Moves forward only after the data of the entry can be read. */
     @Volatile
     var appliedIndex: Long = ReadOptions().use { readAppliedIndex(database, range, it) }
         private set
 
-    /** Whether there is data that can be read. A node that became a member later has none at first. */
-    val hasData: Boolean get() = appliedIndex != NO_DATA_INDEX && !isHalfReplaced
+    /** Whether there is data that can be read. That of a range without any entry is empty. */
+    val hasData: Boolean get() = !isHalfReplaced && !awaitsData
 
     /** Applies the entry at [index]. The caller must skip entries up to [appliedIndex]. */
     fun apply(index: Long, write: Write): WriteResult {
@@ -91,6 +96,20 @@ internal class AppliedState(
         shrinkTo(index, range.copy(end = key), mapOf(upper to FIRST_SPLIT_INDEX), addRaftState)
     }
 
+    /**
+     * Applies the entry at [index], which cuts the range at [key], on a node that is no member of the new range. The node
+     * deletes the keys from there on.
+     */
+    fun cutOff(index: Long, key: Bytes) = database.exclusively(range) {
+        check(key in range && key != range.start) { "a split needs a key inside range ${range.label}" }
+        val remaining = range.copy(end = key)
+
+        advanceTo(index, afterWrite = { range = remaining }) { batch ->
+            RangeList.put(batch, database, LocalRange(remaining, stored.number))
+            keys.delete(batch, key, range.end)
+        }
+    }
+
     fun get(key: Bytes): Bytes? = read { find(key) }
 
     /** Returns the values of the first [keys], and stops once they reach [maxBytes]. */
@@ -109,44 +128,17 @@ internal class AppliedState(
         values
     }
 
-    fun scan(scan: Scan, maxBytes: Int = MAX_ANSWER_BYTES): ScanPage = read { readPage(scan, maxBytes) }
-
-    /** The iterator shows the data as it was when it opened, so the page is one consistent view. */
-    private fun readPage(scan: Scan, maxBytes: Int): ScanPage {
+    fun scan(scan: Scan, maxBytes: Int = MAX_ANSWER_BYTES): ScanPage = read {
         requireOwn(scan.start)
-        val nextRange = range.end?.takeIf { KeyRange.isBefore(it, scan.end) }
-        val end = nextRange ?: scan.end
-        val entries = mutableListOf<Entry>()
-        var size = 0L
-
-        database.rocks.newIterator(data).use { iterator ->
-            iterator.seek(scan.start.toByteArray())
-
-            while (iterator.isValid) {
-                val key = Bytes.of(iterator.key())
-
-                if (end != null && key >= end) break
-                if (entries.size == scan.limit || size >= maxBytes) return ScanPage(entries, nextKey = key)
-
-                val value = Bytes.of(iterator.value())
-                entries += Entry(key, value)
-                size += entrySize(key, value)
-                iterator.next()
-            }
-
-            // An iterator also becomes invalid when a read fails.
-            iterator.status()
-        }
-
-        return ScanPage(entries, nextKey = nextRange)
+        keys.readPage(range, scan, maxBytes)
     }
 
     /**
      * Pins the current data up to [end] so that it can be sent to another node while new writes are
-     * applied. If the range was cut before [end], the view goes on with the ranges after it, unless the
-     * caller wants [onlyThisRange]. See [StateView.open] for when it is `null`.
+     * applied. If the range was cut before [end], the [scope] says how the view goes on with the ranges after it.
+     * See [StateView.open] for when it is `null`.
      */
-    fun openView(end: Bytes?, onlyThisRange: Boolean = false): StateView? = StateView.open(database, range, end, onlyThisRange)
+    fun openView(end: Bytes?, scope: DataScope = DataScope.ALL): StateView? = StateView.open(database, range, end, scope)
 
     /**
      * Replaces all data of the range with [file], or with nothing if that is `null`, and moves to
@@ -154,7 +146,9 @@ internal class AppliedState(
      *
      * If the range was cut on the other node, its data ends where the first of the [following] ranges
      * starts. This node then adds these ranges with their data, so that it never gives up a key
-     * without a replacement. [addRaftState] adds what the Raft group of each starts with.
+     * without a replacement. [addRaftState] adds what the Raft group of each starts with. The node gets
+     * nothing of the [foreign] ranges, of which it is no member. If the other node did not hold every range that was cut off,
+     * the data ends at [cutAt], and this node gives up the keys from there on. Other nodes keep them.
      *
      * A crash part way leaves a mixture behind, with the old index and the old end. The caller must
      * have stored durably that this has to run, and must run it again before it uses the data. If this
@@ -164,9 +158,11 @@ internal class AppliedState(
         file: Path?,
         index: Long,
         following: List<ReceivedRange> = emptyList(),
+        foreign: Set<Long> = emptySet(),
+        cutAt: Bytes? = null,
         addRaftState: (WriteBatch, KeyRange) -> Unit = { _, _ -> },
     ) {
-        database.exclusively(range) { replaceAndAdvance(file, index, following, addRaftState) }
+        database.exclusively(range) { replaceAndAdvance(file, index, following, foreign, cutAt, addRaftState) }
         onDataChanged(this)
     }
 
@@ -177,26 +173,34 @@ internal class AppliedState(
      * After a crash part way, the range still has no data, and the caller fetches it again.
      */
     fun fillWith(file: Path?, index: Long, end: Bytes?) {
-        check(!hasData) { "range ${range.label} already has data" }
+        check(awaitsData) { "range ${range.label} already has data" }
 
         database.exclusively(range) {
             replaceEntries(listOfNotNull(file))
             shrinkTo(index, range.copy(end = end))
-            database.sync()
             isHalfReplaced = false
+            awaitsData = false
         }
         onDataChanged(this)
     }
 
-    private fun replaceAndAdvance(file: Path?, index: Long, following: List<ReceivedRange>, addRaftState: (WriteBatch, KeyRange) -> Unit) {
+    private fun replaceAndAdvance(
+        file: Path?,
+        index: Long,
+        following: List<ReceivedRange>,
+        foreign: Set<Long>,
+        cutAt: Bytes?,
+        addRaftState: (WriteBatch, KeyRange) -> Unit,
+    ) {
+        val newEnd = if (cutAt != null && KeyRange.isBefore(cutAt, range.end)) cutAt else range.end
         // This node may have applied some of the splits meanwhile. It then has these ranges already.
         val missed = following.filter { it.start in range }
-        val ends = missed.drop(1).map { it.start } + range.end
-        val added = missed.zip(ends) { received, end -> KeyRange(received.id, received.start, end) to received.appliedIndex }.toMap()
-        replaceEntries(listOfNotNull(file) + missed.mapNotNull { it.fileName }.map(database.receivedDirectory::resolve))
+        val ends = missed.drop(1).map { it.start } + newEnd
+        val added = missed.zip(ends) { received, end -> KeyRange(received.id, received.start, end) to received.appliedIndex }
+            .filterNot { (range, _) -> range.id in foreign }.toMap()
+        replaceEntries(listOfNotNull(file) + missed.filterNot { it.id in foreign }.mapNotNull { it.fileName }.map(database.receivedDirectory::resolve))
 
-        shrinkTo(index, range.copy(end = missed.firstOrNull()?.start ?: range.end), added, addRaftState)
-        database.sync()
+        shrinkTo(index, range.copy(end = missed.firstOrNull()?.start ?: newEnd), added, addRaftState)
         isHalfReplaced = false
     }
 
@@ -207,47 +211,34 @@ internal class AppliedState(
         deleteAll()
         // The files become durable by themselves, so the note that the data is half replaced must be durable before.
         database.sync()
-        if (files.isNotEmpty()) ingest(files)
+        if (files.isNotEmpty()) keys.ingest(files)
     }
 
     private fun deleteAll() {
-        val start = range.start.toByteArray()
-        val end = range.end?.toByteArray()
-
         WriteBatch().use { batch ->
-            RangeList.put(batch, database, range, isHalfReplaced = true)
-
-            if (end != null) {
-                batch.deleteRange(data, start, end)
-            } else {
-                lastKey()?.let { lastKey ->
-                    batch.deleteRange(data, start, lastKey)
-                    batch.delete(data, lastKey)
-                }
-            }
-
+            RangeList.put(batch, database, LocalRange(range, stored.number, isHalfReplaced = true, awaitsData))
+            keys.delete(batch, range.start, range.end)
             database.write(batch)
         }
     }
 
-    /** The last key of the store, or `null` if it lies before this range. */
-    private fun lastKey(): ByteArray? = database.rocks.newIterator(data).use { iterator ->
-        iterator.seekToLast()
-        iterator.status()
+    /**
+     * Adds to [batch] the deletion of everything that this class and the lists of ranges and members store about the range. The
+     * caller holds the range [NodeDatabase.exclusively] and writes the batch. Nobody can read the data from now on.
+     *
+     * The deleted keys belong to no other range of this node. The ranges on its list never overlap. A split
+     * moves the end of a range in the batch that adds the next one, and a node creates no other replica that overlaps this one
+     * while it is there.
+     */
+    fun delete(batch: WriteBatch) {
+        val current = checkNotNull(RangeList.find(database, range.id)) { "range ${range.label} is not on the list of this node" }
+        check(current.range == range) { "the list of this node has other bounds for range ${range.label}" }
+        isHalfReplaced = true
 
-        if (iterator.isValid) iterator.key().takeIf { Bytes.of(it) in range } else null
-    }
-
-    /** Hands RocksDB a second link to each file, because it takes the files away and a crash may need them again. */
-    private fun ingest(files: List<Path>) {
-        val links = files.map { it.resolveSibling("${it.name}.ingest") }
-        links.forEach(Files::deleteIfExists)
-        links.zip(files).forEach { (link, file) -> Files.createLink(link, file) }
-
-        IngestExternalFileOptions().setMoveFiles(true).use { options ->
-            database.rocks.ingestExternalFile(data, links.map(Path::toString), options)
-        }
-        links.forEach(Files::deleteIfExists)
+        keys.delete(batch, range.start, range.end)
+        batch.delete(database.metadata, appliedIndexKeyOf(range))
+        GroupMembers.deleteFirst(batch, database, range)
+        RangeList.delete(batch, database, range.id)
     }
 
     private fun holds(condition: Condition): Boolean = find(condition.key) == condition.expectedValue
@@ -255,7 +246,7 @@ internal class AppliedState(
     private fun find(key: Bytes): Bytes? {
         requireOwn(key)
 
-        return database.rocks.get(data, key.shared)?.let(Bytes::owning)
+        return keys.get(key)
     }
 
     private fun requireOwn(key: Bytes) {
@@ -263,13 +254,16 @@ internal class AppliedState(
     }
 
     private fun <T> read(operation: () -> T): T = database.read(range) {
-        check(!isHalfReplaced) { "the data is half replaced" }
+        check(hasData) { "the data is not complete" }
         operation()
     }
 
     /**
      * Gives the keys after the [remaining] range on to the [added] ranges, each with the index of
      * its last applied entry. The batch that moves this range to [index] holds all of it.
+     *
+     * The batch is durable before anyone sees the new end. The other nodes take that end for a promise that this node holds the
+     * added ranges, and remove it from this one. After a power loss, it would otherwise delete their keys as well.
      */
     private fun shrinkTo(
         index: Long,
@@ -279,12 +273,13 @@ internal class AppliedState(
     ) {
         advanceTo(index, afterWrite = {
             if (added.isNotEmpty()) onRangesAdded(added.keys.toList())
+            database.sync()
             range = remaining
         }) { batch ->
-            RangeList.put(batch, database, remaining)
+            RangeList.put(batch, database, LocalRange(remaining, stored.number))
 
             for ((range, appliedIndex) in added) {
-                RangeList.put(batch, database, range)
+                RangeList.put(batch, database, LocalRange(range))
                 batch.putAppliedIndex(range, appliedIndex)
                 addRaftState(batch, range)
             }
@@ -292,7 +287,8 @@ internal class AppliedState(
     }
 
     private fun advanceTo(index: Long, afterWrite: () -> Unit = {}, addChanges: (WriteBatch) -> Unit) {
-        check(index > appliedIndex) { "entry $index is already applied, the last applied entry is $appliedIndex" }
+        // The first data can end before the first entry of the log.
+        check(index > appliedIndex || awaitsData && index == appliedIndex) { "entry $index is already applied, the last applied entry is $appliedIndex" }
 
         WriteBatch().use { batch ->
             addChanges(batch)

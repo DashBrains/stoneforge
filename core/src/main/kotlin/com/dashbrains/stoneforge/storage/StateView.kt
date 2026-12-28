@@ -6,9 +6,6 @@ import com.dashbrains.stoneforge.entrySize
 import org.rocksdb.ReadOptions
 import org.rocksdb.Snapshot
 
-/** The index of a range before its first entry. A node that has just become a member holds no data then. */
-internal const val NO_DATA_INDEX = 0L
-
 /** The data of consecutive [ranges] as it was at one moment. Later changes do not show. */
 internal class StateView private constructor(
     private val database: NodeDatabase,
@@ -56,27 +53,29 @@ internal class StateView private constructor(
     companion object {
         /**
          * Pins the data of [range] and of the ranges after it, up to [end]. Returns `null` if this node
-         * cannot tell the state of all these keys, because it replaces the data of one of the ranges, does not
+         * cannot tell the state of all these keys, because it replaces the data of one of the ranges or awaits it, does not
          * hold one of them, or has not applied the split at [end].
          *
-         * With [onlyThisRange], the view holds nothing but [range], even if that ends before [end] by now.
+         * With another [scope] than all, the view can end before [end], but it always holds [range].
          */
-        fun open(database: NodeDatabase, range: KeyRange, end: Bytes?, onlyThisRange: Boolean = false): StateView? {
+        fun open(database: NodeDatabase, range: KeyRange, end: Bytes?, scope: DataScope = DataScope.ALL): StateView? {
             val snapshot = database.openSnapshot()
             val ranges = mutableListOf<KeyRange>()
 
             try {
-                val stored = if (range.isCluster) listOf(LocalRange(range, RangeList.isHalfReplaced(database, range))) else RangeList.read(database, snapshot)
+                val stored = if (range.isCluster) listOfNotNull(RangeList.find(database, range.id)) else RangeList.read(database, snapshot)
                 var expectedStart = range.start
-                for ((next, isHalfReplaced) in stored) {
+                for (local in stored) {
+                    val next = local.range
                     if (next.start < range.start) continue
-                    if (isHalfReplaced || next.start != expectedStart || ranges.isEmpty() && next.id != range.id) break
+                    if (!local.isUsable || next.start != expectedStart || ranges.isEmpty() && next.id != range.id) break
                     if (end != null && (next.end == null || next.end > end)) break
 
                     ranges += next
-                    if (next.end == end || onlyThisRange) return StateView(database, snapshot, ranges)
+                    if (next.end == end || scope == DataScope.ONLY_RANGE) return StateView(database, snapshot, ranges)
                     expectedStart = next.end ?: break
                 }
+                if (scope == DataScope.WHAT_IS_HELD && ranges.isNotEmpty()) return StateView(database, snapshot, ranges)
             } catch (failure: Throwable) {
                 database.releaseSnapshot(snapshot)
                 throw failure

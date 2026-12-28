@@ -35,7 +35,7 @@ class SplitDataTest {
         AppliedState(database, KeyRange.ALL, added::addAll).apply { put(1, "a", "g", "m", "z") }
     }
     private val upper = KeyRange(77, bytes("m"), end = null)
-    private val members = GroupMembers(all = setOf("n1"), voting = setOf("n1"))
+    private val members = GroupMembers.first(setOf("n1"), voting = setOf("n1"))
 
     @AfterTest
     fun close() = database.close()
@@ -90,6 +90,18 @@ class SplitDataTest {
         assertEquals(split, seen.last())
     }
 
+    /** The other nodes hear of the new end and may then take the old range from this node. Without the split, it would delete the new range as well. */
+    @Test
+    fun `a split is durable before anyone can see the new end`() {
+        state
+        database.sync()
+        state.split(2)
+
+        val copy = directory.resolve("copy")
+        database.copyAfterPowerLoss(original, copy)
+        NodeDatabase.open(copy).use { assertEquals(listOf(state.range, upper), rangesIn(it)) }
+    }
+
     @Test
     fun `a view goes on with the ranges that were cut off, each as of its own entry`() {
         state.split(2)
@@ -122,6 +134,22 @@ class SplitDataTest {
     }
 
     @Test
+    fun `a view of what is held ends where the first missing range starts`() {
+        state.split(2)
+        AppliedState(database, upper).apply { split(2, "t", newRangeId = 78) }
+        WriteBatch().use { batch ->
+            AppliedState(database, upper.copy(id = 78, start = bytes("t"))).delete(batch)
+            database.write(batch)
+        }
+
+        assertEquals(null, state.openView(end = null))
+        checkNotNull(state.openView(end = null, DataScope.WHAT_IS_HELD)).use { view ->
+            val last = view.read(bytes("m"), maxBytes = 10_000)
+            assertEquals(listOf(77L, null, bytes("t")), listOf(last.rangeId, last.nextKey, last.viewEnd))
+        }
+    }
+
+    @Test
     fun `data from after two splits replaces everything and brings the new ranges`() {
         val received = receive()
 
@@ -147,6 +175,31 @@ class SplitDataTest {
         assertEquals(received.ranges, rangesIn(database))
         assertEquals(received.contents.take(2) + (2L to listOf("z", "zz")), contentsOf(database))
         assertEquals(2, own.appliedIndex)
+    }
+
+    @Test
+    fun `a node gives up the keys behind data that ends early`() {
+        val received = receive()
+
+        state.replaceWith(received.own, index = 20, received.following.take(1), cutAt = bytes("t"))
+
+        assertEquals(received.ranges.take(2), rangesIn(database))
+        assertEquals(received.contents.take(2), contentsOf(database))
+        assertEquals(listOf("a", "b", "n"), database.rocks.newIterator(database.dataOf(KeyRange.ALL)).use { keys ->
+            keys.seekToFirst()
+            generateSequence { if (keys.isValid) keys.key().decodeToString().also { keys.next() } else null }.toList()
+        })
+    }
+
+    /** This node can apply more splits while the data is on its way. */
+    @Test
+    fun `data that ends early does not take back a later split`() {
+        val received = receive()
+        state.split(2, "f", newRangeId = 9)
+
+        state.replaceWith(received.own, index = 20, cutAt = bytes("t"))
+
+        assertEquals(KeyRange.ALL.copy(end = bytes("f")), rangesIn(database).first())
     }
 
     @Test

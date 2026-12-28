@@ -72,7 +72,8 @@ internal object LogRecordCodec {
 
     private fun toRecord(change: LogOperation.MembersChange): MembersChangeRecord = MembersChangeRecord.newBuilder()
         .setMembers(change.result.toRecord())
-        .setNodeId(change.nodeId)
+        .setNodeId(change.replica.nodeId)
+        .setNumber(change.replica.number)
         .setKind(
             when (change.kind) {
                 MembershipChangeMode.ADD_LEARNER -> MembersChangeRecord.Kind.ADD_LEARNER
@@ -90,7 +91,7 @@ internal object LogRecordCodec {
             else -> error("log record has a change of the members that this version does not know")
         }
 
-        return LogOperation.MembersChange(GroupMembers.of(change.members), change.nodeId, kind)
+        return LogOperation.MembersChange(GroupMembers.of(change.members), ReplicaId(change.nodeId, change.number), kind)
     }
 
     private fun Condition.toRecord(): ConditionRecord {

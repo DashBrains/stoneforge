@@ -31,10 +31,10 @@ class RocksRaftStoreTest {
     lateinit var directory: Path
 
     private val models = DefaultRaftModelFactory()
-    private val nodes = listOf("n1", "n2", "n3").map(::NodeId)
+    private val nodes = listOf("n1", "n2", "n3").map { ReplicaId(it, 0) }
 
     /** The members after a node was replaced. */
-    private val later = GroupMembers(setOf("n1", "n2", "n4"), voting = setOf("n1", "n2"))
+    private val later = GroupMembers.first(setOf("n1", "n2", "n4"), voting = setOf("n1", "n2"))
     private val key = Bytes.ofUtf8("key")
     private val value = Bytes.ofUtf8("value")
     private val database by lazy { NodeDatabase.open(directory.resolve("original")) }
@@ -199,7 +199,7 @@ class RocksRaftStoreTest {
     @Test
     fun `restores where received data waits`() {
         val following = listOf(ReceivedRange(-5, key, 1, "upper.sst", later), ReceivedRange(-6, value, 0, fileName = null, firstMembers = null))
-        val received = listOf(SnapshotContent.ReceivedData(9, "data.sst"), SnapshotContent.ReceivedData(12, fileName = null, following))
+        val received = listOf(SnapshotContent.ReceivedData(9, "data.sst"), SnapshotContent.ReceivedData(12, fileName = null, following, cutAt = value))
         received.forEachIndexed { position, content ->
             store.persistSnapshotChunk(snapshotChunk(index = 8L + position, term = 1, content))
             store.flush()
@@ -227,7 +227,7 @@ class RocksRaftStoreTest {
         assertEquals(1L to 1, snapshot.index to snapshot.term)
         assertEquals(listOf(2L), restored.logEntries.map { it.index })
         for (view in listOf(snapshot.groupMembersView, restored.initialGroupMembers)) {
-            assertEquals(later.voting, view.votingMembers.map { it.nodeId }.toSet())
+            assertEquals(later.voting, view.votingMembers.toSet())
             assertEquals(later, view.toGroupMembers())
         }
     }
@@ -246,9 +246,9 @@ class RocksRaftStoreTest {
     /** MicroRaft would let a learner start elections if this were wrong, and would keep a voter from them. */
     @Test
     fun `whether the node votes follows from the newest members it has stored`() {
-        val withLearner = GroupMembers(all = setOf("n1", "n2", "n3"), voting = setOf("n2", "n3"))
-        val joined = GroupMembers(all = setOf("n1", "n2", "n3"), voting = setOf("n1", "n2", "n3"))
-        val promotion = LogOperation.MembersChange(joined, "n1", MembershipChangeMode.ADD_OR_PROMOTE_TO_FOLLOWER)
+        val withLearner = GroupMembers.first(setOf("n1", "n2", "n3"), voting = setOf("n2", "n3"))
+        val joined = GroupMembers.first(setOf("n1", "n2", "n3"), voting = setOf("n1", "n2", "n3"))
+        val promotion = LogOperation.MembersChange(joined, ReplicaId("n1", 0), MembershipChangeMode.ADD_OR_PROMOTE_TO_FOLLOWER)
         assertTrue(store.restore().localEndpointPersistentState.isVoting)
 
         store.persistSnapshotChunk(snapshotChunk(index = 5, term = 1, members = withLearner.toView(logIndex = 3)))
@@ -286,7 +286,7 @@ class RocksRaftStoreTest {
     }
 
     private fun store(database: NodeDatabase, rangeId: Long = 1) =
-        RocksRaftStore(database, KeyRange(rangeId, Bytes.EMPTY, end = null), "n1", setOf("n1", "n2", "n3"))
+        RocksRaftStore(database, KeyRange(rangeId, Bytes.EMPTY, end = null), ReplicaId("n1", 0), setOf("n1", "n2", "n3"))
 
     private fun entry(index: Long, term: Int, operation: LogOperation): LogEntry =
         models.createLogEntryBuilder().setIndex(index).setTerm(term).setOperation(operation).build()

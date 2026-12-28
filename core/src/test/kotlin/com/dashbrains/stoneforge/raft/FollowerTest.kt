@@ -85,18 +85,18 @@ internal abstract class FollowerTest {
     }
 
     /** Sends what a [leader] sends to keep its lead, with the first [writes] or [operations] of its log. */
-    protected fun replicate(commitIndex: Long, writes: Int = 0, leader: String = "n2", term: Int = 1) =
-        replicate(commitIndex, List(writes) { LogOperation.ApplyWrite(Write(listOf(Mutation.Put(key, value)))) }, leader, term)
+    protected fun replicate(commitIndex: Long, writes: Int = 0, leader: String = "n2", term: Int = 1, receiver: Long = 0) =
+        replicate(commitIndex, List(writes) { LogOperation.ApplyWrite(Write(listOf(Mutation.Put(key, value)))) }, leader, term, receiver)
 
-    protected fun replicate(commitIndex: Long, operations: List<LogOperation>, leader: String = "n2", term: Int = 1) {
+    protected fun replicate(commitIndex: Long, operations: List<LogOperation>, leader: String = "n2", term: Int = 1, receiver: Long = 0) {
         val entries = operations.mapIndexed { position, operation ->
             models.createLogEntryBuilder().setIndex(position + 1L).setTerm(1).setOperation(operation).build()
         }
-        val message = models.createAppendEntriesRequestBuilder().setGroupId(raftGroupId(1)).setSender(NodeId(leader)).setTerm(term)
+        val message = models.createAppendEntriesRequestBuilder().setGroupId(raftGroupId(1)).setSender(ReplicaId(leader, 0)).setTerm(term)
             .setPreviousLogTerm(if (commitIndex > 0) 1 else 0).setPreviousLogIndex(commitIndex).setCommitIndex(commitIndex).setLogEntries(entries)
             .setQuerySequenceNumber(0).setFlowControlSequenceNumber(0).build()
 
-        replica.receive(leader, ReplicaMessage.Raft(message))
+        replica.receive(leader, ReplicaMessage.Raft(message, receiver))
         loop.runFor(10)
     }
 }

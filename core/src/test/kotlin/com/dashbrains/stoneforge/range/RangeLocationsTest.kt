@@ -11,8 +11,8 @@ import kotlin.test.assertSame
 class RangeLocationsTest {
     private val left = Bytes.ofUtf8("m")
     private val right = Bytes.ofUtf8("t")
-    private val firstMembers = GroupMembers(setOf("n1", "n2", "n3"), voting = setOf("n1", "n2", "n3"))
-    private val newMembers = GroupMembers(setOf("n2", "n3", "n4"), voting = setOf("n2", "n3"))
+    private val firstMembers = GroupMembers.first(setOf("n1", "n2", "n3"), voting = setOf("n1", "n2", "n3"))
+    private val newMembers = GroupMembers.first(setOf("n2", "n3", "n4"), voting = setOf("n2", "n3"))
     private val locations = RangeLocations()
 
     @Test

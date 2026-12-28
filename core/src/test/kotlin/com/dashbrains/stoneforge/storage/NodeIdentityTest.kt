@@ -11,6 +11,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -90,17 +91,17 @@ class NodeIdentityTest {
     }
 
     @Test
-    fun `refuses the earlier format without a number of copies`() = NodeDatabase.open(directory).use { database ->
+    fun `refuses the earlier format, in which replicas had no numbers`() = NodeDatabase.open(directory).use { database ->
         identity.claim(database)
         val key = "node_identity".encodeToByteArray()
         val older = NodeIdentityRecord.parseFrom(database.rocks.get(database.metadata, key)).toBuilder()
-            .setFormatVersion(5).clearCopies().build()
+            .setFormatVersion(6).build()
         WriteBatch().use { batch ->
             batch.put(database.metadata, key, older.toByteArray())
             database.write(batch)
         }
 
-        assertRefused(database, identity, "this data has format 5, but this version reads only format 6")
+        assertRefused(database, identity, "this data has format 6, but this version reads only format 7")
     }
 
     @Test
@@ -123,7 +124,7 @@ class NodeIdentityTest {
             assertEquals(3, partial.claim(database).copies)
             assertEquals(listOf(allRanges[0], allRanges[3], allRanges[4]), RangeList.read(database).map { it.range })
             assertRefused(database, partial.copy(copies = 5), "created with 3 copies")
-            assertTrue(RangeList.holds(database, KeyRange.CLUSTER), "the first founders keep the list of nodes")
+            assertNotNull(RangeList.find(database, KeyRange.CLUSTER.id), "the first founders keep the list of nodes")
             assertNull(StateView.open(database, allRanges.first(), end = null))
             checkNotNull(StateView.open(database, allRanges.first(), end = keys.first())).use { view ->
                 assertEquals(allRanges.first().id, view.read(Bytes.EMPTY, 1_000).rangeId)
@@ -137,7 +138,7 @@ class NodeIdentityTest {
         for (id in founders + "n6") NodeDatabase.open(directory.resolve(id)).use { database ->
             NodeIdentity(id, founders, splitKeys, instanceId = 1).claim(database)
 
-            assertEquals(id in setOf("n1", "n2", "n3"), RangeList.holds(database, KeyRange.CLUSTER), id)
+            assertEquals(id in setOf("n1", "n2", "n3"), RangeList.find(database, KeyRange.CLUSTER.id) != null, id)
             assertEquals(id == "n6", RangeList.read(database).isEmpty(), id)
         }
     }
@@ -152,7 +153,7 @@ class NodeIdentityTest {
     fun `refuses overlapping local ranges`() = NodeDatabase.open(directory).use { database ->
         identity.claim(database)
         WriteBatch().use { batch ->
-            RangeList.put(batch, database, KeyRange(99, Bytes.ofUtf8("a"), Bytes.ofUtf8("z")))
+            RangeList.put(batch, database, LocalRange(KeyRange(99, Bytes.ofUtf8("a"), Bytes.ofUtf8("z"))))
             database.write(batch)
         }
 

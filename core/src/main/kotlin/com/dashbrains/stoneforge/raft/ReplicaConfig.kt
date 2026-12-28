@@ -39,5 +39,9 @@ internal class ReplicaRuntime(
     val transport: ReplicaTransport,
     val clock: Clock,
     val random: Random,
+    /** Returns the nodes that have reported this range with this end, so they have applied all of its splits. */
+    val holdersUpToEndOf: (KeyRange) -> Set<String> = { emptySet() },
     val openTelemetry: OpenTelemetry = OpenTelemetry.noop(),
+    /** Ends the [executor] after its last task, because the node has deleted the replica. */
+    val release: () -> Unit = {},
 )

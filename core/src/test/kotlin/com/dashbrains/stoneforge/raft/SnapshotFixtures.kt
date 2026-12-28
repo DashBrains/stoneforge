@@ -6,11 +6,11 @@ import io.microraft.model.log.SnapshotChunk
 import io.microraft.model.message.InstallSnapshotRequest
 
 private val models = DefaultRaftModelFactory()
-private val nodes = listOf("n1", "n2", "n3").map(::NodeId)
+private val nodes = listOf("n1", "n2", "n3").map { ReplicaId(it, 0) }
 
 internal val testMembers = membersView(nodes)
 
-internal fun membersView(nodes: List<NodeId>): RaftGroupMembersView =
+internal fun membersView(nodes: List<ReplicaId>): RaftGroupMembersView =
     models.createRaftGroupMembersViewBuilder().setLogIndex(0).setMembers(nodes).setVotingMembers(nodes).build()
 
 internal fun snapshotChunk(
@@ -32,7 +32,7 @@ internal fun snapshotChunk(
 internal fun snapshotOffer(sender: String, snapshotIndex: Long, term: Int, members: RaftGroupMembersView = testMembers): InstallSnapshotRequest =
     models.createInstallSnapshotRequestBuilder()
         .setGroupId(raftGroupId(1))
-        .setSender(NodeId(sender))
+        .setSender(ReplicaId(sender, 0))
         .setTerm(term)
         .setSenderLeader(true)
         .setSnapshotTerm(1)

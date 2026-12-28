@@ -17,7 +17,7 @@ private const val MAX_MISSING_ENTRIES = 1_000L
  * Whether the leader that made this report can hand its range to [target]. Writes of the range wait
  * during a transfer, so a node that is down or far behind must not hold them up.
  */
-internal fun RaftNodeReport.canTransferLeadershipTo(target: NodeId, now: Long): Boolean {
+internal fun RaftNodeReport.canTransferLeadershipTo(target: ReplicaId, now: Long): Boolean {
     if (role != RaftRole.LEADER || status != RaftNodeStatus.ACTIVE) return false
     if (target !in committedMembers.votingMembers) return false
     val lastAnswer = heartbeatTimestamps[target] ?: return false

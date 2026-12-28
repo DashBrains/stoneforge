@@ -21,7 +21,7 @@ import kotlin.test.assertTrue
 class RemoteReadsTest {
     private val loop = EventLoop()
     private val voters = setOf("n1", "n2", "n3")
-    private val members = GroupMembers(voters, voting = voters)
+    private val members = GroupMembers.first(voters)
     private val locations = RangeLocations()
     private val sent = mutableListOf<Request>()
     private val executor = object : RaftNodeExecutor {

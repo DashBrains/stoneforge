@@ -10,7 +10,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 
 /** Raise this when a change to the stored data would mislead older code or needs data that older code did not write. */
-private const val FORMAT_VERSION = 6
+private const val FORMAT_VERSION = 7
 
 /** No range uses this key, because the keys of ranges start with their ID and end in other names. */
 private val IDENTITY_KEY = "node_identity".encodeToByteArray()
@@ -102,7 +102,7 @@ internal data class NodeIdentity(
             batch.put(database.metadata, IDENTITY_KEY, record.toByteArray())
             // A node that joined holds no range until it becomes a member of one.
             for (range in KeyRange.cutAt(splitKeys) + KeyRange.CLUSTER) {
-                if (nodeId in firstMembersOf(range)) RangeList.put(batch, database, range)
+                if (nodeId in firstMembersOf(range)) RangeList.put(batch, database, LocalRange(range))
             }
             nodes?.let { StoredNodeList.put(batch, database, it) }
             for ((id, instanceId) in metFounders) KnownPeers.put(batch, database, id, instanceId)

@@ -2,8 +2,8 @@ package com.dashbrains.stoneforge.range
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.StoreException
+import com.dashbrains.stoneforge.raft.MembersStep
 import com.dashbrains.stoneforge.raft.Replacement
-import com.dashbrains.stoneforge.raft.ReplacementStep
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeList
 import io.microraft.executor.RaftNodeExecutor
@@ -11,11 +11,6 @@ import org.slf4j.LoggerFactory
 import java.time.Clock
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.TimeUnit
-
-private const val RETRY_MILLIS = 250L
-private const val ASK_AGAIN_MILLIS = 1_000L
 
 private val logger = LoggerFactory.getLogger(NodeReplacement::class.java)
 
@@ -37,7 +32,7 @@ internal class NodeReplacement(
     /** The ranges that this node knows, the one with the list of nodes included. */
     private val ranges: () -> List<KeyRange>,
     /** Asks the leader of the range with this ID to take one step. */
-    private val advance: (Long, Replacement) -> CompletableFuture<ReplacementStep>,
+    private val advance: (Long, Replacement) -> CompletableFuture<MembersStep>,
     /** Returns what keeps the new node from being added, or `null` if it is ready. */
     private val problemWith: (String) -> CompletableFuture<String?>,
     /** Marks a node as removed. Repeating it is harmless. */
@@ -85,7 +80,7 @@ internal class NodeReplacement(
         }
 
         // Without the lock, because a stopped executor makes this complete the futures of the callers.
-        run.dispatch(firstTask)
+        run.driver.dispatch(firstTask)
         return caller.result
     }
 
@@ -105,6 +100,7 @@ internal class NodeReplacement(
 
     private inner class Run(val replacement: Replacement, first: Caller) {
         val callers = CopyOnWriteArrayList(listOf(first))
+        val driver = MembersChangeDriver(executor, clock, hasEnded = ::hasEnded, fail = ::finish, progress = ::progress)
 
         /** The ranges without the old node, by their IDs. Each has the end that its leader gave. */
         private val done = mutableMapOf<Long, KeyRange>()
@@ -112,20 +108,7 @@ internal class NodeReplacement(
 
         fun matches(old: String, new: String): Boolean = replacement.old == old && replacement.new == new
 
-        fun begin() {
-            problemWith(replacement.new).whenComplete { problem, failure ->
-                dispatch {
-                    when {
-                        failure != null -> finish(failure)
-                        problem != null -> {
-                            progress(problem)
-                            retry(ASK_AGAIN_MILLIS, ::begin)
-                        }
-                        else -> next()
-                    }
-                }
-            }
-        }
+        fun begin() = driver.whenReady(check = { problemWith(replacement.new) }, ready = ::next)
 
         /** A new range can take its place in the list at any time, so this looks at the whole list after each one. */
         private fun next() {
@@ -136,7 +119,7 @@ internal class NodeReplacement(
                 isComplete() -> removeOld()
                 else -> {
                     progress("waiting to hear of every range of the cluster")
-                    retry(RETRY_MILLIS, ::next)
+                    driver.retry(::next)
                 }
             }
         }
@@ -157,74 +140,16 @@ internal class NodeReplacement(
             return next == null
         }
 
-        private fun removeOld(): Unit = await("cluster range", operation = { remove(replacement.old) }, repeat = ::removeOld) {
+        private fun removeOld(): Unit = driver.await("cluster range", operation = { remove(replacement.old) }, repeat = ::removeOld) {
             progress("removed ${replacement.old} from the list of nodes")
             finish()
         }
 
-        private fun advance(range: KeyRange): Unit = await(
-            range.description, operation = { advance(range.id, replacement) }, repeat = ::next,
+        private fun advance(range: KeyRange): Unit = driver.advance(
+            range.description, operation = { advance(range.id, replacement) }, next = ::next,
         ) { step ->
-            progress("${range.description}: ${step.description()}")
-            if (hasEnded()) return@await
-
-            when (step) {
-                is ReplacementStep.Done -> {
-                    done[range.id] = range.copy(end = step.end)
-                    next()
-                }
-                is ReplacementStep.Refused -> finish(IllegalArgumentException(step.reason))
-                is ReplacementStep.Wait -> retry(RETRY_MILLIS) { advance(range) }
-                else -> dispatch { advance(range) }
-            }
-        }
-
-        private fun <T> await(
-            part: String,
-            operation: () -> CompletableFuture<out T>,
-            repeat: () -> Unit,
-            accept: (T) -> Unit,
-        ) {
-            if (hasEnded()) return
-
-            operation().whenComplete { answer, failure ->
-                dispatch {
-                    when (failure) {
-                        null -> accept(answer)
-                        is StoreException.Unavailable -> {
-                            progress("$part: waiting for the range to be available")
-                            retry(RETRY_MILLIS, repeat)
-                        }
-                        is StoreException.OutcomeUnknown -> {
-                            progress("$part: waiting to confirm the last step")
-                            retry(RETRY_MILLIS, repeat)
-                        }
-                        else -> finish(failure)
-                    }
-                }
-            }
-        }
-
-        private fun retry(pauseMillis: Long, task: () -> Unit) {
-            if (hasEnded()) return
-
-            val retryAt = clock.millis() + pauseMillis
-            waitUntil(retryAt, task)
-        }
-
-        private fun waitUntil(retryAt: Long, task: () -> Unit) {
-            val remaining = retryAt - clock.millis()
-            if (remaining <= 0) return task()
-
-            executor.schedule({ if (!hasEnded()) waitUntil(retryAt, task) }, remaining, TimeUnit.MILLISECONDS)
-        }
-
-        fun dispatch(task: () -> Unit) {
-            try {
-                executor.execute { if (!hasEnded()) task() }
-            } catch (stopped: RejectedExecutionException) {
-                finish(StoreException.Unavailable(stopped))
-            }
+            done[range.id] = range.copy(end = step.end)
+            next()
         }
 
         private fun hasEnded(): Boolean {
@@ -274,12 +199,3 @@ internal class NodeReplacement(
 }
 
 private val KeyRange.description: String get() = "range $label"
-
-private fun ReplacementStep.description(): String = when (this) {
-    is ReplacementStep.AddLearner -> "added $nodeId as a learner"
-    is ReplacementStep.Remove -> "removed $nodeId"
-    is ReplacementStep.Promote -> "promoted $nodeId to voter"
-    is ReplacementStep.Wait -> reason
-    is ReplacementStep.Refused -> reason
-    is ReplacementStep.Done -> "complete"
-}

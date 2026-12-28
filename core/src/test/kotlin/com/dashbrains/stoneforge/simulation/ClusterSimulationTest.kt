@@ -113,7 +113,11 @@ class ClusterSimulationTest {
         val weakReads = runs.sumOf { it.remoteWeakReadCountWhileHealthy }
         val replacements = runs.mapNotNull { it.replacement }
         val replacementsDuringFaults = replacements.count { it.wasDoneDuringFaults }
-        println("partial placement: ${replacements.size} replaced nodes ($replacementsDuringFaults of them during faults), $weakReads remote weak reads after the faults, $reads remote read answers, $writes remote write answers, $moved moved answers, $refused missing holders, $lost lost reports, $transfers leadership transfers, $splits automatic splits")
+        val movedRuns = runs.mapNotNull { it.moves }
+        val moves = movedRuns.sumOf { it.size }
+        val movesDuringFaults = runs.sumOf { it.movesDuringFaults }
+        val comebacks = movedRuns.sumOf { done -> done.withIndex().count { (index, move) -> done.take(index).any { it.first == move.first && it.second.from == move.second.to } } }
+        println("partial placement: $moves moves in ${movedRuns.size} runs ($movesDuringFaults of them during faults, $comebacks back to a former node), ${replacements.size} replaced nodes ($replacementsDuringFaults of them during faults), $weakReads remote weak reads after the faults, $reads remote read answers, $writes remote write answers, $moved moved answers, $refused missing holders, $lost lost reports, $transfers leadership transfers, $splits automatic splits")
         assertTrue(reads > seedCount, "too few remote reads")
         assertTrue(writes > seedCount, "too few remote writes")
         assertTrue(lost > seedCount, "too few lost holdings reports")
@@ -122,13 +126,18 @@ class ClusterSimulationTest {
         assertTrue(weakReads > seedCount, "too few weak reads were passed on after the faults: $weakReads")
         if (seedCount >= 20) {
             assertTrue(replacementsDuringFaults * 5 >= seedCount, "too few nodes were replaced during faults to prove anything: $replacementsDuringFaults")
+            assertTrue(movesDuringFaults >= seedCount, "too few ranges moved during faults to prove anything: $movesDuringFaults")
+            assertTrue(comebacks * 2 >= seedCount, "too few ranges came back to a node to prove anything: $comebacks")
             assertTrue(moved > 0, "no remote call learned its key moved")
             assertTrue(transfers > 0, "no leadership transferred during faults")
             assertTrue(splits > 0, "no range split by size")
         }
     }
 
-    /** Every range has to be on the nodes that the placement of the first ranges gives, with the new node in the place of the lost one. */
+    /**
+     * Every range has to be on the nodes that the placement of the first ranges gives, with the new node in the place of the lost one.
+     * After random moves, it can be on any nodes, but on no more than it needs.
+     */
     private fun requireComplete(run: RandomRun, copies: Int) {
         assertEquals(false, run.hasStoppedNode, "seed ${run.seed}: a node stopped by itself")
         assertEquals(run.nodeIds, run.finalLists.single().activeIds, "seed ${run.seed}: the list has other nodes")
@@ -139,10 +148,12 @@ class ClusterSimulationTest {
         for ((range, replicas) in run.finalReplicas) {
             val index = if (range.isCluster) 0 else first.indexOfFirst { range.start in it }
             val expected = firstRangeMembers(run.founders, copies, index).map { if (it == run.replacement?.old) NEW_NODE else it }.toSet()
-            assertEquals(expected, replicas.map { it.nodeId }.toSet(), "seed ${run.seed}: holders of ${range.label}")
+            if (run.moves == null) assertEquals(expected, replicas.map { it.nodeId }.toSet(), "seed ${run.seed}: holders of ${range.label}")
             assertTrue(replicas.isComplete(copies), "seed ${run.seed}: ${range.label} is not complete: $replicas")
             assertEquals(1, replicas.map { it.entries }.toSet().size, "seed ${run.seed}: replicas of ${range.label} hold different data")
         }
+        val ownData = (run.finalReplicas - KeyRange.CLUSTER).values.flatten().sumOf { it.entries.size }
+        assertEquals(ownData, run.finalStates.sumOf { it.size }, "seed ${run.seed}: a node holds data outside its ranges")
     }
 
     /** Both seeds split ranges by themselves and replace a node, the first one with three nodes and the second one with five. */
