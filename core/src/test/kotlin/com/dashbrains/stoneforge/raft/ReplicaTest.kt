@@ -275,7 +275,11 @@ class ReplicaTest {
             override fun submit(task: Runnable) = loop.after(0, task::run)
             override fun schedule(task: Runnable, delay: Long, timeUnit: TimeUnit) = loop.after(timeUnit.toMillis(delay), task::run)
         }
-        val transport = ReplicaTransport { _, message -> sent.add(message) }
+        val stream = PeerStream()
+        val transport = ReplicaTransport { _, message ->
+            sent += message
+            stream
+        }
         val telemetry = OpenTelemetrySdk.builder()
             .setTracerProvider(SdkTracerProvider.builder().addSpanProcessor(SimpleSpanProcessor.create(spans)).build())
             .build()

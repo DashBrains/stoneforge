@@ -115,6 +115,24 @@ class RangeSimulationTest {
         for (node in cluster.runningNodes) assertEquals(emptyList(), contents(node))
     }
 
+    @Test
+    fun `sent writes of all ranges become unknown when their leaders lose power`() {
+        val leaders = cluster.ranges.associateWith { cluster.awaitLeader(it).id }
+        val asked = cluster.runningNodes.minBy { node -> leaders.values.count { it == node.id } }
+        val ledElsewhere = leaders.filterValues { it != asked.id }.keys
+        assertTrue(ledElsewhere.size > 1)
+
+        cluster.extraDelayMillis = { _, to -> if (to == asked.id) null else 0 }
+        val writes = ledElsewhere.map { asked.store.put(it.start, value) }
+        cluster.loop.runFor(200)
+        assertTrue(writes.none { it.isDone })
+
+        cluster.nodeIds.filter { it != asked.id }.forEach(cluster::crash)
+        cluster.loop.runFor(1_000)
+
+        for (write in writes) assertIs<StoreException.OutcomeUnknown>(write.handle { _, failure -> failure }.getNow(null))
+    }
+
     private fun put(key: Bytes) {
         val range = cluster.ranges.single { key in it }
         assertEquals(WriteResult.Applied, cluster.await(cluster.awaitLeader(range).store.put(key, value)))

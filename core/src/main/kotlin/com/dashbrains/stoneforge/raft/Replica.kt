@@ -27,6 +27,7 @@ import io.opentelemetry.api.trace.StatusCode
 import org.slf4j.LoggerFactory
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 
 private val logger = LoggerFactory.getLogger(Replica::class.java)
@@ -171,6 +172,14 @@ internal class Replica private constructor(
         is ReplicaMessage.Data -> runWhileActive { dataReceiver.onData(sender, message) }
         is ReplicaMessage.DataExpired -> runWhileActive { dataReceiver.onExpired(sender, message) }
         is ReplicaMessage.Call -> runWhileActive { router.receive(sender, message) }
+    }
+
+    fun connectionLost(stream: PeerStream) {
+        try {
+            runWhileActive { router.connectionLost(stream) }
+        } catch (_: RejectedExecutionException) {
+            // Shutdown already ends the calls that still wait.
+        }
     }
 
     /** Runs [task] after everything that the replica had to do before, such as handling the messages it received. */

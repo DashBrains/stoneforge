@@ -2,6 +2,7 @@ package com.dashbrains.stoneforge.range
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.KeyValueStore
+import com.dashbrains.stoneforge.raft.PeerStream
 import com.dashbrains.stoneforge.raft.Replica
 import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.storage.KeyRange
@@ -103,6 +104,10 @@ internal class NodeReplicas private constructor(identity: NodeIdentity, ranges: 
 
         replica.receive(sender, message)
         replica.afterEarlierTasks(onHandled)
+    }
+
+    fun connectionLost(stream: PeerStream) {
+        for (replica in activeReplicas()) replica.connectionLost(stream)
     }
 
     /** Runs while the replica that was cut applies the split, so it must not wait for the new ones. */

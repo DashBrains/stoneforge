@@ -11,6 +11,9 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 
+/** Answers can still arrive on the peer's own outgoing stream. Give them about half a second. */
+private const val DISCONNECT_GRACE_TICKS = 5
+
 /**
  * Answers the calls made on this node, whichever node leads. It passes changes to the leader. All
  * reads use this node's own data. A strong read first waits until [LeaderChecks] calls that data
@@ -26,12 +29,12 @@ internal class CallRouter(
     private val ownData: OwnData,
     private val executor: RaftNodeExecutor,
     private val random: Random,
-    private val send: (target: String, message: ReplicaMessage) -> Boolean,
+    private val send: (target: String, message: ReplicaMessage) -> PeerStream?,
     private val advanceHere: (Replacement, Long) -> CompletableFuture<ReplacementStep>,
 ) : AutoCloseable {
 
     private val calls = mutableSetOf<RoutedCall<*>>()
-    private val checks = LeaderChecks(nodeId, raft, random, ownData::appliedIndex, send)
+    private val checks = LeaderChecks(nodeId, raft, random, ownData::appliedIndex) { target, message -> send(target, message) != null }
 
     /** The changes that the leader has not answered, by the ID of the request. */
     private val sentChanges = mutableMapOf<Long, LeaderCall<*, *>>()
@@ -82,6 +85,10 @@ internal class CallRouter(
                 change.onRefusal(message.hadNoEffect)
             }
         }
+    }
+
+    fun connectionLost(stream: PeerStream) {
+        for (call in sentChanges.values) call.onConnectionLost(stream)
     }
 
     private inline fun reply(sender: String, callId: Long, failure: Throwable?, answer: () -> ReplicaMessage.Call) {
@@ -165,6 +172,8 @@ internal class CallRouter(
 
         /** The ID of the request that has no answer yet. */
         private var requestId: Long? = null
+        private var sentOn: PeerStream? = null
+        private var disconnectTicksLeft: Int? = null
 
         /** Whether the change can still take effect. A lost answer leaves it in doubt until the call ends. */
         private var isInDoubt = false
@@ -175,6 +184,11 @@ internal class CallRouter(
         override fun begin() = attempt()
 
         override fun onWait() {
+            disconnectTicksLeft?.let { ticksLeft ->
+                if (ticksLeft <= 1) return giveUp()
+
+                disconnectTicksLeft = ticksLeft - 1
+            }
             if (isAttemptDue) attempt()
         }
 
@@ -183,6 +197,10 @@ internal class CallRouter(
         protected abstract fun request(id: Long): ReplicaMessage.Call
 
         protected abstract fun accept(answer: A)
+
+        fun onConnectionLost(stream: PeerStream) {
+            if (sentOn === stream && disconnectTicksLeft == null) disconnectTicksLeft = DISCONNECT_GRACE_TICKS
+        }
 
         fun onAnswer(answer: A) {
             closeRequest()
@@ -216,7 +234,8 @@ internal class CallRouter(
                     }
                 }
                 else -> {
-                    isInDoubt = send(leader, request(openRequest()))
+                    sentOn = send(leader, request(openRequest()))
+                    isInDoubt = sentOn != null
                     isAttemptDue = !isInDoubt
                 }
             }
@@ -231,6 +250,8 @@ internal class CallRouter(
         private fun closeRequest() {
             requestId?.let(sentChanges::remove)
             requestId = null
+            sentOn = null
+            disconnectTicksLeft = null
         }
 
         private fun onFailure(failure: StoreException) {
