@@ -79,7 +79,13 @@ internal class RangeRouting(
         }
     }
 
-    fun rangeAt(range: KeyRange): RemoteRange = RemoteRange(range, changes, reads, pending, runtime.random, leaderOf = { locations[range.id]?.leader }, ::changeHere)
+    fun rangeAt(range: KeyRange): RemoteRange = RemoteRange(range, changes, reads, pending, runtime.random, leaderOf = { leaderOf(range.id) }, ::changeHere)
+
+    /**
+     * Returns the leader once it has reported the range itself. Others can name it before it has a connection to this
+     * node. Its answer to a change would then get lost.
+     */
+    private fun leaderOf(rangeId: Long): String? = locations[rangeId]?.leader?.takeIf { it in locations.holdersOf(rangeId) }
 
     fun readNodes(): CompletableFuture<NodeList> =
         reads.read(KeyRange.CLUSTER.id, RangeRead.Nodes, Consistency.STRONG, CallTime()).thenApply { (it as RangeReadResult.Nodes).list }
@@ -146,7 +152,7 @@ internal class RangeRouting(
     }
 
     private inner class RemoteStep(rangeId: Long, private val replacement: Replacement) :
-        LeaderCalls.LeaderCall<ReplacementStep, ReplacementStep>(changes, CallTime(), rangeId, { locations[rangeId]?.leader }) {
+        LeaderCalls.LeaderCall<ReplacementStep, ReplacementStep>(changes, CallTime(), rangeId, { leaderOf(rangeId) }) {
 
         /** Taken once, so that a request which waits for a leader cannot act on members that the caller has not seen. */
         private val membersIndex = locations[rangeId]?.membersIndex ?: 0

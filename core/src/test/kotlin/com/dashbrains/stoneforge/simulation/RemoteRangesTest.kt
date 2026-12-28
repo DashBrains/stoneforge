@@ -80,6 +80,32 @@ class RemoteRangesTest {
         assertEquals(1, requests)
     }
 
+    /** The answer would get lost, and the outcome would be unknown. */
+    @Test
+    fun `a change waits until its leader has a connection to the caller`() = cluster().use { cluster ->
+        val range = cluster.ranges.first()
+        val asking = cluster.askingNode()
+        val key = bytes("b")
+        cluster.network.dropNodeMessage = { _, to, _ -> to == asking.id }
+        val leader = cluster.awaitLeader(range)
+        cluster.network.dropMessage = { from, to, _, _ -> from == leader.id && to == asking.id }
+        cluster.network.dropNodeMessage = { from, to, _ -> from == leader.id && to == asking.id }
+        // It hears of the leader from the other holders.
+        cluster.waitForLocation(asking, key)
+        assertFalse(leader.id in asking.replicas.locations.holdersOf(range.id), "the leader has reported already")
+
+        var requests = 0
+        cluster.traffic.onSend = { from, _, _, message -> if (from == asking.id && message is ReplicaMessage.ChangeRequest) requests++ }
+        val write = asking.store.put(key, key)
+        cluster.loop.runFor(500)
+        assertEquals(0, requests)
+        assertFalse(write.isDone)
+
+        cluster.network.dropMessage = { _, _, _, _ -> false }
+        cluster.network.dropNodeMessage = { _, _, _ -> false }
+        assertEquals(WriteResult.Applied, cluster.await(write))
+    }
+
     @Test
     fun `a node without locations waits for a full report and times out if none arrives`() = cluster().use { cluster ->
         val asking = cluster.askingNode()
