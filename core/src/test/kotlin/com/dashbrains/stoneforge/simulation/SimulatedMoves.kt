@@ -9,7 +9,9 @@ private const val TICK_MILLIS = 100L
 
 /** A host that is cut off gets nowhere, so another one goes on after this time. */
 private const val HOST_LIMIT_MILLIS = 20_000L
-private const val MAX_MOVES_AT_ONCE = 2
+
+/** As many as the planner runs. */
+private const val MAX_MOVES_AT_ONCE = 4
 
 /**
  * Moves random ranges between random nodes with the code that a real node runs, until told to [stop]. A move
