@@ -111,14 +111,20 @@ class LeadershipSimulationTest {
         val transfersBefore = cluster.network.leaders.transferCount
         val end = cluster.loop.nowMillis + 8_000
         val answers = mutableListOf<CompletableFuture<WriteResult>>()
+        var longestWaitMillis = 0L
 
         // Each write expects the value of the one before, so a write that is applied twice would fail.
         fun writeNext(node: SimulatedNode, key: Bytes, number: Int) {
             if (cluster.loop.nowMillis > end) return
+            val start = cluster.loop.nowMillis
             val previous = if (number == 0) null else Bytes.ofUtf8("${number - 1}")
             val answer = node.store.write(Write(listOf(Mutation.Put(key, Bytes.ofUtf8("$number"))), listOf(Condition(key, previous))))
             answers += answer
-            answer.whenComplete { _, _ -> cluster.loop.after(1) { writeNext(node, key, number + 1) } }
+            answer.whenComplete { _, _ ->
+                // The first write can wait until the node that was cut off has heard from the leader.
+                if (number > 0) longestWaitMillis = maxOf(longestWaitMillis, cluster.loop.nowMillis - start)
+                cluster.loop.after(1) { writeNext(node, key, number + 1) }
+            }
         }
         for (node in cluster.runningNodes) for (range in 'a'..'f') writeNext(node, Bytes.ofUtf8("$range-${node.id}"), number = 0)
         cluster.loop.runFor(8_000)
@@ -127,6 +133,8 @@ class LeadershipSimulationTest {
 
         assertTrue(transfersUnderLoad > 0, "no range moved")
         assertEquals(setOf<WriteResult>(WriteResult.Applied), answers.map { it.join() }.toSet())
+        // A leader asks again only after a second. A transfer under load must not have to wait for that.
+        assertTrue(longestWaitMillis < 500, "a write waited for $longestWaitMillis ms")
         cluster.awaitBalance(cluster.nodeIds)
     }
 

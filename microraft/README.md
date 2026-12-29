@@ -11,7 +11,8 @@ Stoneforge uses the copy because it needs fixes that no release contains. [Decis
 | `impl/handler/PreVoteResponseHandler.java` | A node takes over the later term that a refused pre-vote names. Before, two of three nodes could refuse to elect each other forever. |
 | `impl/PreVoteTermTest.java` | New tests for that fix. |
 | `impl/RaftNodeImpl.java` | A leader refuses a change of the members while it hands over the leadership. Before, the change could remove the target of the transfer, and the transfer then failed without an end, so that the leader refused all writes. |
-| `impl/LeadershipTransferTest.java` | A new test for that fix. |
+| `impl/RaftNodeImpl.java`, `impl/task/TransferLeadershipTask.java`, `impl/handler/AppendEntriesSuccessResponseHandler.java` | A leader that hands over the leadership asks the target to take over as soon as the last entry of its log is committed, and again when the target confirms that it has that entry. Before, it asked only once a second, and refused all writes until then. |
+| `impl/LeadershipTransferTest.java` | New tests for these two fixes. |
 | `impl/handler/VoteRequestHandler.java`, `impl/state/RaftState.java` | A node saves a new term and its vote in that term together. Before, it waited for the disk twice, and with a slow disk the vote arrived too late. |
 | `impl/RaftNodeImpl.java`, `impl/state/RaftState.java` | A candidate waits between one and two election timeouts for votes, and twice as long after each of the first two rounds that bring no leader. Before, it always waited one timeout and at most 0.1 s more. No election could succeed while votes took longer than that, and several candidates often started together and split the votes. |
 | `impl/task/LeaderElectionTimeoutTask.java` | The timeout of an earlier election round no longer ends the current one. |
