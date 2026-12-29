@@ -93,6 +93,7 @@ import io.microraft.impl.report.RaftLogStatsImpl;
 import io.microraft.impl.report.RaftNodeReportImpl;
 import io.microraft.impl.state.FollowerState;
 import io.microraft.impl.state.LeaderState;
+import io.microraft.impl.state.LeadershipTransferState;
 import io.microraft.impl.state.QueryState;
 import io.microraft.impl.state.RaftGroupMembersState;
 import io.microraft.impl.state.RaftState;
@@ -1987,6 +1988,35 @@ public final class RaftNodeImpl implements RaftNode {
         broadcastAppendEntriesRequest();
         tryRunQueries();
         tryRunScheduledQueries();
+        tryContinueLeadershipTransfer();
+    }
+
+    /**
+     * Asks the target of a leadership transfer to take over if the last entry of the
+     * log is committed. The leader appends nothing during a transfer.
+     * {@link TransferLeadershipTask} repeats the request if the target does not take
+     * over.
+     */
+    public void tryContinueLeadershipTransfer() {
+        LeadershipTransferState transfer = state.leadershipTransferState();
+        if (transfer != null && state.commitIndex() == state.log().lastLogOrSnapshotIndex()) {
+            askToTakeOverLeadership(transfer.endpoint());
+        }
+    }
+
+    /**
+     * Sends the entries that the target still misses, and then the request to start
+     * an election.
+     */
+    public void askToTakeOverLeadership(RaftEndpoint target) {
+        state.leaderState().getFollowerState(target).resetRequestBackoff();
+        sendAppendEntriesRequest(target);
+
+        BaseLogEntry entry = state.log().lastLogOrSnapshotEntry();
+        RaftMessage request = modelFactory.createTriggerLeaderElectionRequestBuilder().setGroupId(getGroupId())
+                .setSender(getLocalEndpoint()).setTerm(state.term()).setLastLogTerm(entry.getTerm())
+                .setLastLogIndex(entry.getIndex()).build();
+        send(target, request);
     }
 
     private void completeLeaderRemoval(long removalIndex) {

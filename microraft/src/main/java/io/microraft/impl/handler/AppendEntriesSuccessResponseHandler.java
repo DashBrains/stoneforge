@@ -21,6 +21,7 @@ import io.microraft.RaftEndpoint;
 import io.microraft.impl.RaftNodeImpl;
 import io.microraft.impl.state.FollowerState;
 import io.microraft.impl.state.LeaderState;
+import io.microraft.impl.state.LeadershipTransferState;
 import io.microraft.impl.state.QueryState;
 import io.microraft.impl.state.RaftState;
 import io.microraft.model.message.AppendEntriesFailureResponse;
@@ -78,6 +79,7 @@ public class AppendEntriesSuccessResponseHandler extends AbstractResponseHandler
         if (updateFollowerIndices(response)) {
             if (!node.tryAdvanceCommitIndex()) {
                 trySendAppendRequest(response);
+                tryContinueLeadershipTransfer(response);
             }
         } else {
             node.tryRunQueries();
@@ -155,6 +157,18 @@ public class AppendEntriesSuccessResponseHandler extends AbstractResponseHandler
             // latest commit index yet,
             // then send another append request.
             node.sendAppendEntriesRequest(response.getSender());
+        }
+    }
+
+    /**
+     * A target that was asked before it had the whole log has refused to take over,
+     * so it is asked again once it has it.
+     */
+    private void tryContinueLeadershipTransfer(AppendEntriesSuccessResponse response) {
+        LeadershipTransferState transfer = state.leadershipTransferState();
+        if (transfer != null && transfer.endpoint().equals(response.getSender())
+                && response.getLastLogIndex() == state.log().lastLogOrSnapshotIndex()) {
+            node.tryContinueLeadershipTransfer();
         }
     }
 

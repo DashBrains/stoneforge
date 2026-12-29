@@ -20,7 +20,9 @@ package io.microraft.impl;
 import static io.microraft.MembershipChangeMode.ADD_LEARNER;
 import static io.microraft.MembershipChangeMode.REMOVE_MEMBER;
 import static io.microraft.RaftRole.FOLLOWER;
+import static io.microraft.RaftRole.LEADER;
 import static io.microraft.impl.local.SimpleStateMachine.applyValue;
+import static io.microraft.test.util.AssertionUtils.eventually;
 import static io.microraft.test.util.RaftTestUtils.getRole;
 import static io.microraft.test.util.RaftTestUtils.getTerm;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -350,6 +352,38 @@ public class LeadershipTransferTest extends BaseTest {
         assertThat(newLeader).isNotSameAs(leader);
 
         f1.join();
+    }
+
+    @Test(timeout = 60_000)
+    public void when_inflightOperationsAreCommitted_then_leadershipTransferContinuesWithoutWaitingForHeartbeatPeriod() {
+        // The retry of the transfer comes after a heartbeat period, long after this
+        // test has timed out.
+        RaftConfig config = RaftConfig.newBuilder().setLeaderHeartbeatPeriodSecs(600)
+                .setLeaderHeartbeatTimeoutSecs(1800).build();
+        group = LocalRaftGroup.start(3, config);
+        RaftNodeImpl leader = group.waitUntilLeaderElected();
+        leader.replicate(applyValue("val1")).join();
+
+        List<RaftNodeImpl> followers = group.getNodesExcept(leader.getLocalEndpoint());
+        for (RaftNodeImpl follower : followers) {
+            group.dropMessagesTo(leader.getLocalEndpoint(), follower.getLocalEndpoint(), AppendEntriesRequest.class);
+        }
+
+        CompletableFuture<Ordered<Object>> operation = leader.replicate(applyValue("val2"));
+        CompletableFuture<Ordered<Object>> transfer = leader
+                .transferLeadership(followers.get(0).getLocalEndpoint());
+        // This runs on the leader after the transfer has begun to wait.
+        leader.getReport().join();
+        assertThat(operation).isNotDone();
+        assertThat(transfer).isNotDone();
+
+        for (RaftNodeImpl follower : followers) {
+            group.allowAllMessagesTo(leader.getLocalEndpoint(), follower.getLocalEndpoint());
+        }
+
+        operation.join();
+        transfer.join();
+        eventually(() -> assertThat(getRole(followers.get(0))).isEqualTo(LEADER));
     }
 
 }

@@ -34,8 +34,6 @@ import io.microraft.impl.state.LeaderState;
 import io.microraft.impl.state.LeadershipTransferState;
 import io.microraft.impl.state.RaftState;
 import io.microraft.impl.util.OrderedFuture;
-import io.microraft.model.log.BaseLogEntry;
-import io.microraft.model.message.RaftMessage;
 
 /**
  * Triggers the leadership transfer process for the given Raft endpoint. If the
@@ -136,7 +134,8 @@ public class TransferLeadershipTask implements Runnable {
         }
 
         if (state.commitIndex() < state.log().lastLogOrSnapshotIndex()) {
-            LOGGER.warn("{} waiting until all appended entries to be committed before transferring leadership to {}",
+            // The leader asks the target as soon as it has committed the last entry.
+            LOGGER.info("{} waiting until all appended entries to be committed before transferring leadership to {}",
                     node.localEndpointStr(), targetEndpoint.getId());
             scheduleRetry(state);
             return;
@@ -148,14 +147,7 @@ public class TransferLeadershipTask implements Runnable {
             LOGGER.info("{} transferring leadership to {}", node.localEndpointStr(), targetEndpoint.getId());
         }
 
-        leaderState.getFollowerState(targetEndpoint).resetRequestBackoff();
-        node.sendAppendEntriesRequest(targetEndpoint);
-
-        BaseLogEntry entry = state.log().lastLogOrSnapshotEntry();
-        RaftMessage request = node.getModelFactory().createTriggerLeaderElectionRequestBuilder()
-                .setGroupId(node.getGroupId()).setSender(node.getLocalEndpoint()).setTerm(state.term())
-                .setLastLogTerm(entry.getTerm()).setLastLogIndex(entry.getIndex()).build();
-        node.send(targetEndpoint, request);
+        node.askToTakeOverLeadership(targetEndpoint);
         scheduleRetry(state);
     }
 
