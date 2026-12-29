@@ -51,10 +51,12 @@ internal class OwnRegistration(
     private fun check() {
         if (isClosed) return
 
-        val list = nodes()
-        if (!isWaiting && list[own.id] != own) update(list)
-
-        schedule()
+        try {
+            val list = nodes()
+            if (!isWaiting && list[own.id]?.copy(state = own.state) != own) update(list)
+        } finally {
+            schedule()
+        }
     }
 
     private fun update(list: NodeList) {

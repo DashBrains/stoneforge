@@ -4,7 +4,10 @@ import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.network.NodeMessage
 import com.dashbrains.stoneforge.network.PeerDirectory
 import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
+import com.dashbrains.stoneforge.raft.Replica
+import com.dashbrains.stoneforge.range.LeavingNodes
 import com.dashbrains.stoneforge.range.NodeRegistry
+import com.dashbrains.stoneforge.range.NodeRemoval
 import com.dashbrains.stoneforge.range.OwnRegistration
 import com.dashbrains.stoneforge.storage.ClusterNode
 import com.dashbrains.stoneforge.storage.KnownPeers
@@ -31,9 +34,30 @@ internal class SimulatedMembership(
     val directory = PeerDirectory(identity, settings, stored, KnownPeers(node.database))
     val registry = NodeRegistry(
         identity.members,
+        copies = identity.votersPerRange,
         read = { node.replicas.readNodes() },
         write = { node.replicas.writeNodes(it) },
         onRead = ::learn,
+    )
+    private val leaving = LeavingNodes(
+        copies = identity.votersPerRange,
+        leadingTerm = { node.replicas.cluster?.takeIf(Replica::isLeading)?.holding()?.term },
+        nodes = stored::current,
+        ranges = { node.replicas.locations.all },
+        advance = { id, plan -> node.replicas.advance(id, plan) },
+        remove = registry::remove,
+        executor = node.executor,
+    )
+    val removal = NodeRemoval(
+        ownId = node.id,
+        copies = identity.votersPerRange,
+        nodes = stored::current,
+        reachable = { cluster.network.reachableFrom(node) },
+        ranges = { node.replicas.locations.all },
+        leave = registry::leave,
+        isStopping = { !node.alive || node.replicas.isStopping },
+        executor = node.executor,
+        clock = cluster.loop.clock,
     )
     private val registration = OwnRegistration(
         own = ClusterNode(identity.nodeId, settings.getValue(identity.nodeId), identity.instanceId),
@@ -55,7 +79,14 @@ internal class SimulatedMembership(
         stored.onChange = ::onChange
         if (isExcluded) node.replicas.stop()
         registration.start()
+        node.replicas.stopped.thenRun(::close)
+        leaving.start()
         shareFromNowOn()
+    }
+
+    fun close() {
+        leaving.close()
+        removal.close()
     }
 
     fun learn(list: NodeList) {

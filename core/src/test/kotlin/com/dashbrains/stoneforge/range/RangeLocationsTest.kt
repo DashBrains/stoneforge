@@ -80,6 +80,21 @@ class RangeLocationsTest {
         assertEquals(mapOf("n1" to 1, "n2" to 1, "n3" to 1), locations.leaderCounts())
     }
 
+    /** A node that is no longer a member can still have its files, and they no longer change. */
+    @Test
+    fun `the size of a range is the largest that a member has reported`() {
+        val report = report(KeyRange.ALL, leader = "n2", term = 1).copy(members = newMembers, membersIndex = 1)
+        locations.update("n2", listOf(report), emptySet(), full = true)
+        assertNull(locations.sizeOf(1), "the node has not measured it yet")
+
+        for ((node, size) in mapOf("n1" to 90L, "n2" to 10L, "n3" to 30L)) locations.update(node, listOf(report.copy(sizeBytes = size)), emptySet(), full = true)
+        assertEquals(30, locations.sizeOf(1))
+        locations.update("n3", emptyList(), emptySet(), full = true)
+
+        assertEquals(10, locations.sizeOf(1))
+        assertNull(locations.sizeOf(2))
+    }
+
     @Test
     fun `the list stays the same object until a report changes something`() {
         val report = report(KeyRange.ALL, leader = "n1", term = 3)

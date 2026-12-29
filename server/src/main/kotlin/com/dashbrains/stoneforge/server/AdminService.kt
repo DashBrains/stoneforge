@@ -2,8 +2,8 @@ package com.dashbrains.stoneforge.server
 
 import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.server.admin.proto.AdminGrpc
-import com.dashbrains.stoneforge.server.admin.proto.ReplaceNodeProgress
-import com.dashbrains.stoneforge.server.admin.proto.ReplaceNodeRequest
+import com.dashbrains.stoneforge.server.admin.proto.RemoveNodeProgress
+import com.dashbrains.stoneforge.server.admin.proto.RemoveNodeRequest
 import io.grpc.Server
 import io.grpc.Status
 import io.grpc.SynchronizationContext
@@ -19,23 +19,23 @@ import java.util.concurrent.TimeUnit
 
 private val logger = LoggerFactory.getLogger(AdminService::class.java)
 
-internal typealias ReplaceNode = (String, String, (String) -> Unit) -> CompletableFuture<Unit>
+internal typealias RemoveNode = (String, (String) -> Unit) -> CompletableFuture<Unit>
 
 /** Serves unauthenticated admin calls. Bind this listener to localhost or a private network. */
-internal fun serveAdmin(address: InetSocketAddress, replace: ReplaceNode): Server =
+internal fun serveAdmin(address: InetSocketAddress, remove: RemoveNode): Server =
     NettyServerBuilder.forAddress(InetSocketAddress(address.hostString, address.port))
-        .addService(AdminService(replace))
+        .addService(AdminService(remove))
         .permitKeepAliveTime(5, TimeUnit.SECONDS)
-        // Notices an operator whose machine is gone, because the replacement goes on as long as someone waits for it.
+        // Notices an operator whose machine is gone, so the server can release the progress stream.
         .keepAliveTime(10, TimeUnit.SECONDS)
         .keepAliveTimeout(5, TimeUnit.SECONDS)
         .build()
         .start()
 
-internal class AdminService(private val replace: ReplaceNode) : AdminGrpc.AdminImplBase() {
+internal class AdminService(private val remove: RemoveNode) : AdminGrpc.AdminImplBase() {
 
-    override fun replaceNode(request: ReplaceNodeRequest, responses: StreamObserver<ReplaceNodeProgress>) {
-        val stream = responses as ServerCallStreamObserver<ReplaceNodeProgress>
+    override fun removeNode(request: RemoveNodeRequest, responses: StreamObserver<RemoveNodeProgress>) {
+        val stream = responses as ServerCallStreamObserver<RemoveNodeProgress>
         if (stream.isCancelled) return
 
         // gRPC calls the cancellation handler after this request callback returns.
@@ -43,7 +43,7 @@ internal class AdminService(private val replace: ReplaceNode) : AdminGrpc.AdminI
         stream.setOnCancelHandler { pending?.cancel(false) }
 
         val sends = SynchronizationContext { _, failure ->
-            if (!stream.isCancelled) logger.error("could not send replacement progress", failure)
+            if (!stream.isCancelled) logger.error("could not send removal progress", failure)
         }
         var ended = false
 
@@ -55,11 +55,11 @@ internal class AdminService(private val replace: ReplaceNode) : AdminGrpc.AdminI
         }
 
         fun report(message: String) = sends.execute {
-            if (!ended && !stream.isCancelled) stream.onNext(ReplaceNodeProgress.newBuilder().setMessage(message).build())
+            if (!ended && !stream.isCancelled) stream.onNext(RemoveNodeProgress.newBuilder().setMessage(message).build())
         }
 
         val result = try {
-            replace(request.deadNodeId, request.newNodeId, ::report)
+            remove(request.nodeId, ::report)
         } catch (failure: Exception) {
             finish(failure)
             return
@@ -79,7 +79,7 @@ internal class AdminService(private val replace: ReplaceNode) : AdminGrpc.AdminI
             is StoreException.Unavailable, is CancellationException -> Status.UNAVAILABLE
             else -> Status.FAILED_PRECONDITION
         }
-        val message = cause.message ?: "the replacement could not continue"
+        val message = cause.message ?: "could not confirm removal"
 
         return status.withDescription(message)
     }

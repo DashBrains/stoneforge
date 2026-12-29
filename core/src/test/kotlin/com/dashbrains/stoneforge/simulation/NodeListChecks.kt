@@ -4,6 +4,7 @@ import com.dashbrains.stoneforge.raft.ReplicaMessage
 import com.dashbrains.stoneforge.storage.ClusterNode
 import com.dashbrains.stoneforge.storage.NodeIdentity
 import com.dashbrains.stoneforge.storage.NodeList
+import com.dashbrains.stoneforge.storage.NodeState
 import io.microraft.model.message.AppendEntriesSuccessResponse
 import io.microraft.model.message.PreVoteResponse
 import io.microraft.model.message.VoteResponse
@@ -36,7 +37,16 @@ internal class NodeListChecks {
         if (list.nodes != expected) throw AssertionError("two lists have version ${list.version}: ${list.nodes} and $expected")
 
         val before = newest[node.instanceId]
-        if (before == null || list.version > before.version) newest[node.instanceId] = list
+        if (before == null || list.version > before.version) {
+            if (before != null) for ((id, record) in before.nodes) {
+                val now = list[id]?.instanceId
+                if (!record.isUnregistered && now != record.instanceId) throw AssertionError("$id has the instance $now in version ${list.version}, but had ${record.instanceId}")
+                if (record.state == NodeState.LEAVING && list[id]?.state == NodeState.ACTIVE) {
+                    throw AssertionError("$id became active in version ${list.version} after leaving in version ${before.version}")
+                }
+            }
+            newest[node.instanceId] = list
+        }
         requireNotOlder(node, current)
     }
 
@@ -44,7 +54,7 @@ internal class NodeListChecks {
     fun requireMember(receiver: NodeIdentity, sender: NodeIdentity) {
         val record = newest[receiver.instanceId]?.get(sender.nodeId) ?: return
 
-        if (record.isRemoved || record.instanceId != sender.instanceId) {
+        if (record.isRemoved || !record.isUnregistered && record.instanceId != sender.instanceId) {
             throw AssertionError("${receiver.nodeId} accepts a message from ${sender.nodeId}, although its newest list says $record")
         }
     }

@@ -26,6 +26,14 @@ internal class PeerDirectory(
     /** The instances that this node refused without a proof. Each is logged once. */
     private val doubted = ConcurrentHashMap.newKeySet<Long>()
 
+    private val refused = ConcurrentHashMap.newKeySet<String>()
+
+    /**
+     * The nodes that have lost their data, as far as this node can tell. Each sent its last message from another instance than the known one.
+     * They can still accept messages, but nobody takes theirs.
+     */
+    val refusedNodes: Set<String> get() = refused
+
     /** Everyone who belongs to the cluster, this node included. */
     fun members(): Set<String> = nodes.current.let { it.activeIds + unregisteredFounders(it) }
 
@@ -52,10 +60,12 @@ internal class PeerDirectory(
      */
     fun admit(sender: String, instanceId: Long): Refusal {
         val record = nodes.current[sender]
-        val firstMet = if (record == null && sender in identity.members) knownPeers.remember(sender, instanceId) else null
+        val isUnregistered = record == null || record.isUnregistered
+        val firstMet = if (isUnregistered && sender in identity.members) knownPeers.remember(sender, instanceId) else null
         val standing = peerStanding(instanceId, record, firstMet)
+        if (standing == Refusal.OTHER_INSTANCE) refused += sender else refused -= sender
 
-        if (standing == Refusal.OTHER_INSTANCE && record == null && doubted.add(instanceId)) {
+        if (standing == Refusal.OTHER_INSTANCE && isUnregistered && doubted.add(instanceId)) {
             logger.error(
                 "node {} refuses {}, which came back with another data directory before it was registered. It has lost its data, so replace it by a new node",
                 identity.nodeId, sender,
@@ -65,7 +75,7 @@ internal class PeerDirectory(
         return standing
     }
 
-    private fun unregisteredFounders(list: NodeList): List<String> = identity.members.filter { list[it] == null }
+    private fun unregisteredFounders(list: NodeList): List<String> = identity.members.filter { id -> list[id].let { it == null || it.isUnregistered } }
 
     private fun addressOf(id: String): InetSocketAddress? = settings[id] ?: nodes.current[id]?.address ?: identity.founderAddresses[id]
 }

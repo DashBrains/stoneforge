@@ -2,6 +2,7 @@ package com.dashbrains.stoneforge.network
 
 import com.dashbrains.stoneforge.network.proto.SendResponse.Refusal
 import com.dashbrains.stoneforge.storage.ClusterNode
+import com.dashbrains.stoneforge.storage.NodeState
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
@@ -18,6 +19,15 @@ class PeerStandingTest {
     fun `a founder without a record can send as the instance that was met first`() {
         assertEquals(Refusal.NONE, peerStanding(19, record = null, firstMet = 19))
         assertEquals(Refusal.OTHER_INSTANCE, peerStanding(20, record = null, firstMet = 19))
+    }
+
+    /** Someone can ask for its removal before it has registered. */
+    @Test
+    fun `a founder that leaves before it registered can still send`() {
+        val leaving = active.copy(instanceId = 0, state = NodeState.LEAVING)
+        assertEquals(Refusal.NONE, peerStanding(19, leaving, firstMet = 19))
+        assertEquals(Refusal.OTHER_INSTANCE, peerStanding(20, leaving, firstMet = 19))
+        assertEquals(Refusal.REMOVED, peerStanding(19, leaving.copy(state = NodeState.REMOVED), firstMet = 19))
     }
 
     @Test
@@ -39,6 +49,6 @@ class PeerStandingTest {
 
     @Test
     fun `a removed node cannot send, whatever its data directory is`() {
-        for (instance in listOf(19L, 20L)) assertEquals(Refusal.REMOVED, peerStanding(instance, active.copy(isRemoved = true), firstMet = 19))
+        for (instance in listOf(19L, 20L)) assertEquals(Refusal.REMOVED, peerStanding(instance, active.copy(state = NodeState.REMOVED), firstMet = 19))
     }
 }

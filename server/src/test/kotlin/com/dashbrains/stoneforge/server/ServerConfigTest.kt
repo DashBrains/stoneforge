@@ -6,6 +6,7 @@ import com.dashbrains.stoneforge.KeyGrouping
 import org.junit.jupiter.api.io.TempDir
 import java.net.InetSocketAddress
 import java.nio.file.Path
+import java.time.Duration
 import kotlin.io.path.writeText
 import kotlin.test.Test
 import kotlin.test.assertContains
@@ -62,6 +63,16 @@ class ServerConfigTest {
         assertEquals(3, load("").node.copies)
         assertEquals(5, load("copies=5").node.copies)
         for (invalid in listOf("0", "2", "-3", "three", "3.0")) assertFailsWith<IllegalArgumentException>(invalid) { load("copies=$invalid") }
+    }
+
+    @Test
+    fun `a server counts as lost after 30 minutes unless the settings say otherwise`() {
+        assertEquals(Duration.ofMinutes(30), load("").node.replaceLostNodesAfter)
+        assertEquals(Duration.ofMinutes(5), load("lost.node.minutes= 5").node.replaceLostNodesAfter)
+        for (invalid in listOf("0", "-1", "1.5", "5m")) {
+            val failure = assertFailsWith<IllegalArgumentException>(invalid) { load("lost.node.minutes=$invalid") }
+            assertContains(checkNotNull(failure.message), "config key 'lost.node.minutes'")
+        }
     }
 
     @Test

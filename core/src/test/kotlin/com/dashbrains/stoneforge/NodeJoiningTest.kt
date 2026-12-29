@@ -9,6 +9,7 @@ import com.dashbrains.stoneforge.storage.ClusterNode
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.NodeIdentity
 import com.dashbrains.stoneforge.storage.NodeList
+import com.dashbrains.stoneforge.storage.NodeState
 import com.dashbrains.stoneforge.storage.RangeList
 import com.dashbrains.stoneforge.storage.StoredNodeList
 import com.dashbrains.stoneforge.storage.copyAfterPowerLoss
@@ -173,7 +174,7 @@ class NodeJoiningTest {
         val options = NodeOptions("n1", founders, directory.resolve("n1"), splitKeys = splitKeys)
         NodeDatabase.open(options.dataDirectory).use { database ->
             val identity = options.claimIdentity(database)
-            StoredNodeList(database, identity).use { it.offer(NodeList(9, mapOf("n1" to ClusterNode("n1", null, identity.instanceId, isRemoved = true)))) }
+            StoredNodeList(database, identity).use { it.offer(NodeList(9, mapOf("n1" to ClusterNode("n1", null, identity.instanceId, state = NodeState.REMOVED)))) }
         }
 
         val failure = assertFailsWith<IllegalStateException> { StoneforgeNode.start(options).close() }

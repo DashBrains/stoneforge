@@ -8,6 +8,7 @@ import com.dashbrains.stoneforge.WriteResult
 import com.dashbrains.stoneforge.raft.proto.ClusterNodeRecord
 import com.dashbrains.stoneforge.storage.ClusterNode
 import com.dashbrains.stoneforge.storage.NodeList
+import com.dashbrains.stoneforge.storage.NodeState
 import org.junit.jupiter.api.Assertions.assertSame
 import java.net.InetSocketAddress
 import java.util.concurrent.CompletableFuture
@@ -27,7 +28,9 @@ class NodeRegistryTest {
     private var beforeWrite: () -> Unit = {}
     private var writeFailure: Exception? = null
 
-    private val registry = NodeRegistry(setOf("n1", "n2"), read = { CompletableFuture.completedFuture(list()) }, write = ::apply, onRead = learned::add)
+    private val registry = NodeRegistry(
+        setOf("n1", "n2"), copies = 2, read = { CompletableFuture.completedFuture(list()) }, write = ::apply, onRead = learned::add,
+    )
 
     @Test
     fun `a founder registers itself and a new node joins`() {
@@ -86,6 +89,57 @@ class NodeRegistryTest {
 
         assertContains(assertIs<JoinRefused>(failure).message.orEmpty(), "another data directory")
         assertEquals(5, list()["n4"]?.instanceId)
+    }
+
+    @Test
+    fun `a node that leaves can still change its address, and only its removal follows`() {
+        registry.register(node("n1", 1)).join()
+        registry.register(node("n2", 2)).join()
+        registry.join(node("n4", 4)).join()
+        assertEquals(NodeState.LEAVING, registry.leave("n4").join()["n4"]?.state)
+
+        val moved = registry.register(node("n4", 4, port = 7001)).join()["n4"]
+        assertEquals(node("n4", 4, port = 7001).copy(state = NodeState.LEAVING), moved)
+        assertEquals(moved, registry.join(node("n4", 4, port = 7001)).join()["n4"])
+
+        assertEquals(NodeState.REMOVED, registry.remove("n4").join()["n4"]?.state)
+        assertEquals(NodeState.REMOVED, registry.leave("n4").join()["n4"]?.state)
+    }
+
+    @Test
+    fun `a founder that never registered can leave`() {
+        registry.register(node("n1", 1)).join()
+        registry.join(node("n4", 4)).join()
+        assertEquals(NodeState.LEAVING, registry.leave("n2").join()["n2"]?.state)
+    }
+
+    @Test
+    fun `refusing an unknown node or too few active nodes leaves the list alone`() {
+        registry.register(node("n1", 1)).join()
+        registry.join(node("n4", 4)).join()
+        val before = list()
+
+        val unknown = registry.leave("unknown").handle { _, failure -> failure }.join()
+        val tooFew = registry.leave("n4").handle { _, failure -> failure }.join()
+
+        assertContains(assertIs<IllegalArgumentException>(unknown).message.orEmpty(), "unknown")
+        assertContains(assertIs<IllegalArgumentException>(tooFew).message.orEmpty(), "needs 2 other active nodes")
+        assertContains(tooFew.message.orEmpty(), "a new node must join first")
+        assertEquals(before, list())
+    }
+
+    @Test
+    fun `two concurrent requests cannot both count the other node as active`() {
+        registry.register(node("n1", 1)).join()
+        registry.register(node("n2", 2)).join()
+        registry.join(node("n4", 4)).join()
+        beforeWrite = { registry.leave("n4").join() }
+
+        val refusal = registry.leave("n2").handle { _, failure -> failure }.join()
+
+        assertIs<IllegalArgumentException>(refusal)
+        assertEquals(NodeState.LEAVING, list()["n4"]?.state)
+        assertEquals(NodeState.ACTIVE, list()["n2"]?.state)
     }
 
     @Test

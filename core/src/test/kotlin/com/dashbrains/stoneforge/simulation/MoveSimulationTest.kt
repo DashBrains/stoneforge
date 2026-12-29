@@ -33,7 +33,7 @@ class MoveSimulationTest {
         assertTrue(destination.held.none { it.range.id == range.id })
 
         cluster.network.dropMessage = { from, to, rangeId, _ -> rangeId == range.id && (from == target || to == target) }
-        val result = leader.moves.move(range.id, source, target)
+        val result = leader.changes.start(range.id, Move(source, target))
         assertTrue(cluster.loop.runUntil(10_000) { target in leader.replica.committedMembers.nodeIds })
         assertFalse(result.isDone)
 
@@ -76,7 +76,7 @@ class MoveSimulationTest {
         val value = Bytes.ofUtf8("value")
         assertEquals(WriteResult.Applied, cluster.await(source.store.put(key, value)))
 
-        cluster.await(host.moves.move(range.id, source.id, target))
+        cluster.await(host.changes.start(range.id, Move(source.id, target)))
 
         val expected = voters - source.id + target
         cluster.assertPlacement(expected)
@@ -103,7 +103,7 @@ class MoveSimulationTest {
             assertEquals(WriteResult.Applied, cluster.await(source.store.put(firstKey, value)))
 
             cluster.network.dropMessage = { from, to, rangeId, _ -> rangeId == range.id && (from == target || to == target) }
-            val interrupted = host.moves.move(range.id, source.id, target)
+            val interrupted = host.changes.start(range.id, Move(source.id, target))
             assertTrue(cluster.loop.runUntil(10_000) {
                 cluster.runningNodes.filter { it.id in voters }.all { target in it.replica.committedMembers.nodeIds }
             })
@@ -118,7 +118,7 @@ class MoveSimulationTest {
             val nextLeader = cluster.awaitLeader()
             assertEquals(WriteResult.Applied, cluster.await(nextLeader.store.put(secondKey, value)))
             cluster.network.dropMessage = { _, _, _, _ -> false }
-            cluster.await(nextLeader.moves.move(range.id, source.id, target))
+            cluster.await(nextLeader.changes.start(range.id, Move(source.id, target)))
 
             cluster.assertPlacement(voters - source.id + target)
             val destination = cluster.runningNode(target)
@@ -138,7 +138,7 @@ class MoveSimulationTest {
             val value = Bytes.ofUtf8("value")
             assertEquals(WriteResult.Applied, cluster.await(source.store.put(key, value)))
 
-            cluster.await(host.moves.move(range.id, source.id, destination.id))
+            cluster.await(host.changes.start(range.id, Move(source.id, destination.id)))
 
             cluster.assertPlacement(setOf(destination.id))
             assertTrue(destination.replica.isLeading)

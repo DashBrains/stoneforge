@@ -32,7 +32,7 @@ class MoveConflictTest {
             cluster.join(NEW_NODE)
             val replacement = SimulatedReplacement(cluster, dead, NEW_NODE)
             replacement.start()
-            val move = leader.moves.move(range.id, from, to)
+            val move = leader.changes.start(range.id, Move(from, to))
 
             assertTrue(cluster.loop.runUntil(60_000) { replacement.isDone && move.isDone }, "replaced: ${replacement.stepsIn(range.id)}, moved: ${move.isDone}")
             requireComplete(cluster, dead)
@@ -63,7 +63,7 @@ class MoveConflictTest {
             val leader = cluster.awaitLeader()
             val from = votersOf(cluster).first { it != leader.id }
             val to = cluster.nodeIds.first { it !in votersOf(cluster) }
-            val move = leader.moves.move(range.id, from, to)
+            val move = leader.changes.start(range.id, Move(from, to))
             assertTrue(cluster.loop.runUntil(10_000) { to in leader.replica.committedMembers.nodeIds })
             cluster.lose(to)
             cluster.join(NEW_NODE)
@@ -92,7 +92,7 @@ class MoveConflictTest {
                 if (leadsOf(cluster, to) < leadsOf(cluster, source.id)) continue
 
                 val before = cluster.leadershipRequests.size
-                cluster.await(cluster.runningNodes.first { it != source && it.id != to }.moves.move(range.id, source.id, to))
+                cluster.await(cluster.runningNodes.first { it != source && it.id != to }.changes.start(range.id, Move(source.id, to)))
                 val targets = cluster.leadershipRequests.drop(before).filter { it.rangeId == range.id }.map { it.target }
                 assertFalse(source.id in targets, "range ${range.label} went back to ${source.id}: $targets")
                 movedLeaderCount++

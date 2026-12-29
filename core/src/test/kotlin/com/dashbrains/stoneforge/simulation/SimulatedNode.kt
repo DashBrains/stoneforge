@@ -2,11 +2,13 @@ package com.dashbrains.stoneforge.simulation
 
 import com.dashbrains.stoneforge.Bytes
 import com.dashbrains.stoneforge.KeyValueStore
+import com.dashbrains.stoneforge.planning.RangePlanner
 import com.dashbrains.stoneforge.raft.PeerStream
 import com.dashbrains.stoneforge.raft.Replica
 import com.dashbrains.stoneforge.range.LeaderBalancer
 import com.dashbrains.stoneforge.range.NodeReplicas
-import com.dashbrains.stoneforge.range.RangeMoves
+import com.dashbrains.stoneforge.range.RangeChanges
+import com.dashbrains.stoneforge.range.RangeSizes
 import com.dashbrains.stoneforge.storage.KeyRange
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import io.microraft.executor.RaftNodeExecutor
@@ -30,6 +32,8 @@ internal class SimulatedNode(
     lateinit var replicas: NodeReplicas
     lateinit var membership: SimulatedMembership
     var balancer: LeaderBalancer? = null
+    var sizes: RangeSizes? = null
+    var planner: RangePlanner? = null
     val store: KeyValueStore get() = replicas.store
 
     /** The replica of the only range. */
@@ -51,7 +55,7 @@ internal class SimulatedNode(
         override fun schedule(task: Runnable, delay: Long, timeUnit: TimeUnit) = runLater(timeUnit.toMillis(delay), task)
     }
 
-    val moves = RangeMoves(
+    val changes = RangeChanges(
         nodes = { membership.nodes },
         advance = { rangeId, plan -> replicas.advance(rangeId, plan) },
         problemWith = { target ->
@@ -75,8 +79,11 @@ internal class SimulatedNode(
     /** Ends all work of the node. Its database stays open. */
     fun stop() {
         balancer?.close()
+        sizes?.close()
+        planner?.close()
         alive = false
-        moves.close()
+        membership.close()
+        changes.close()
         disk?.close()
     }
 

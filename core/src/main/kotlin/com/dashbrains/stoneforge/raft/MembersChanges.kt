@@ -38,9 +38,8 @@ internal class MembersChanges(
                 val view = viewOf(report)
                 val step = plan.nextStep(view)
                 if (step == MembersStep.Remove(config.nodeId)) {
-                    val move = plan as? Move
-                    val candidates = if (move == null) view.voters else view.voters intersect view.caughtUp
-                    handOver(report, candidates, move?.to, result)
+                    val candidates = if (plan is Replacement) view.voters else view.voters intersect view.caughtUp
+                    handOver(report, candidates, plan.newNode, result)
                 } else {
                     take(step, report, result)
                 }

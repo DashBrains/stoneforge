@@ -2,7 +2,7 @@ package com.dashbrains.stoneforge.server
 
 import com.dashbrains.stoneforge.StoreException
 import com.dashbrains.stoneforge.server.admin.proto.AdminGrpc
-import com.dashbrains.stoneforge.server.admin.proto.ReplaceNodeRequest
+import com.dashbrains.stoneforge.server.admin.proto.RemoveNodeRequest
 import io.grpc.Status
 import io.grpc.StatusRuntimeException
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder
@@ -21,23 +21,22 @@ class AdminServiceTest {
     @Test
     fun `streams progress from different threads in order and ends after success`() {
         val progress = CompletableFuture<(String) -> Unit>()
-        val replacement = CompletableFuture<Unit>()
-        withAdmin({ dead, new, report ->
-            assertEquals("old", dead)
-            assertEquals("new", new)
-            report("Adding the new node.")
+        val wait = CompletableFuture<Unit>()
+        withAdmin({ id, report ->
+            assertEquals("old", id)
+            report("ranges that still have to give up old or complete their copies: 4")
             progress.complete(report)
-            replacement
+            wait
         }) { address ->
             withStub(address) { stub ->
-                val messages = stub.replaceNode(request)
-                assertEquals("Adding the new node.", messages.next().message)
+                val messages = stub.removeNode(request)
+                assertEquals("ranges that still have to give up old or complete their copies: 4", messages.next().message)
 
                 assertEquals("", messages.next().message, "the server says at once that it has the call")
-                progress.get(5, TimeUnit.SECONDS)("Waiting for the new node to catch up.")
-                replacement.complete(Unit)
+                progress.get(5, TimeUnit.SECONDS)("ranges that still have to give up old or complete their copies: 2")
+                wait.complete(Unit)
 
-                assertEquals("Waiting for the new node to catch up.", messages.next().message)
+                assertEquals("ranges that still have to give up old or complete their copies: 2", messages.next().message)
                 assertFalse(messages.hasNext())
             }
         }
@@ -46,62 +45,61 @@ class AdminServiceTest {
     @Test
     fun `reports invalid IDs whether the node throws or fails the future`() {
         val invalid = IllegalArgumentException("use a new ID")
-        assertStatus(Status.INVALID_ARGUMENT, "use a new ID") { _, _, _ -> throw invalid }
-        assertStatus(Status.INVALID_ARGUMENT, "use a new ID") { _, _, _ ->
+        assertStatus(Status.INVALID_ARGUMENT, "use a new ID") { _, _ -> throw invalid }
+        assertStatus(Status.INVALID_ARGUMENT, "use a new ID") { _, _ ->
             CompletableFuture.failedFuture(CompletionException(invalid))
         }
     }
 
     @Test
-    fun `reports a refused replacement`() {
-        assertStatus(Status.FAILED_PRECONDITION, "both nodes already vote") { _, _, _ ->
-            CompletableFuture.failedFuture(IllegalStateException("both nodes already vote"))
+    fun `reports a failed removal`() {
+        assertStatus(Status.FAILED_PRECONDITION, "could not confirm the last change") { _, _ ->
+            CompletableFuture.failedFuture(IllegalStateException("could not confirm the last change"))
         }
     }
 
     @Test
     fun `reports an unavailable node`() {
         val failure = StoreException.Unavailable()
-        assertStatus(Status.UNAVAILABLE, checkNotNull(failure.message)) { _, _, _ -> CompletableFuture.failedFuture(failure) }
+        assertStatus(Status.UNAVAILABLE, checkNotNull(failure.message)) { _, _ -> CompletableFuture.failedFuture(failure) }
     }
 
     @Test
-    fun `cancels the replacement when the operator disconnects`() {
-        val replacement = CompletableFuture<Unit>()
+    fun `cancels the wait when the operator disconnects`() {
+        val wait = CompletableFuture<Unit>()
         val cancelled = CompletableFuture<Boolean>()
-        replacement.whenComplete { _, _ -> cancelled.complete(replacement.isCancelled) }
+        wait.whenComplete { _, _ -> cancelled.complete(wait.isCancelled) }
 
-        withAdmin({ _, _, report ->
-            report("Waiting for the new node to catch up.")
-            replacement
+        withAdmin({ _, report ->
+            report("ranges that still have to give up old or complete their copies: 2")
+            wait
         }) { address ->
             withStub(address) { stub ->
-                val messages = stub.replaceNode(request)
-                assertEquals("Waiting for the new node to catch up.", messages.next().message)
+                val messages = stub.removeNode(request)
+                assertEquals("ranges that still have to give up old or complete their copies: 2", messages.next().message)
             }
 
             assertTrue(cancelled.get(5, TimeUnit.SECONDS))
         }
     }
 
-    private fun assertStatus(status: Status, message: String, replace: ReplaceNode) = withAdmin(replace) { address ->
+    private fun assertStatus(status: Status, message: String, remove: RemoveNode) = withAdmin(remove) { address ->
         withStub(address) { stub ->
-            val failure = assertFailsWith<StatusRuntimeException> { stub.replaceNode(request).hasNext() }
+            val failure = assertFailsWith<StatusRuntimeException> { stub.removeNode(request).hasNext() }
 
             assertEquals(status.code, failure.status.code)
             assertEquals(message, failure.status.description)
         }
     }
 
-    private val request = ReplaceNodeRequest.newBuilder()
-        .setDeadNodeId("old")
-        .setNewNodeId("new")
+    private val request = RemoveNodeRequest.newBuilder()
+        .setNodeId("old")
         .build()
 }
 
-internal fun withAdmin(replace: ReplaceNode, test: (InetSocketAddress) -> Unit) {
+internal fun withAdmin(remove: RemoveNode, test: (InetSocketAddress) -> Unit) {
     val address = InetSocketAddress("127.0.0.1", 0)
-    val server = serveAdmin(address, replace)
+    val server = serveAdmin(address, remove)
 
     try {
         test(InetSocketAddress(address.address, server.port))

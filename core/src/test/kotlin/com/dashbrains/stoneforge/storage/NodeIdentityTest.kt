@@ -101,7 +101,7 @@ class NodeIdentityTest {
             database.write(batch)
         }
 
-        assertRefused(database, identity, "this data has format 6, but this version reads only format 7")
+        assertRefused(database, identity, "this data has format 6, but this version reads only format 8")
     }
 
     @Test

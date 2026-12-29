@@ -1,5 +1,6 @@
 package com.dashbrains.stoneforge.simulation
 
+import io.microraft.executor.RaftNodeExecutor
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
@@ -26,6 +27,13 @@ internal class EventLoop {
     }
 
     val nanoTime: () -> Long = { TimeUnit.MILLISECONDS.toNanos(nowMillis) }
+
+    /** Runs the tasks of something that needs no whole simulated node. */
+    val executor = object : RaftNodeExecutor {
+        override fun execute(task: Runnable) = after(0, task::run)
+        override fun submit(task: Runnable) = after(0, task::run)
+        override fun schedule(task: Runnable, delay: Long, timeUnit: TimeUnit) = after(timeUnit.toMillis(delay), task::run)
+    }
 
     /** Puts client calls and automatic split proposals in the same history order. */
     fun historyStep(): Long = nextHistoryStep++

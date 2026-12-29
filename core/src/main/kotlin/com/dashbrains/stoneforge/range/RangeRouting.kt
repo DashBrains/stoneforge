@@ -38,6 +38,8 @@ internal class RangeRuntime(
     val send: (target: String, rangeId: Long, message: ReplicaMessage) -> PeerStream? = { _, _, _ -> null },
     /** Sends a message for another node as a whole. */
     val sendToNode: (target: String, message: NodeMessage) -> PeerStream? = { _, _ -> null },
+    /** Returns about how many bytes a range takes on this node, or `null` before that is known. It must not read the database. */
+    val sizeOf: (KeyRange) -> Long? = { null },
 )
 
 /** Knows where the ranges of the cluster are, and makes the calls for those that have no local replica. */
@@ -76,7 +78,7 @@ internal class RangeRouting(
         if (closed) return
 
         try {
-            advertisements.publish(replicas().mapNotNull(Replica::holding))
+            advertisements.publish(replicas().mapNotNull(Replica::holding).map { it.copy(sizeBytes = runtime.sizeOf(it.range)) })
             onTick()
         } finally {
             runtime.executor.schedule(::tick, TICK_MILLIS, TimeUnit.MILLISECONDS)

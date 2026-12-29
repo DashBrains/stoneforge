@@ -16,8 +16,7 @@ import java.util.concurrent.TimeUnit
 private const val ANSWER_TIMEOUT_SECONDS = 5L
 
 /**
- * Finds out whether a new node is in the list of nodes and answers. Otherwise the ranges would wait for a
- * node that is not there.
+ * Finds out whether a new node answers. Otherwise the ranges would wait for a node that is not there.
  */
 internal class NewNodeCheck(
     private val identity: NodeIdentity,
@@ -25,17 +24,9 @@ internal class NewNodeCheck(
     private val addressOf: (String) -> InetSocketAddress?,
 ) {
 
-    /** Returns what is wrong, or `null` if the new node is ready. Fails if it never can be. */
+    /** Returns what is wrong, or `null` if the new node is ready. */
     fun problemWith(newNodeId: String): CompletableFuture<String?> {
-        val list = nodes()
-        if (list[newNodeId]?.isRemoved == true) {
-            return CompletableFuture.failedFuture(IllegalArgumentException("node $newNodeId was removed from the cluster, so the new node needs another ID"))
-        }
-
-        val address = addressOf(newNodeId)
-        if (list[newNodeId] == null || address == null) {
-            return CompletableFuture.completedFuture("$newNodeId has not joined this cluster, so start it with the address of a running member")
-        }
+        val address = addressOf(newNodeId) ?: return CompletableFuture.completedFuture("the address of $newNodeId is not known yet")
 
         val channel = NettyChannelBuilder.forAddress(address.hostString, address.port).usePlaintext().build()
         val result = CompletableFuture<String?>()
@@ -57,7 +48,7 @@ internal class NewNodeCheck(
         )
         requests.onNext(
             PeerEnvelope.newBuilder().setFrom(identity.nodeId).setTo(newNodeId).setPlacementHash(identity.placementHash()).setInstanceId(identity.instanceId)
-                .addMessages(NodeMessageCodec.encode(NodeMessage.Nodes(list)))
+                .addMessages(NodeMessageCodec.encode(NodeMessage.Nodes(nodes())))
                 .build(),
         )
         requests.onCompleted()

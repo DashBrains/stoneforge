@@ -156,11 +156,13 @@ An ID in the settings cannot tell an empty disk from the old one. Every data dir
 
 The new node first receives the data without a vote. Then the old one leaves, and then the new one votes. etcd recommends [to remove the old member first](https://etcd.io/docs/v3.5/faq/), because adding a voter raises the majority. Here the data is copied before that, so the time in which every voter has to answer is short. The alternative of changing both in one step needs joint consensus, which MicroRaft does not have.
 
-Nothing stores that a replacement is running. Any node can repeat the call, and each step follows from the members of the range. The list of the nodes only changes at the end, when it marks the old node as removed. The price is that nothing stops two operators from replacing two nodes at the same time. An operator starts the call. The cluster never decides by itself that a node is lost, because it cannot tell that from a node that is slow or cut off.
+An operator's request to remove a node is stored in the list of the nodes, so neither the caller nor a certain leader has to stay up. The node is leaving until every range has given it up. Then the cluster marks it as removed. Before that, `replaceNode` kept the request only with its caller. If the caller stopped, somebody had to call again.
+
+The cluster cannot tell a lost node from one that is slow or cut off, so it never removes a node from the list by itself. After a node was out of reach for a long time, it only [gives the ranges of that node to others](#22-the-node-that-leads-the-list-of-nodes-plans-the-changes).
 
 The members in the settings keep their first meaning, the nodes that created the cluster. Changing them on every node after a replacement would need a restart of all of them, and a mistake there would be hard to notice.
 
-A server has no users or passwords, so the call has an address of its own that is off by default. Whoever can reach the client address cannot replace nodes.
+A server has no users or passwords, so the call has an address of its own that is off by default. Only the admin address accepts removal requests.
 
 ## 19. The cluster keeps a list of its nodes in a range of its own
 
@@ -221,3 +223,20 @@ It has these costs.
 - Every Raft message carries two more numbers.
 - The disk space of a deleted copy comes back only when RocksDB compacts the files.
 - The stored data has a new format, and older data directories cannot be opened.
+
+## 22. The node that leads the list of nodes plans the changes
+
+One node decides which ranges move, and it is the one that leads the internal range. If that node fails, the next leader goes on, and no other process has to run. It plans with what every node already knows, the [reports about the ranges](#20-every-node-knows-where-every-range-is), and stores nothing. If two nodes believe for a moment that they lead, the leader of each range still takes only steps that fit its members.
+
+In TiKV, the separate Placement Driver plans for the whole cluster, with schedulers such as [one that evens out the regions](https://github.com/tikv/pd/blob/v8.5.0/pkg/schedule/schedulers/balance_region.go). In CockroachDB, each node decides for the ranges that it leads, and [knows the others by gossip](https://github.com/cockroachdb/cockroach/blob/v24.3.0/pkg/kv/kvserver/allocator/storepool/store_pool.go). That needs no single planner, but several nodes can pick the same target at once. Here, one planner can keep to a limit for the whole cluster and to one new copy per node.
+
+A node counts as lost after 30 minutes. That is also [the default of the Placement Driver](https://github.com/tikv/pd/blob/v8.5.0/pkg/schedule/config/config.go#L77). CockroachDB waits [five minutes](https://github.com/cockroachdb/cockroach/blob/v24.3.0/pkg/kv/kvserver/liveness/liveness.go#L51-L56). A short time restores the copies sooner. A long one spares the cluster from copying all ranges of a node that only gets an upgrade or a repair. The time can be set, but not below one minute.
+
+Both products need a clear difference before they move data, so that it does not go back and forth. CockroachDB tolerates [5% above or below the mean number of ranges](https://github.com/cockroachdb/cockroach/blob/v24.3.0/pkg/kv/kvserver/allocator/allocatorimpl/allocator_scorer.go#L132-L140), and [at least two ranges](https://github.com/cockroachdb/cockroach/blob/v24.3.0/pkg/kv/kvserver/allocator/allocatorimpl/allocator_scorer.go#L58-L67). The Placement Driver tolerates [a multiple of the size of an average region](https://github.com/tikv/pd/blob/v8.5.0/pkg/schedule/schedulers/utils.go#L169-L181). Stoneforge compares bytes, because the sizes of its ranges can differ widely. The margin is 5% of the load of the fuller node and 0.5 MiB, on top of the weight of the range that would move. Each move then makes the sum of the squared loads smaller, so the moves come to an end.
+
+It has these costs.
+
+- While the internal range has no leader, nothing is repaired and nothing moves.
+- With a short time until a node is lost, a long restart copies much data twice.
+- The planner knows sizes but neither the use of a range nor the free disk space of a node.
+- The nodes do not compare their settings. The time of the node that plans at that moment counts.

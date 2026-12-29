@@ -33,6 +33,7 @@ internal class StoredNodeList(private val database: NodeDatabase, private val id
 
             return when {
                 own.isRemoved -> "node ${identity.nodeId} was removed from the cluster. $ADVICE"
+                own.isUnregistered -> null
                 own.instanceId != identity.instanceId ->
                     "node ${identity.nodeId} belongs to the cluster with another data directory, so this one has lost its data. $ADVICE"
                 else -> null

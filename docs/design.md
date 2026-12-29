@@ -43,13 +43,15 @@ One more range is internal. The cluster range has the ID 0 and holds the [list o
 
 The [founders](#founders) work out the first placement without asking each other. They sort their IDs. The first range goes to the first three founders, the second range to three founders from the second one on, and so on around the list. The cluster range has the same nodes as the first range. With five founders and three copies, every founder therefore lacks some ranges, and two of them lack the list of the nodes. If a cluster has no more founders than copies, every founder holds everything.
 
-A split does not move data, so the new range has the same nodes as the one it was cut from. Only a [replacement](#replacing-a-node) and a [move](#moving-a-range) change who holds a range. Nothing in the cluster starts a move yet, so the nodes do not even out their data.
+A split does not move data, so the new range has the same nodes as the one it was cut from. Only a [replacement](#replacing-a-copy) and a [move](#moving-a-range) change who holds a range. The cluster [plans them itself](#planning-the-changes), so that every range is complete and the nodes hold about the same amount of data.
 
 ### Where the ranges are
 
-Every node knows where every range is. Each node reports the ranges that it holds to all other nodes. For each range, the report has the ends, the nodes that held it first, the members with the log index of their last change, and the leader with its term. `RangeAdvertisements` sends the reports and `RangeLocations` keeps what they say.
+Every node knows where every range is. Each node reports the ranges that it holds to all other nodes. For each range, the report has the ends, the nodes that held it first, the members with the log index of their last change, the leader with its term, and about how many bytes the range takes on the node that reports. `RangeAdvertisements` sends the reports and `RangeLocations` keeps what they say.
 
 A node sends all its ranges over each new connection. After that it looks for changes ten times a second and sends only these. A large report leaves in parts of up to 1 MiB. The receiver confirms each report. If no confirmation comes within about half a second, the node sends all its ranges again. A later confirmation still counts. A late report of a process that has since restarted can replace what the receiver knew. Its confirmation then tells the new process to send all its ranges again. A node takes reports only from senders that [belong to the cluster](#which-nodes-belong-to-the-cluster).
+
+`RangeSizes` asks RocksDB for the size of each range every ten seconds, a few ranges in each second. That reads no user data. The size is rounded to about a tenth, and to at least 1 MiB, because each change of a size is a report to every other node. The copies of a range can differ in size, because each node compacts its files alone.
 
 Reports arrive late and out of order, so the receiver merges them by age. A split only makes a range shorter, so the narrowest ends count. So do the members with the highest log index and the leader with the highest term. What a node has heard can be out of date, but it only decides whom to ask. The node that holds the range checks every call itself.
 
@@ -136,7 +138,7 @@ A search that leads to no split can have read a lot for nothing. The next one in
 
 ### Threads
 
-Each range runs its tasks in order on a virtual thread of its own. While one range waits for the disk, the others continue. Raft, all writes and all strong and best-effort reads of a range run on its thread. An eventual read runs on the thread of its caller. Another virtual thread writes the messages for each other node to the network while there are any, so a range does not wait for that. The server handles a client's write on the thread that received it, because the node only queues the write there. One more virtual thread per node handles the [reports and the calls for ranges held elsewhere](#calls-for-ranges-held-elsewhere). One more thread per node shares out the leaders, looks for ranges to split and runs replacements and moves. It is a platform thread, because a long read on a virtual one can hold up the ranges of a node with few processors. While it reads a range, it hands over no leaders. One timer thread per node starts the delayed tasks.
+Each range runs its tasks in order on a virtual thread of its own. While one range waits for the disk, the others continue. Raft, all writes and all strong and best-effort reads of a range run on its thread. An eventual read runs on the thread of its caller. Another virtual thread writes the messages for each other node to the network while there are any, so a range does not wait for that. The server handles a client's write on the thread that received it, because the node only queues the write there. One more virtual thread per node handles the [reports and the calls for ranges held elsewhere](#calls-for-ranges-held-elsewhere). One more thread per node shares out the leaders, looks for ranges to split, measures the ranges, plans the changes, carries them out and handles [node removal](#removing-a-node). It is a platform thread, because a long read on a virtual one can hold up the ranges of a node with few processors. While it reads a range, it hands over no leaders and plans nothing. One timer thread per node starts the delayed tasks.
 
 The ranges of a node start together, and the node is ready once all have recovered. If one range stops because its storage failed or it could not apply an entry, the node stops all of them. That includes the cluster range and ranges that a split has just added. A range that the node [gives up](#giving-up-a-range) stops alone.
 
@@ -238,32 +240,36 @@ The new ranges can have moved to other nodes meanwhile. Then no voter holds all 
 
 A node that is no longer a member of a new range does not keep it. It deletes those keys when it applies the split or installs the data.
 
-## Replacing a node
+## Removing a node
 
-A cluster replaces a node that is lost by an empty one with another ID. An operator starts the new node with the address of a running member, and the node [joins the cluster](#joining). The operator then calls `replaceNode` on any member, which need not hold any of the ranges itself. The call first waits until the new node is in the list of the nodes and answers. It then goes through the ranges that it has heard of, the cluster range first and the others in the order of their keys. In each of them it asks the leader, wherever that is, for one step at a time. A range that does not have the dead node needs nothing.
+`StoneforgeNode.removeNode` marks a node as leaving in the list of the nodes. A server offers the same call on its admin address. From then on the cluster goes on by itself, also if the caller gives up or its node stops. Repeating the call waits for the same removal, and nothing takes it back.
+
+The call refuses an unknown ID and the ID of the node that it runs on. It also refuses if fewer active nodes would remain than each range has copies. Only the state in the list counts for that, not whether a node answers. If too few of the remaining nodes run, the removal waits, and its progress says that another node has to start. Several nodes can leave at once. The write that marks a node only takes effect if the records of the nodes that it counted on are still the same, so two removals cannot count on each other's nodes. [`NodeRemoval`](../core/src/main/kotlin/com/dashbrains/stoneforge/range/NodeRemoval.kt) makes the request and waits, and [`NodeRegistry`](../core/src/main/kotlin/com/dashbrains/stoneforge/range/NodeRegistry.kt) checks and stores it.
+
+A leaving node stays a member of the cluster while the [planner](#planning-the-changes) moves its ranges away. That includes a founder that has not registered yet. It can still do so and then keeps its copies until others have them.
+
+The leader of the cluster range ends the removal. Once a second, [`LeavingNodes`](../core/src/main/kotlin/com/dashbrains/stoneforge/range/LeavingNodes.kt) looks at the reports. If no range names the node and every range has all its voters, it asks the leader of each range to confirm that the node is gone. Then it marks the node as removed, and the node stops when it learns that.
+
+The reports alone would prove nothing, because they can be old and a split can hide a range. A leader therefore also returns where its range ends. The confirmed ranges must cover every key and include the cluster range. If a range was split before its leader answered, the new end leaves a gap until the other half is reported. If it is split later, the new range inherits members without the node. A new leader of the cluster range asks everyone again.
+
+No change picks a leaving node as its target. A step that was on its way when the node began to leave can still make it a learner of a range, even after its removal. The planner takes such a learner away again.
+
+### Replacing a copy
+
+A range replaces a copy on a lost node in four steps.
 
 1. The leader adds the new node as a learner. A learner receives the log and does not vote.
 2. The new node creates its replica and fetches the data of the range, as [below](#how-the-new-node-gets-a-range).
 3. Once the new node has about the whole log, the leader removes the dead node. It does so only if a majority of the voters that remain has answered lately.
 4. The leader makes the new node a voter.
 
-After the last range, the call marks the dead node as removed in the list of the nodes. Until then the dead node still belongs to the cluster, although fewer and fewer ranges have it as a member.
+The dead node leaves before the new one votes. With both among the voters, three of four would have to answer, and the loss of the new node would stop the range for good. Between steps 3 and 4, a range with three copies has two voters, and both must answer. [`Replacement`](../core/src/main/kotlin/com/dashbrains/stoneforge/raft/Replacement.kt)
 
-The dead node leaves a range before the new one votes. With both among the voters, three of four would have to answer, and the loss of the new node would stop the range for good. Between steps 3 and 4, a range with three copies has two voters, and both must answer. Until the call ends, no other node that holds one of these ranges may be lost.
+Each change is one entry in the range log. After a crash or a change of leader, the next step follows from the committed members. If a `Move` stopped halfway and left a voter too many, a range with enough voters can remove the dead node without adding another one.
 
-Each change is one entry in the log of the range. Nothing else is stored about the replacement. The next step follows from the members of the range alone, so the same call can go on after a crash, on another node or with another leader. It waits as long as the new node or a majority does not answer.
-
-The node that runs the call may not have heard of a range yet, for example right after a split. A forgotten range would keep the dead node as a member for good. The leader therefore says where its range ends when it reports that the range is complete. The call is done only when the complete ranges hold every key, from the first to the last, and the cluster range is complete as well. As long as there is a gap, the call waits for the reports. A range that is split after it is complete passes on its members, so both halves are complete.
-
-An earlier replacement can have stopped halfway, and its new node can be dead too. Some ranges then hold that node instead of the old one. The call replaces the old node where it finds it and marks it as removed, because no range has it anymore. A second call replaces the other dead node.
-
-A [move](#moving-a-range) can have stopped halfway as well and left a voter too many. If the dead node is one of these voters, the leader only removes it, because the range has enough voters without it.
-
-If the dead node still runs and leads the range, it hands the range over first. No node ever gets its own removal into its log. After a restart it would otherwise count its own vote, which the others no longer do.
+If the node being taken out still leads the range, it hands the range over first. No node ever gets its own removal into its log. After a restart it would otherwise count its own vote, which the others no longer do. [`MembersChanges`](../core/src/main/kotlin/com/dashbrains/stoneforge/raft/MembersChanges.kt)
 
 A leader that hands its range over accepts no change of the members until that is done. MicroRaft 0.9 allowed it. The change could then remove the node that was to take over, and the leader refused all writes from then on. The copy of MicroRaft in this repository fixes that.
-
-Two replacements must not run at the same time, because each would remove the new node of the other again and again. A leader refuses a new node that already votes in the range next to the dead one, unless the range has a voter too many. When the call is done, as many nodes hold the range as before.
 
 ### How the new node gets a range
 
@@ -285,7 +291,7 @@ A node can also lack a range that it should have from the start. This happens if
 
 ### Moving a range
 
-A move takes one range from a node that works to another one, while clients use the range. `RangeMoves` runs it on any node, and it can run for several ranges at once. Like a replacement, it asks the leader for one step at a time, and each step follows from the members of the range alone. The same move can therefore go on after a crash, on another node or with another leader.
+A move takes one range from a node that works to another one, while clients use the range. `RangeChanges` runs it on any node, and it can run for several ranges at once. Like a replacement, it asks the leader for one step at a time, and each step follows from the members of the range alone. The same move can therefore go on after a crash, on another node or with another leader.
 
 1. The leader adds the new node as a learner, which gets the data [as above](#how-the-new-node-gets-a-range).
 2. Once the new node has about the whole log and enough voters answer, the leader makes it a voter.
@@ -301,7 +307,38 @@ Before each step, the node that runs the move checks that the new node still ans
 
 A split in the middle of a move gives the new range the same members, so it can start with a learner or with a fourth voter. The move does not look after that range.
 
-Nothing in the cluster starts moves yet. The [roadmap](roadmap.md#more-nodes-than-copies) has a planner for them.
+### Planning the changes
+
+The cluster decides by itself which ranges get which nodes. `RangePlanner` runs on every node and plans once a second, but only on the node that leads the cluster range. `planChanges` makes the decision. It decides from what the node knows at that moment, without a clock or messages. `RangeChanges` carries the plans out. Nothing about a plan is stored. After a change of leader, the next plan follows from the members of the ranges.
+
+The planner looks at these cases in this order. A later case gets its turn only for changes that the earlier ones leave free.
+
+1. A range with too few voters gets one. A learner that is up takes the place first, because it has some of the data already.
+2. A voter on a lost node is replaced. If the range has too many voters, the lost one is removed without a new one.
+3. A range with too many voters loses one. That is the one on a node that leaves, or else on the node with the most data.
+4. A learner that no change explains is removed after 30 seconds. Another node can still be bringing it in before that.
+5. The ranges of a node that leaves move away.
+6. A range moves from a node with much data to one with little.
+
+Every new copy goes to the node with the least data, including what is on its way there. The node must be up, must not be leaving, and must not have the range yet. If there is none, the range waits. A node that took too long to copy the range is avoided for a day, or until another node has the copy. It still gets a copy that the range needs if there is no other node. A cluster with as many nodes as copies therefore never moves anything.
+
+A node has one of three states of health. It is up if it answers, is in the list of the nodes and has reported its ranges. Otherwise it is down. A node that has lost its data does not count as one that answers, because nobody takes its messages. A node is lost once it has not answered for `NodeOptions.replaceLostNodesAfter`, 30 minutes by default. For a node that leaves, 30 seconds are enough, because an operator has said that it will not stay. Every node counts the time for all others, so a new leader does not start again from zero. It counts from its own start at the earliest. If the process stood still, no more than five seconds of that time count, because nobody could reach it.
+
+A lost node stays in the list of the nodes. If it comes back, it deletes the copies that it no longer needs and gets data again like a new node. A node that is down but not lost causes no change. The planner also evens out nothing while a node is down. A restart would otherwise set off moves that have to be undone, and would copy ranges that have a copy less at that moment.
+
+The load of a node is the sum of the sizes of its copies, plus 1 MiB for each copy. That way, many empty ranges spread as well. A range moves only if the loads of the two nodes differ by more than the weight of the range, plus 0.5 MiB and 5% of the load of the fuller node. Small errors in the sizes therefore never send a range back and forth. A node also reports a new size only once it differs from the last one by about a tenth. The planner begins with the two nodes that differ most and picks the range that brings them closest together. When it stops, the loads of two nodes differ by no more than the lightest range that only the fuller one has, plus this margin.
+
+These rules keep the changes from doing harm.
+
+- At most four changes run in the cluster at a time. Each node receives one copy at most, and one range at most moves away from it.
+- The planner does nothing if it reaches half of the nodes or fewer. It is then more likely to be cut off itself. A lost node that leaves does not count, because an operator has said that it is gone.
+- A node that still receives a copy from before a change of the planner gets no second one, unless a range lacks a copy.
+- It leaves a range alone that has no majority, because nobody could change its members.
+- The leader of a range removes no healthy voter while another one does not answer. The range would have a usable copy less than it needs.
+- When its node no longer leads the cluster range, it cancels its changes. A step that has begun still ends, and the new planner goes on from there.
+- It gives up a change if a node that the change needs is lost, if the new node leaves, or if the node to be replaced is back. It also does so if such a node or a majority of the range does not answer for a minute. A change also ends if the members have stayed the same for ten minutes plus one second for each MiB of the range. The next decision can then pick another node.
+
+A refused plan is normal, because the reports are a moment behind. The planner leaves that range alone for five seconds. The log names each start and end of a change with the range and the nodes, and each node that counts as lost.
 
 ### Numbers of replicas
 
@@ -331,7 +368,7 @@ RocksDB frees the disk space only when it compacts the files.
 
 ### Which nodes belong to the cluster
 
-The cluster range holds a list with one record for each node. The record has the ID, the address, the instance ID and the state, which is active or removed. The record of a removed node stays forever, so its ID never comes back. Every data directory gets a random instance ID when a node first uses it, and every message between nodes carries it.
+The cluster range holds a list with one record for each node. The record has the ID, the address, the instance ID and the state, which is active, leaving or removed. A leaving node remains a member of the cluster while its ranges move away. The record of a removed node stays forever, so its ID never comes back. Every data directory gets a random instance ID when a node first uses it, and every message between nodes carries it.
 
 A change of the list is a write in the cluster range. A node without that range sends it to the leader, like any other write. It has the condition that nobody has changed the record since the writer read it. If two empty nodes join with the same ID at once, only one of them gets it. `NodeRegistry` makes these writes.
 
@@ -342,16 +379,17 @@ The version of the list is the index of the last entry that the cluster range ha
 - Every answer to a stream or to a joining node contains the list of the node that answers.
 - A member that changes the list reads it afterwards.
 
-A node ignores a list that is not newer than its own. It also ignores one that lacks a node it knows, names another instance of it or takes back a removal. That cannot happen in one cluster, so the node logs that the list comes from another one.
+A node ignores a list that is not newer than its own. It also ignores one that lacks a node it knows, names another instance of a registered one or moves a state backwards. That cannot happen in one cluster, so the node logs that the list comes from another one.
 
 The list decides from whom a node takes messages.
 
 | The record of the sender | Answer |
 | --- | --- |
-| Is active and has the same instance ID | The node takes the messages. |
-| Is active and has another instance ID | The node refuses. The sender has lost its data. |
+| Is active or leaving and has the same instance ID | The node takes the messages. |
+| Is active or leaving and has another instance ID | The node refuses. The sender has lost its data. |
 | Is removed | The node refuses. |
 | Does not exist | The node takes the messages only if the sender is a founder, as [below](#founders). It otherwise refuses, because one of the two is behind. |
+| Is leaving and has no instance ID | An operator removes a founder that has not registered. It counts like a founder without a record. |
 
 A node that lost its data must not vote. It has forgotten which entries it acknowledged, and it could elect a leader that lacks them.
 
@@ -365,7 +403,7 @@ A node looks for the address of another node in its own settings first, then in 
 
 The founders are the nodes that create the cluster. All of them have the same members in their settings. The list is empty at first, and the cluster range needs a leader before anyone can write to it. A founder without a record therefore belongs to the cluster as well.
 
-Each founder stores the instance ID of every other founder that it meets before it handles the first message. As long as that founder has no record, the node refuses any other instance of it and logs that. This cannot stop the refused node, because no committed list proves that it lost its data. Replace it by a new node.
+Each founder stores the instance ID of every other founder that it meets before it handles the first message. As long as that founder has not registered, the node refuses any other instance of it and logs that. This cannot stop the refused node, because no committed list proves that it lost its data. Replace it by a new node.
 
 Once the cluster range has a leader, each founder writes its own record. `OwnRegistration` on each node compares the record with the node every second and repeats the write until they match. If the record has another instance ID, this founder has lost its data and stops.
 
@@ -379,7 +417,7 @@ A new node starts with `joinThrough`, the address of a running member. A member 
 
 If the node crashes before the last step is on the disk, it asks again as the same instance at the next start. Repeating the call changes nothing. No crash can leave a record of an instance that no disk has. The member refuses the ID of a founder, a removed ID and an ID that belongs to another instance.
 
-A node that has joined belongs to the cluster, but no range has it as a member. It connects to the others, receives their lists and reports, and keeps running. It passes every call to its store on to the nodes that hold the range. It holds data only after a replacement or a move has made it a member of a range.
+A node that has joined belongs to the cluster, but no range has it as a member. It connects to the others, receives their lists and reports, and keeps running. It passes every call to its store on to the nodes that hold the range. It holds data once a replacement or a move has made it a member of a range. The cluster [plans the first moves](#planning-the-changes) to it within a few seconds, if all other nodes are up.
 
 ### New addresses
 
@@ -393,7 +431,7 @@ Each node listens on its member address for the other nodes. A server also liste
 
 ### Between nodes
 
-A node opens one stream to each other node that is active in the list, also if they have no range in common, and sends all its messages there. A message that finds none before it leaves at once. Messages of any range that come while the node still writes the ones before wait and then leave together, up to 1 MiB at a time. A larger message leaves alone. Under load, many writes and their answers thus share the cost of one network message, and no timer holds one back. They share nothing else. Each write has its own answer, and a failed one does not change the others. If the connection breaks, the outcome of every write in the message is unknown, as if each had been sent alone.
+A node opens one stream to each other node that is active or leaving in the list, also if they have no range in common, and sends all its messages there. A message that finds none before it leaves at once. Messages of any range that come while the node still writes the ones before wait and then leave together, up to 1 MiB at a time. A larger message leaves alone. Under load, many writes and their answers thus share the cost of one network message, and no timer holds one back. They share nothing else. Each write has its own answer, and a failed one does not change the others. If the connection breaks, the outcome of every write in the message is unknown, as if each had been sent alone.
 
 The node drops a message if the connection is down or if too much already waits to be sent. Up to 8 MiB can wait in the queue of the node and 8 MiB more in gRPC. Raft, the data transfer and strong reads repeat what gets no answer. A write that another node passes on is never repeated, because the leader would apply it twice. A node that restarts gets messages again after about a second.
 
@@ -431,7 +469,7 @@ Servers and clients must run the same version.
 - With one of the three holders of a range down, the other two continue. With two down, writes and strong reads of that range fail on every node. The last holder still answers `BEST_EFFORT` and `EVENTUAL` reads, also those that come through other nodes. Ranges with other holders go on.
 - A node that cannot apply a committed entry of any range stops itself. Continuing would let its data differ from the others.
 - A node refuses to start if its data belongs to another node ID, another list of nodes that created the cluster, other first split keys or another number of copies, or has an older format.
-- A node that lost its data or was replaced stops itself once it sees a [list of the nodes](#which-nodes-belong-to-the-cluster) that says so.
+- A node that lost its data or was removed stops itself once it sees a [list of the nodes](#which-nodes-belong-to-the-cluster) that says so.
 - If the cluster range has no majority, reads and writes of all other ranges go on. New nodes, new addresses and removals wait. Every node goes by the newest list that it has.
 - A `getMany` over several ranges waits for all of them. If one has no leader, a strong read of the others in the same call waits as well. `RemoteStore` puts single reads into such calls, so a range without a leader can delay reads of the others by up to one attempt of the client.
 
@@ -439,10 +477,13 @@ Servers and clients must run the same version.
 
 - A node must finish fetching the data of a range before its leader takes the next snapshot. Otherwise it starts over. A large range under constant heavy writes can therefore keep a node behind. If the range was split meanwhile, the node fetches the data of the new ranges in the same transfer.
 - Each node also holds the log entries since the last snapshot of each range in memory, up to 50,000 for every range by default. With many ranges, set a smaller number.
-- Ranges do not move to nodes with less data by themselves. A cluster spreads its data over its founders when it is created, and a node that joins later holds data only once it replaces another one. A split leaves both halves on the same nodes.
-- The first ranges decide how the data is spread. A cluster with one range at the start keeps all data on three of its nodes, however many it has.
+- The planner looks at the amount of data and not at how much the clients use it. Nodes can hold the same amount of data while one of them has most of the work.
+- A range is the smallest unit that moves. A cluster with one large range keeps all data on three of its nodes, however many it has. Split the range or turn on [automatic splits](#automatic-splits).
+- While a node is down, the data does not even out until the node is back or counts as lost. A node that joins meanwhile gets only copies that other ranges lack.
+- A range can stay without a leader if one node is lost for good while the leader removes another one that does not answer. The leader can then no longer commit the removal, and its longer log keeps the others from leading, also after the removed node is back. With three copies, that takes two failures at the same time.
+- Nothing limits how much disk space the copies take on a node, and the planner does not know how much is free.
 - The number of copies cannot change.
-- A replacement brings one range after the other to the new node. Even an empty range takes about 1 to 1.5 seconds in the simulation, so many ranges take long.
+- A removal waits while a range has no leader or a voter too few. A range that has lost its majority for good blocks every removal.
 - Every node keeps the place of every range in memory and sends all its own over each new connection.
 - A node keeps a note of less than 40 bytes for each range that it ever gave up.
 - A node that joined later can store a new address only while a majority of the cluster range answers without it. If one of three nodes is down and such a node moves, the others cannot find it until the third one is back. A node that created the cluster does not have this limit, because the settings of the others name its address.
@@ -459,13 +500,17 @@ The test checks that the recorded writes and strong reads are linearizable. One 
 
 The simulated nodes encode and decode their messages like real ones, because a follower stores the bytes that it received. They do not group them.
 
-`NodeListChecks` keeps its own record of every list that a node was told, also across power losses. A run fails if a node goes by an older list than it was told, if two lists with one version differ, or if a node takes a message from a sender that its newest list excludes. It also fails if a vote or an acknowledged entry of a node counts after that node has lost its data. `NodeListSimulationTest` uses these checks for single cases, such as a power loss before and after the record of a new node is stored.
+`NodeListChecks` keeps its own record of every list that a node was told, also across power losses. A run fails if a node goes by an older list than it was told, if two lists with one version differ, if a newer list turns a leaving node active, or if a node takes a message from a sender that its newest list excludes. It also fails if a vote or an acknowledged entry of a node counts after that node has lost its data. `NodeListSimulationTest` uses these checks for single cases, such as a power loss before and after the record of a new node is stored.
 
 The simulated cluster takes a snapshot every 20 entries and sends one key per message. Nodes therefore fetch data often. Other writes land while they do.
 
 `PartialPlacementTest` and `PartialReplacementTest` create single cases with three copies on five nodes. Nodes without the cluster range change the list of the nodes. Two ranges lose their majority while calls to the others go on. A new node gets the two halves of a split in either order, loses power right after it has stored a new range, or hears an outdated report. `ReplacementCrashTest` cuts the power at every step of a replacement, with three and with five nodes. `RemoteRangesTest` covers the calls for ranges held elsewhere.
 
-In the runs with three copies on five nodes, ranges also move between random nodes, up to two at once and also during the faults. Some of them come back to a node that had them before. At the end, no node may hold data outside its ranges. `MovedRangeTest` moves a range away and back under load and cuts the power at many moments of the deletion. `MissedSplitRemovalTest` covers nodes that missed a split and then lost one of the two ranges. `MoveConflictTest` lets a move meet a replacement and the sharing out of the leaders.
+`LeavingNodesTest` covers changes of leader, old reports, splits and simultaneous removals. `RemovalSimulationTest` removes a healthy and a dead node while a caller loses power and clients write. `ServerReplacementTest` starts a new server and removes a dead founder through the admin command.
+
+In a fourth of the runs with three copies on five nodes, the cluster plans its changes itself. A node joins, another one is lost for good and a third one is removed, each at a random moment during the faults. The removed node comes back later and has to stop. A node counts as lost after ten seconds there, so nodes that are only cut off often lose their ranges too. At the end, every range must be complete without the lost and the removed node, and the loads must be as close together as [the planner promises](#planning-the-changes). `PlanningPropertyTest` checks the decision alone in 3,000 random clusters of three to nine nodes. It takes the real steps of the plans on a model of the members, and no range may have fewer usable copies afterwards. The planning must also come to an end. `PlannedChangesTest`, `RangePlannerTest` and `PlannerSimulationTest` cover single cases, and `SpreadToNewNodeTest` adds a fourth node to three real ones.
+
+In another fourth of these runs, ranges move between random nodes, up to two at once and also during the faults. Some of them come back to a node that had them before. At the end, no node may hold data outside its ranges. `MovedRangeTest` moves a range away and back under load and cuts the power at many moments of the deletion. `MissedSplitRemovalTest` covers nodes that missed a split and then lost one of the two ranges. `MoveConflictTest` lets a move meet a replacement and the sharing out of the leaders.
 
 `RangeSimulationTest` uses the same cluster for single cases with several ranges, such as a node that fell behind in only one of them. `AutomaticSplitTest` fills a range until it splits by itself. `SplitSimulationTest` does the same for splits that a caller asks for. It crashes a node that missed one or two splits at many moments while it catches up, and it loses the only node that had applied a split.
 

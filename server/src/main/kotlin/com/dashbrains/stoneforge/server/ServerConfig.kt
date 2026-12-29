@@ -7,6 +7,7 @@ import com.dashbrains.stoneforge.NodeOptions
 import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.Duration
 import java.util.HexFormat
 import java.util.Properties
 
@@ -15,6 +16,7 @@ private const val HEX_PREFIX = "0x"
 private const val MAX_RANGE_BYTES = "split.auto.max.bytes"
 private const val PREFIX_BYTES = "split.auto.prefix.bytes"
 private const val DELIMITER = "split.auto.delimiter"
+private const val LOST_NODE_MINUTES = "lost.node.minutes"
 
 /** Server settings read from a Java properties file. The README lists its keys. */
 internal data class ServerConfig(
@@ -60,9 +62,15 @@ internal data class ServerConfig(
                 joinThrough = joinAddress,
             )
             val snapshotEntryCount = wholeNumber("snapshot.entries", optional("snapshot.entries")) ?: defaults.snapshotEntryCount
+            val lostNodeMinutes = wholeNumber(LOST_NODE_MINUTES, optional(LOST_NODE_MINUTES))
+            require(lostNodeMinutes == null || lostNodeMinutes > 0) { "config key '$LOST_NODE_MINUTES' must be at least 1, got '$lostNodeMinutes'" }
 
             return ServerConfig(
-                node = defaults.copy(snapshotEntryCount = snapshotEntryCount, copies = copies ?: defaults.copies),
+                node = defaults.copy(
+                    snapshotEntryCount = snapshotEntryCount,
+                    copies = copies ?: defaults.copies,
+                    replaceLostNodesAfter = lostNodeMinutes?.let { Duration.ofMinutes(it.toLong()) } ?: defaults.replaceLostNodesAfter,
+                ),
                 clientAddress = address("client.address", required("client.address")),
                 adminAddress = optional("admin.address")?.let { address("admin.address", it) },
             )

@@ -9,13 +9,15 @@ internal data class Move(val from: String, val to: String) : MembersPlan {
         require(from != to) { "the source and destination must differ" }
     }
 
+    override val newNode: String get() = to
+
     override fun nextStep(range: LeaderView): MembersStep {
         if (from !in range.members && to in range.voters) return MembersStep.Done(range.end)
         if (from !in range.voters) return MembersStep.Refused("$from does not vote in this range")
         if (to in range.voters) {
             if (range.voters.size <= range.voterCount) return MembersStep.Refused("both $from and $to already vote in this range")
 
-            return removeSource(range)
+            return if (to in range.caughtUp) range.removeVoter(from, isLost = false) else MembersStep.Wait("$to does not have the data yet")
         }
         // One voter too few means that a replacement is about to add its new node.
         if (range.voters.size != range.voterCount) return MembersStep.Refused("another change of voters is unfinished")
@@ -32,22 +34,5 @@ internal data class Move(val from: String, val to: String) : MembersPlan {
 
         return if (answering >= majority) MembersStep.Promote(to)
         else MembersStep.Wait("only $answering of $afterPromotion answer, need $majority")
-    }
-
-    private fun removeSource(range: LeaderView): MembersStep {
-        if (to !in range.caughtUp) return MembersStep.Wait("$to does not have the data yet")
-
-        // The upper range counts on every node that kept this one. A node that leaves before it has applied the split deletes
-        // these keys as well, although its replica of the upper range has not got them.
-        if (from !in range.splitsApplied) return MembersStep.Wait("$from has not applied the last split")
-
-        // A handover in a two-voter range needs both votes.
-        if (range.voters.size == 2 && from !in range.answering) return MembersStep.Wait("$from does not answer")
-
-        val remaining = range.voters - from
-        val ready = remaining.count { it in range.answering && it in range.caughtUp }
-
-        return if (ready > remaining.size / 2) MembersStep.Remove(from)
-        else MembersStep.Wait("only $ready of $remaining answer and have caught up")
     }
 }

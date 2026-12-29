@@ -9,7 +9,9 @@ private const val TICK_MILLIS = 100L
 
 /** A host that is cut off gets nowhere, so another one goes on after this time. */
 private const val HOST_LIMIT_MILLIS = 20_000L
-private const val MAX_MOVES_AT_ONCE = 2
+
+/** As many as the planner runs. */
+private const val MAX_MOVES_AT_ONCE = 4
 
 /**
  * Moves random ranges between random nodes with the code that a real node runs, until told to [stop]. A move
@@ -75,7 +77,7 @@ internal class SimulatedMoves(private val cluster: SimulatedCluster) {
 
     private inner class Run(private val rangeId: Long, private val plan: Move) {
         private var host: SimulatedNode? = null
-        private var result: CompletableFuture<Unit>? = null
+        private var result: CompletableFuture<*>? = null
         private var hostEnd = 0L
 
         fun goOn() {
@@ -92,7 +94,7 @@ internal class SimulatedMoves(private val cluster: SimulatedCluster) {
         private fun start(next: SimulatedNode) {
             host = next
             hostEnd = cluster.loop.nowMillis + HOST_LIMIT_MILLIS
-            val attempt = next.moves.move(rangeId, plan.from, plan.to)
+            val attempt = next.changes.start(rangeId, plan)
             result = attempt
 
             attempt.whenComplete { _, failure ->

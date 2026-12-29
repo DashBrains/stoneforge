@@ -6,18 +6,15 @@ option java_package = "com.dashbrains.stoneforge.server.admin.proto";
 option java_multiple_files = true;
 
 service Admin {
-  // Repeating the call continues the replacement. The stream ends normally when it is complete.
-  rpc ReplaceNode(ReplaceNodeRequest) returns (stream ReplaceNodeProgress);
+  // The stream ends normally when the node is removed. Cancelling only stops the stream.
+  rpc RemoveNode(RemoveNodeRequest) returns (stream RemoveNodeProgress);
 }
 
-message ReplaceNodeRequest {
-  string dead_node_id = 1;
-  string new_node_id = 2;
-  // The address of the new node. The cluster knows it since that node joined.
-  reserved 3;
+message RemoveNodeRequest {
+  string node_id = 1;
 }
 
-message ReplaceNodeProgress {
+message RemoveNodeProgress {
   // Empty in a message that only says that the server has started.
   string message = 1;
 }

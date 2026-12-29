@@ -93,6 +93,7 @@ message PeerMessage {
     KeysMovedMessage range_read_moved = 24;
     RangeHoldingsAckMessage range_holdings_ack = 25;
     MoveRequestMessage move_request = 26;
+    RemovalRequestMessage removal_request = 27;
   }
   // The range that the message is about. The internal range has the ID 0. The ranges from the settings
   // count from 1. The others have random IDs.
@@ -261,7 +262,8 @@ message CallFailedMessage {
 
 message ReplacementRequestMessage {
   fixed64 call_id = 1;
-  string old_node_id = 2;
+  // Absent if the range only has a voter too few.
+  optional string old_node_id = 2;
   reserved 3;
   uint64 members_index = 4;
   string new_node_id = 5;
@@ -271,6 +273,14 @@ message MoveRequestMessage {
   fixed64 call_id = 1;
   string from_node_id = 2;
   string to_node_id = 3;
+  uint64 members_index = 4;
+}
+
+message RemovalRequestMessage {
+  fixed64 call_id = 1;
+  string node_id = 2;
+  // Whether the node is taken for lost, so that nothing waits for it.
+  bool is_lost = 3;
   uint64 members_index = 4;
 }
 
@@ -289,7 +299,7 @@ message ReplacementAnswerMessage {
   }
 }
 
-// The range has all its voters, and the old node is not among its members.
+// The members of the range are as the request wants them.
 message ReplacementDoneMessage {
   // Where the range ends after the last entry that the leader has applied. Absent for the last range.
   optional bytes end = 1;
@@ -316,6 +326,8 @@ message RangeHoldingMessage {
   uint32 term = 7;
   // Who kept the range before the first entry of its log. A node that becomes a member needs it to open the range.
   com.dashbrains.stoneforge.raft.MembersRecord first_members = 8;
+  // About how many bytes the range takes on the node that reports. Absent until the node has measured it.
+  optional uint64 size_bytes = 9;
 }
 
 message RangeHoldingsAckMessage {

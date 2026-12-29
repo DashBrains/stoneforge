@@ -4,6 +4,9 @@ import com.dashbrains.stoneforge.Bytes
 
 /** What should become of the members of a range. It stores no progress, so any node can go on with it at any time. */
 internal sealed interface MembersPlan {
+    /** The node that gets a copy, if there is one. */
+    val newNode: String? get() = null
+
     /** Returns what the leader does next. */
     fun nextStep(range: LeaderView): MembersStep
 }

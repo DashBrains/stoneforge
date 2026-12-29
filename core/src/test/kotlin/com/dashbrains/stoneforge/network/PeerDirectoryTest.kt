@@ -6,6 +6,7 @@ import com.dashbrains.stoneforge.storage.KnownPeers
 import com.dashbrains.stoneforge.storage.NodeDatabase
 import com.dashbrains.stoneforge.storage.NodeIdentity
 import com.dashbrains.stoneforge.storage.NodeList
+import com.dashbrains.stoneforge.storage.NodeState
 import com.dashbrains.stoneforge.storage.StoredNodeList
 import org.junit.jupiter.api.io.TempDir
 import java.net.InetSocketAddress
@@ -56,7 +57,9 @@ class PeerDirectoryTest {
 
         for (directory in listOf(directory(), PeerDirectory(identity, emptyMap(), nodes, KnownPeers(database)))) {
             assertEquals(Refusal.OTHER_INSTANCE, directory.admit("n2", 20))
+            assertEquals(setOf("n2"), directory.refusedNodes)
             assertEquals(Refusal.NONE, directory.admit("n2", 2))
+            assertEquals(emptySet(), directory.refusedNodes)
         }
     }
 
@@ -96,7 +99,7 @@ class PeerDirectoryTest {
     @Test
     fun `nobody connects to a removed node or listens to it`() {
         val directory = directory()
-        nodes.offer(NodeList(5, listOf(node("n2", 2).copy(isRemoved = true), ClusterNode("n3", null, 0, isRemoved = true)).associateBy { it.id }))
+        nodes.offer(NodeList(5, listOf(node("n2", 2).copy(state = NodeState.REMOVED), ClusterNode("n3", null, 0, state = NodeState.REMOVED)).associateBy { it.id }))
 
         assertEquals(setOf("n1"), directory.members())
         assertEquals(emptyMap(), directory.reachableNodes())
